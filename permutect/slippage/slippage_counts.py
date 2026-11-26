@@ -37,6 +37,19 @@ ALT_ALLELE_FREQUENCY_COLUMNS = ("top_alt_af", "second_alt_af")
 
 LOCATION_COLUMNS = ("contig", "start", "unit", "units")
 
+# CollectSTRSlippageCounts' defaults: STRs of at least MIN_REPEAT_LENGTH bases in at least MIN_REPEAT_UNITS whole units
+MIN_REPEAT_LENGTH = 7
+MIN_REPEAT_UNITS = 2
+
+
+def min_str_lengths(unit_lengths: Tensor) -> Tensor:
+    """
+    The length in bases of the shortest STR of each repeat unit length that CollectSTRSlippageCounts finds with its
+    default arguments: 7, 8, 9, 8 and 10 bases for units of 1 to 5 bases.  It's NaN for a unit length of 0 or NaN, so
+    that no length reaches it.
+    """
+    return unit_lengths * torch.clamp(torch.ceil(MIN_REPEAT_LENGTH / unit_lengths), min=MIN_REPEAT_UNITS)
+
 
 @dataclass
 class SlippageCounts:

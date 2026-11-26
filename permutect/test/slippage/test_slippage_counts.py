@@ -1,9 +1,11 @@
 import math
 
 import pytest
+import torch
 
 from permutect.slippage.slippage_counts import NO_CHANGE_BIN
 from permutect.slippage.slippage_counts import NOT_WHOLE_UNITS_BIN
+from permutect.slippage.slippage_counts import min_str_lengths
 from permutect.slippage.slippage_counts import read_slippage_counts
 
 HEADER = (
@@ -71,6 +73,13 @@ def test_strs_with_fewer_fragments_than_the_minimum_depth_are_dropped(tmp_path, 
     path = tmp_path / "slippage-counts.table"
     path.write_text(TABLE)
     assert read_slippage_counts(path, min_depth).starts_s.tolist() == expected_starts
+
+
+def test_min_str_lengths_are_those_of_collect_str_slippage_counts():
+    # the shortest STR of at least 7 bases in at least 2 whole units, for each repeat unit length
+    assert min_str_lengths(torch.tensor([1, 2, 3, 4, 5])).tolist() == [7, 8, 9, 8, 10]
+    # none for variants outside STRs or without annotations
+    assert all(math.isnan(length) for length in min_str_lengths(torch.tensor([0.0, math.nan])).tolist())
 
 
 def test_table_without_a_sample_is_an_error(tmp_path):
