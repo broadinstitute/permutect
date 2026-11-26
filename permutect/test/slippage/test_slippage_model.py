@@ -66,15 +66,18 @@ def test_save_and_load(tmp_path):
     path = tmp_path / "slippage-model.pt"
     slip_log_odds_jul = torch.randn(4, 5, 40, dtype=torch.float64)
     # pseudocounts that float32 would round
-    SlippageModel((67.13, 1055.24), 10, slip_log_odds_jul).save(path)
+    SlippageModel((67.13, 1055.24), 10, slip_log_odds_jul, 40.0).save(path)
     model = SlippageModel.load(path)
     assert model.allele_fraction_pseudocounts_2.tolist() == [67.13, 1055.24]
     assert model.allele_fraction_pseudocounts_2.dtype == torch.float64
     assert model.min_str_length == 10
     assert torch.equal(model.slip_log_odds_jul, slip_log_odds_jul)
+    assert model.slip_concentration.item() == 40.0
 
 
 def test_save_and_load_without_slip_rates(tmp_path):
     path = tmp_path / "slippage-model.pt"
     SlippageModel().save(path)
-    assert SlippageModel.load(path).slip_log_odds_jul.numel() == 0
+    model = SlippageModel.load(path)
+    assert model.slip_log_odds_jul.numel() == 0
+    assert math.isnan(model.slip_concentration.item())

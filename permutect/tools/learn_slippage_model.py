@@ -10,7 +10,7 @@ from permutect.slippage.slip_rates import DEFAULT_ALLELE_FREQUENCY
 from permutect.slippage.slip_rates import MAX_UNIT_LENGTH
 from permutect.slippage.slip_rates import SLIPS
 from permutect.slippage.slip_rates import SlippageData
-from permutect.slippage.slip_rates import fit_slip_log_odds
+from permutect.slippage.slip_rates import fit_slip_rates
 from permutect.slippage.slip_rates import slip_probabilities
 from permutect.slippage.slippage_counts import SlippageCounts
 from permutect.slippage.slippage_counts import read_slippage_counts
@@ -19,64 +19,86 @@ from permutect.slippage.slippage_model import SlippageModel
 # allele lengths, in bases, at which to print the learned slip rates
 REPORTED_LENGTHS = (8, 10, 12, 15, 20, 30)
 
+# STRs that fewer fragments span, eg the many off-target STRs of an exome, add little but memory to the fit
+DEFAULT_MIN_DEPTH = 15
+
 
 def parse_arguments(argv=None):
     parser = argparse.ArgumentParser(
-        description="Learn a sample's model of polymerase slippage, the PCR and sequencing errors that add or remove "
-        "repeat units of short tandem repeats (STRs), from its STR slippage counts from GATK CollectSTRSlippageCounts.  "
-        "The sample's germline model from segment_pileups gives the minor allele fractions of germline STR alleles, "
-        "to tell slippage from germline variation in the STRs' lengths.  The output is a SlippageModel with the "
-        "maximum-likelihood rates of slips by one and two repeat units, by repeat unit length and allele length; "
-        "filter_variants doesn't use them yet."
+        description="Learn a model of polymerase slippage, the PCR and sequencing errors that add or remove repeat units "
+        "of short tandem repeats (STRs), from the STR slippage counts of GATK CollectSTRSlippageCounts.  Slippage "
+        "depends on the sequencing technology rather than the sample, so the counts can come from one sample, eg a "
+        "normal, sequenced like the tumors to which the model will be applied.  The output is a SlippageModel with the "
+        "maximum-likelihood rates of slips by one and two repeat units, by repeat unit length and allele length, and the "
+        "concentration of their beta-binomials, for filter_variants' --slippage_model."
     )
     parser.add_argument(
         "--" + constants.INPUT_NAME,
         required=True,
         help="STR slippage counts table of one sample from GATK CollectSTRSlippageCounts",
     )
+    parser.add_argument("--" + constants.OUTPUT_NAME, required=True, help="path to the output SlippageModel")
     parser.add_argument(
         "--" + constants.GERMLINE_MODEL_NAME,
-        required=True,
-        help="GermlineModel from segment_pileups whose tumor or matched normal is the sample of the slippage counts",
+        help="optional GermlineModel from segment_pileups whose tumor or matched normal is the sample of the slippage "
+        "counts, which gives the minor allele fractions of germline STR alleles.  Without it, every minor allele "
+        "fraction is 1/2, as in a normal.",
     )
-    parser.add_argument("--" + constants.OUTPUT_NAME, required=True, help="path to the output SlippageModel")
     parser.add_argument(
         "--" + constants.DEFAULT_ALLELE_FREQUENCY_NAME,
         type=float,
         default=DEFAULT_ALLELE_FREQUENCY,
         help="population allele frequency of STR alleles that the germline resource of CollectSTRSlippageCounts lacks",
     )
+    parser.add_argument(
+        "--" + constants.MIN_DEPTH_NAME,
+        type=int,
+        default=DEFAULT_MIN_DEPTH,
+        help="the fewest fragments spanning an STR for the fit to use it",
+    )
     return parser.parse_args(argv)
 
 
 def main_without_parsing(args):
+    germline_model_path = getattr(args, constants.GERMLINE_MODEL_NAME)
     learn_slippage_model(
         input_table=getattr(args, constants.INPUT_NAME),
-        germline_model=GermlineModel.load(getattr(args, constants.GERMLINE_MODEL_NAME)),
         output_path=getattr(args, constants.OUTPUT_NAME),
+        germline_model=None if germline_model_path is None else GermlineModel.load(germline_model_path),
         default_allele_frequency=getattr(args, constants.DEFAULT_ALLELE_FREQUENCY_NAME),
+        min_depth=getattr(args, constants.MIN_DEPTH_NAME),
     )
 
 
 def learn_slippage_model(
-    input_table, germline_model: GermlineModel, output_path, default_allele_frequency: float = DEFAULT_ALLELE_FREQUENCY
+    input_table,
+    output_path,
+    germline_model: GermlineModel = None,
+    default_allele_frequency: float = DEFAULT_ALLELE_FREQUENCY,
+    min_depth: int = DEFAULT_MIN_DEPTH,
 ):
     """
-    The slippage model of the sample of the STR slippage counts in input_table, saved to output_path.  germline_model is
-    segment_pileups' model of the sample, as its tumor or as its matched normal.  Alt alleles without a population allele
-    frequency get default_allele_frequency.
+    The slippage model of the STR slippage counts in input_table, saved to output_path.  germline_model, if any, is
+    segment_pileups' model of the counts' sample, as its tumor or as its matched normal.  Without it, every minor allele
+    fraction is 1/2.  Alt alleles without a population allele frequency get default_allele_frequency, and STRs that
+    fewer than min_depth fragments span are left out.
     """
-    counts = read_slippage_counts(input_table)
+    counts = read_slippage_counts(input_table, min_depth)
     print(
-        f"Slippage counts of sample {counts.sample}: {counts.num_strs()} STRs spanned by "
-        f"{int(counts.depths_s().sum())} fragments"
+        f"Slippage counts of sample {counts.sample}: {counts.num_strs()} STRs spanned by at least {min_depth} fragments, "
+        f"{int(counts.depths_s().sum())} fragments in all"
     )
-    mafs_s = str_mafs(sample_segmentation(germline_model, counts.sample), counts)
-    data = SlippageData.of(counts, mafs_s, default_allele_frequency)
-    log_odds_jul, log_likelihood, num_iterations = fit_slip_log_odds(data)
-    print(f"Fit the slip rates in {num_iterations} L-BFGS iterations: log likelihood {log_likelihood:.6f} per fragment")
-    print_slip_rates(log_odds_jul)
-    SlippageModel(slip_log_odds_jul=log_odds_jul).save(output_path)
+    if germline_model is None:
+        mafs_s = torch.full((counts.num_strs(),), 0.5, dtype=torch.float64)
+    else:
+        mafs_s = str_mafs(sample_segmentation(germline_model, counts.sample), counts)
+    fit = fit_slip_rates(SlippageData.of(counts, mafs_s, default_allele_frequency))
+    print(
+        f"Fit the slip rates in {fit.num_iterations} L-BFGS iterations: concentration {fit.concentration:.1f}, log "
+        f"likelihood {fit.log_likelihood:.6f} per fragment"
+    )
+    print_slip_rates(fit.log_odds_jul)
+    SlippageModel(slip_log_odds_jul=fit.log_odds_jul, slip_concentration=fit.concentration).save(output_path)
 
 
 def sample_segmentation(germline_model: GermlineModel, sample: str) -> SampleSegmentation:

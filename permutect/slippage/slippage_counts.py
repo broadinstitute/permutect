@@ -62,10 +62,10 @@ class SlippageCounts:
         return self.counts_sk.sum(dim=-1)
 
 
-def read_slippage_counts(path) -> SlippageCounts:
+def read_slippage_counts(path, min_depth: int = 0) -> SlippageCounts:
     """
-    The slippage counts table at path, without the STRs that may have two non-reference alleles: those where the
-    reference length doesn't have the most or second-most fragments.
+    The slippage counts table at path, without the STRs that fewer than min_depth fragments span, and without those that
+    may have two non-reference alleles: those where the reference length doesn't have the most or second-most fragments.
     """
     columns = [*LOCATION_COLUMNS, *COUNT_COLUMNS, *ALT_CHANGE_COLUMNS, *ALT_ALLELE_FREQUENCY_COLUMNS]
     with open(path) as file:
@@ -76,7 +76,8 @@ def read_slippage_counts(path) -> SlippageCounts:
     # the STR.  This also drops hom alts with more fragments of another length, eg their own slippage away from the
     # reference, than of the reference's.
     counts = table.rows[list(COUNT_COLUMNS)]
-    rows = table.rows[counts.gt(counts["no_change"], axis=0).sum(axis=1) <= 1]
+    reference_in_top_two = counts.gt(counts["no_change"], axis=0).sum(axis=1) <= 1
+    rows = table.rows[reference_in_top_two & (counts.sum(axis=1) >= min_depth)]
     unit_lengths_s = torch.tensor(rows["unit"].str.len().to_numpy())
     units_s = torch.tensor(rows["units"].to_numpy())
     return SlippageCounts(

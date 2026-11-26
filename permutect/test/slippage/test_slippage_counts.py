@@ -63,6 +63,16 @@ def test_strs_where_the_reference_has_neither_the_most_nor_second_most_fragments
     assert counts.counts_sk[2:, NO_CHANGE_BIN].tolist() == [0, 1]
 
 
+@pytest.mark.parametrize(
+    "min_depth, expected_starts", [(0, [10002459, 10037126]), (35, [10002459, 10037126]), (36, [10037126])]
+)
+def test_strs_with_fewer_fragments_than_the_minimum_depth_are_dropped(tmp_path, min_depth, expected_starts):
+    # the STRs of TABLE have depths 35 and 55
+    path = tmp_path / "slippage-counts.table"
+    path.write_text(TABLE)
+    assert read_slippage_counts(path, min_depth).starts_s.tolist() == expected_starts
+
+
 def test_table_without_a_sample_is_an_error(tmp_path):
     path = tmp_path / "slippage-counts.table"
     path.write_text(TABLE.removeprefix("#<METADATA>SAMPLE=NA12878\n"))
