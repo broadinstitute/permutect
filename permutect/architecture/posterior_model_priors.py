@@ -1,4 +1,5 @@
 import itertools
+import math
 
 import numpy as np
 import torch
@@ -15,6 +16,7 @@ from permutect.metrics import plotting
 from permutect.misc_utils import resolve_device
 from permutect.slippage.slippage_model import SlippageModel
 from permutect.slippage.slippage_model import StrAnnotations
+from permutect.slippage.slippage_model import str_indels_b
 from permutect.utils.array_utils import add_at_index
 from permutect.utils.array_utils import index_tensor
 from permutect.utils.enums import Call
@@ -26,6 +28,10 @@ CONCENTRATION_HYPERPRIOR_SHAPE = 4.0
 CONCENTRATION_HYPERPRIOR_RATE = 5.0
 # the beta of the Beta(1, beta) prior of the overall somatic SNV rate per site
 OVERALL_RATE_PRIOR_BETA = 1e6
+# the lowest population allele frequency of an STR indel (str_indels_b) in its germline prior.  STRs are highly mutable,
+# so a germline STR allele is often missing from the population resource, or rarer there than in the sample's ancestry.
+# In SEQC2 tumor-only calls, the germline model's lower prior had let slippage, or nothing, explain germline STR indels.
+LOG_MIN_STR_INDEL_ALLELE_FREQUENCY = math.log(1e-3)
 
 
 def get_ref_contexts_and_alt_bases(batch: Batch) -> tuple[Tensor, Tensor, Tensor, Tensor]:
@@ -39,6 +45,11 @@ def get_ref_contexts_and_alt_bases(batch: Batch) -> tuple[Tensor, Tensor, Tensor
     idx2 = haplotypes_bs[:, ref_center_idx + 1]
     idx3 = haplotypes_bs[:, alt_center_idx]
     return idx0, idx1, idx2, idx3
+
+
+def log_carrier_probabilities(log_allele_frequencies_b: Tensor) -> Tensor:
+    """the log probability of not being hom ref, 1 - (1 - AF)^2 = AF (2 - AF), of each population allele frequency"""
+    return log_allele_frequencies_b + torch.log(2 - torch.exp(log_allele_frequencies_b))
 
 
 def str_annotations(batch: Batch) -> StrAnnotations:
@@ -123,7 +134,8 @@ class PosteriorModelPriors(nn.Module):
     each particular variant.  Therefore the stored log germline and contamination priors are set to zero (except in
     no_germline mode, where the germline prior is set to IMPOSSIBLE_LOG_PROB to effectively turn off germline calls) and
     are replaced in log_priors_bc by the per-variant log probability that the sample or the contaminant, respectively,
-    is not hom ref.
+    is not hom ref.  The sample's STR indels have a population allele frequency of at least
+    LOG_MIN_STR_INDEL_ALLELE_FREQUENCY in that probability.
     The sequencing error log prior is also set to zero because sequencing error essentially *always* happens!  More
     precisely, the sequencing error *generative process* of the sequencer having some stochastic process of misread
     bases is always occurring.  Usually this process does not cause error.  The question is not whether sequencing error
@@ -208,14 +220,19 @@ class PosteriorModelPriors(nn.Module):
         # seq error and germline initialized to 0 or IMPOSSIBLE_LOG_PROB as discussed above
         log_priors_bc = self.log_priors_vc[variant_types_b.long(), :]
         log_priors_bc[:, Call.SEQ_ERROR] = 0
-        # 1 minus hom ref probability: 1 - (1 - AF)^2 = AF (2 - AF)
-        log_carrier_priors_b = log_allele_frequencies_b + torch.log(2 - torch.exp(log_allele_frequencies_b))
-        log_priors_bc[:, Call.GERMLINE] = (
-            constants.IMPOSSIBLE_LOG_PROB if self.no_germline_mode else log_carrier_priors_b
+        # the sample's germline STR indels, unlike the contaminant's, have a minimum allele frequency
+        strs = str_annotations(batch)
+        log_germline_afs_b = torch.where(
+            str_indels_b(strs),
+            torch.clamp(log_allele_frequencies_b, min=LOG_MIN_STR_INDEL_ALLELE_FREQUENCY),
+            log_allele_frequencies_b,
         )
-        log_priors_bc[:, Call.CONTAMINATION] = log_carrier_priors_b
+        log_priors_bc[:, Call.GERMLINE] = (
+            constants.IMPOSSIBLE_LOG_PROB if self.no_germline_mode else log_carrier_probabilities(log_germline_afs_b)
+        )
+        log_priors_bc[:, Call.CONTAMINATION] = log_carrier_probabilities(log_allele_frequencies_b)
         log_priors_bc[:, Call.SLIPPAGE] = torch.where(
-            self.slippage_model.possible_b(str_annotations(batch)), 0, constants.IMPOSSIBLE_LOG_PROB
+            self.slippage_model.possible_b(strs), 0, constants.IMPOSSIBLE_LOG_PROB
         )
 
         if self.use_context_dependent_snv_priors:
