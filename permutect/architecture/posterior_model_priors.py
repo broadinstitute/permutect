@@ -14,6 +14,7 @@ from permutect.data.datum import Data
 from permutect.metrics import plotting
 from permutect.misc_utils import resolve_device
 from permutect.slippage.slippage_model import SlippageModel
+from permutect.slippage.slippage_model import StrAnnotations
 from permutect.utils.array_utils import add_at_index
 from permutect.utils.array_utils import index_tensor
 from permutect.utils.enums import Call
@@ -40,10 +41,10 @@ def get_ref_contexts_and_alt_bases(batch: Batch) -> tuple[Tensor, Tensor, Tensor
     return idx0, idx1, idx2, idx3
 
 
-def possible_slippage_b(slippage_model: SlippageModel, batch: Batch) -> Tensor:
-    """whether each variant can be slippage, given the STR annotations that filter_variants sets"""
-    repeat_lengths_b, repeat_count_changes_b = batch.get(Data.REPEAT_LENGTH), batch.get(Data.REPEAT_COUNT_CHANGE)
-    return slippage_model.possible_b(batch.get(Data.VARIANT_TYPE), repeat_lengths_b, repeat_count_changes_b)
+def str_annotations(batch: Batch) -> StrAnnotations:
+    """the variants' types, the STR annotations that filter_variants sets, contigs and positions"""
+    fields = (Data.REPEAT_UNIT_LENGTH, Data.REPEAT_LENGTH, Data.REPEAT_COUNT_CHANGE, Data.CONTIG, Data.POSITION)
+    return StrAnnotations(batch.get(Data.VARIANT_TYPE), *(batch.get(field) for field in fields))
 
 
 def convert_rrra_tensor_to_sc(input_rrra: torch.Tensor) -> torch.Tensor:
@@ -214,7 +215,7 @@ class PosteriorModelPriors(nn.Module):
         )
         log_priors_bc[:, Call.CONTAMINATION] = log_carrier_priors_b
         log_priors_bc[:, Call.SLIPPAGE] = torch.where(
-            possible_slippage_b(self.slippage_model, batch), 0, constants.IMPOSSIBLE_LOG_PROB
+            self.slippage_model.possible_b(str_annotations(batch)), 0, constants.IMPOSSIBLE_LOG_PROB
         )
 
         if self.use_context_dependent_snv_priors:

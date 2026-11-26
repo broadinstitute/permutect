@@ -3,6 +3,7 @@ import math
 import numpy as np
 import pytest
 import torch
+from scipy.stats import betabinom
 
 from permutect import constants
 from permutect.architecture.posterior_model import PosteriorModel
@@ -21,6 +22,16 @@ from permutect.read_orientation.read_orientation_model import ReadOrientationMod
 from permutect.segmentation.emissions import EmissionModel
 from permutect.segmentation.germline_model import GermlineModel
 from permutect.segmentation.germline_model import SampleSegmentation
+from permutect.slippage.bulk_slip_rates import EASY
+from permutect.slippage.bulk_slip_rates import HARD
+from permutect.slippage.bulk_slip_rates import BulkSlipRates
+from permutect.slippage.bulk_slip_rates import length_bins
+from permutect.slippage.easy_str_regions import EasyStrRegions
+from permutect.slippage.slip_rates import MAX_ALLELE_LENGTH
+from permutect.slippage.slip_rates import MAX_UNIT_LENGTH
+from permutect.slippage.slip_rates import SLIPS
+from permutect.slippage.slip_rates import reference_slip_rates
+from permutect.slippage.slippage_model import SlippageModel
 from permutect.test.architecture.test_posterior_model_priors import make_batch
 from permutect.test.host_reads import permutect_calls
 from permutect.test.host_reads import permutect_device_tensors
@@ -426,6 +437,14 @@ STR_INDEL_VALUES = SNV_VALUES | {
 }
 
 
+def assert_slippage_probability(model: PosteriorModel, values: dict, expected_probability: float):
+    """that the posterior probability of slippage of the STR indel of STR_INDEL_VALUES with the values is as expected"""
+    batch = make_batch([1e-8], STR_INDEL_VALUES | values)
+    slippage_probability = model.posterior_probabilities_bc(batch)[0, Call.SLIPPAGE].item()
+    assert slippage_probability == pytest.approx(expected_probability, abs=0.01)
+    assert_no_nan(model, batch)
+
+
 @pytest.mark.parametrize(
     "values, expected_probability",
     [
@@ -438,11 +457,7 @@ STR_INDEL_VALUES = SNV_VALUES | {
     ],
 )
 def test_one_unit_indels_of_long_strs_at_low_allele_fractions_are_slippage(values, expected_probability):
-    model = make_posterior_model("cpu")
-    batch = make_batch([1e-8], STR_INDEL_VALUES | values)
-    slippage_probability = model.posterior_probabilities_bc(batch)[0, Call.SLIPPAGE].item()
-    assert slippage_probability == pytest.approx(expected_probability, abs=0.01)
-    assert_no_nan(model, batch)
+    assert_slippage_probability(make_posterior_model("cpu"), values, expected_probability)
 
 
 def test_slippage_is_a_sequencing_error():
@@ -470,6 +485,111 @@ def test_posteriors_copy_no_python_values_to_the_device(monkeypatch):
     # the indel variant types used to be, makes the CPU wait for the GPU every batch.  Indels of long STRs can be
     # slippage, which takes all of the code that made them.
     model = make_posterior_model("cpu")
+    batch = make_batch([1e-8, 1e-8], STR_INDEL_VALUES)
+    with permutect_device_tensors(monkeypatch) as devices:
+        model.log_relative_posteriors_bc(batch)
+    assert devices == []
+
+
+# easy STR regions of the first 1000 bases of chr20, the contig of index 0 of the data of make_batch, whose STRs start
+# at its first base
+CHR20_REGIONS = EasyStrRegions(["chr20"], [64444167], [1], [0], [1000])
+
+
+def learned_slippage_model(
+    log_odds: float, concentration: float = 1000.0, decouple: bool = False, bulk_slip_rates: BulkSlipRates = None
+) -> SlippageModel:
+    """
+    a SlippageModel with the same learned log odds of every slip, unit length and allele length, and, with bulk slip
+    rates, the easy STR regions CHR20_REGIONS
+    """
+    log_odds_jul = torch.full((len(SLIPS), MAX_UNIT_LENGTH, MAX_ALLELE_LENGTH), log_odds, dtype=torch.float64)
+    model = SlippageModel(
+        slip_log_odds_jul=log_odds_jul,
+        slip_concentration=concentration,
+        bulk_slip_rates=bulk_slip_rates,
+        easy_str_regions=None if bulk_slip_rates is None else CHR20_REGIONS,
+        decouple_tumor_and_normal_slippage=decouple,
+    )
+    model.bind_contigs({0: "chr20"})
+    return model
+
+
+@pytest.mark.parametrize("decouple", [False, True])
+def test_learned_slip_rates_give_the_tumor_and_normal_likelihoods_of_slippage(decouple):
+    slippage_model = learned_slippage_model(-3.0, concentration=50.0, decouple=decouple)
+    model = PosteriorModel(-10, -10, device="cpu", slippage_model=slippage_model)
+    batch = make_batch([1e-8], STR_INDEL_VALUES | {Data.ORIGINAL_NORMAL_ALT_COUNT: 2})
+    _, spectra_log_lks_bc, normal_log_lks_bc, _ = model.log_posterior_and_ingredients(batch)
+    # A homopolymer of 12 bases that loses a base, in 6 of 100 tumor reads and 2 of 30 normal reads.  The normal's
+    # likelihood is a plain beta-binomial.  The tumor's beta is the posterior of the shared slip probability given the
+    # normal's reads, or, decoupled, the prior.
+    unit_length, length, change = (torch.tensor([x], dtype=torch.float64) for x in (1, 12, -1))
+    rate = reference_slip_rates(slippage_model.slip_log_odds_jul, unit_length, length, change).item()
+    alpha, beta = 50 * rate, 50 * (1 - rate)
+    tumor_alpha, tumor_beta = (alpha, beta) if decouple else (alpha + 2, beta + 28)
+    expected_tumor = betabinom.logpmf(6, 100, tumor_alpha, tumor_beta)
+    assert spectra_log_lks_bc[0, Call.SLIPPAGE].item() == pytest.approx(expected_tumor, rel=1e-4)
+    assert normal_log_lks_bc[0, Call.SLIPPAGE].item() == pytest.approx(betabinom.logpmf(2, 30, alpha, beta), rel=1e-4)
+    assert_no_nan(model, batch)
+
+
+@pytest.mark.parametrize(
+    "decouple, alt_count, expected_probability",
+    [
+        (False, 6, 1),  # a low allele fraction where 4% of reads slip by each unit
+        (False, 40, 0),  # 40% of tumor reads would have slipped, but none of the 30 normal reads
+        (True, 40, 1),  # independently, a few STRs slip that often given the low concentration
+    ],
+)
+def test_a_normal_without_slips_rules_out_slippage_at_high_allele_fractions(decouple, alt_count, expected_probability):
+    slippage_model = learned_slippage_model(-3.0, concentration=5.0, decouple=decouple)
+    model = PosteriorModel(-10, -10, device="cpu", slippage_model=slippage_model)
+    assert_slippage_probability(model, {Data.ORIGINAL_ALT_COUNT: alt_count}, expected_probability)
+
+
+@pytest.mark.parametrize(
+    "log_odds, values, expected_probability",
+    [
+        (-3.0, {}, 1),  # 6% alt reads where 4% of reads slip by each unit
+        (-12.0, {}, 0),  # where slips are rare
+        (-3.0, {Data.ORIGINAL_ALT_COUNT: 40}, 0),  # too high an allele fraction
+        (-3.0, {Data.REPEAT_COUNT_CHANGE: -2}, 1),  # two repeat units
+        (-3.0, {Data.REPEAT_LENGTH: 7}, 1),  # as short as CollectSTRSlippageCounts' homopolymers
+        (-3.0, {Data.REPEAT_LENGTH: 6}, 0),  # shorter
+        (-3.0, {Data.REPEAT_COUNT_CHANGE: -3}, 0),  # three repeat units
+        # a repeat unit too long for the slip rates, which has FilterMutectCalls' slippage of one unit
+        (-12.0, {Data.REPEAT_UNIT_LENGTH: 6, Data.REPEAT_LENGTH: 12}, 1),
+        (-3.0, {Data.REPEAT_UNIT_LENGTH: 6, Data.REPEAT_LENGTH: 12, Data.REPEAT_COUNT_CHANGE: -2}, 0),
+    ],
+)
+def test_learned_slippage_follows_the_slip_rates(log_odds, values, expected_probability):
+    model = PosteriorModel(-10, -10, device="cpu", slippage_model=learned_slippage_model(log_odds))
+    assert_slippage_probability(model, values, expected_probability)
+
+
+def tiered_bulk_slip_rates() -> BulkSlipRates:
+    """homopolymers of 10 to 12 bases that rarely slip if easy, and slip often, and variably, if hard"""
+    rates = BulkSlipRates.unfit()
+    homopolymers = (0, length_bins(torch.tensor(12)).item())
+    rates.means_dul[(EASY, *homopolymers)], rates.concentrations_dul[(EASY, *homopolymers)] = 1e-4, 1000.0
+    rates.means_dul[(HARD, *homopolymers)], rates.concentrations_dul[(HARD, *homopolymers)] = 0.1, 10.0
+    return rates
+
+
+@pytest.mark.parametrize("position, expected_probability", [(100, 0), (990, 1), (5000, 1)])
+def test_easy_strs_slip_less_than_hard_ones(position, expected_probability):
+    # the STR of 12 bases at 100 is inside the easy regions, and those at 990 and 5000 aren't
+    slippage_model = learned_slippage_model(-3.0, bulk_slip_rates=tiered_bulk_slip_rates())
+    model = PosteriorModel(-10, -10, device="cpu", slippage_model=slippage_model)
+    assert_slippage_probability(model, {Data.POSITION: position}, expected_probability)
+
+
+def test_learned_posteriors_copy_no_python_values_to_the_device(monkeypatch):
+    # like test_posteriors_copy_no_python_values_to_the_device, with learned slip rates, bulk slip rates and easy STR
+    # regions
+    slippage_model = learned_slippage_model(-3.0, bulk_slip_rates=tiered_bulk_slip_rates())
+    model = PosteriorModel(-10, -10, device="cpu", slippage_model=slippage_model)
     batch = make_batch([1e-8, 1e-8], STR_INDEL_VALUES)
     with permutect_device_tensors(monkeypatch) as devices:
         model.log_relative_posteriors_bc(batch)
