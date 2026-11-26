@@ -82,6 +82,7 @@ CONVERGENCE_THRESHOLD_NAME = "convergence_threshold"
 # arguments for learn_slippage_model
 DEFAULT_ALLELE_FREQUENCY_NAME = "default_allele_frequency"
 MIN_DEPTH_NAME = "min_depth"
+EASY_STR_REGIONS_NAME = "easy_str_regions"
 
 # numerical constants shared by the models
 IMPOSSIBLE_LOG_PROB = -9999  # rules out a call, while staying finite to avoid the NaNs that -inf can give

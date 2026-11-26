@@ -7,25 +7,37 @@ from permutect import constants
 from permutect.segmentation.germline_model import GermlineModel
 from permutect.segmentation.germline_model import SampleSegmentation
 from permutect.segmentation.segmenter import Segment
+from permutect.slippage.bulk_slip_rates import EASY
+from permutect.slippage.bulk_slip_rates import HARD
+from permutect.slippage.bulk_slip_rates import length_bins
 from permutect.slippage.slip_rates import DEFAULT_ALLELE_FREQUENCY
 from permutect.slippage.slip_rates import MAX_ALLELE_LENGTH
 from permutect.slippage.slip_rates import MAX_UNIT_LENGTH
 from permutect.slippage.slip_rates import SLIPS
 from permutect.slippage.slippage_counts import read_slippage_counts
 from permutect.slippage.slippage_model import SlippageModel
+from permutect.test.slippage.test_slippage_counts import HEADER
 from permutect.test.slippage.test_slippage_counts import KEPT_ROWS
 from permutect.test.slippage.test_slippage_counts import TABLE
 from permutect.tools import learn_slippage_model
 
 
-def learn(tmp_path, germline_model: GermlineModel = None, extra_args: list = ()) -> SlippageModel:
-    """the slippage model learned from TABLE, whose sample is NA12878, and germline_model, if any"""
-    table, germline_model_path, output = tmp_path / "counts.table", tmp_path / "germline.pt", tmp_path / "slippage.pt"
-    table.write_text(TABLE)
-    args = ["--" + constants.INPUT_NAME, str(table), "--" + constants.OUTPUT_NAME, str(output), *extra_args]
+def learn(
+    tmp_path, germline_model: GermlineModel = None, table: str = TABLE, easy_str_regions: str = None
+) -> SlippageModel:
+    """
+    the slippage model learned from a table, by default TABLE, whose sample is NA12878, and the germline model and easy
+    STR regions, if given
+    """
+    table_path, output = tmp_path / "counts.table", tmp_path / "slippage.pt"
+    table_path.write_text(table)
+    args = ["--" + constants.INPUT_NAME, str(table_path), "--" + constants.OUTPUT_NAME, str(output)]
     if germline_model is not None:
-        germline_model.save(germline_model_path)
-        args += ["--" + constants.GERMLINE_MODEL_NAME, str(germline_model_path)]
+        germline_model.save(tmp_path / "germline.pt")
+        args += ["--" + constants.GERMLINE_MODEL_NAME, str(tmp_path / "germline.pt")]
+    if easy_str_regions is not None:
+        (tmp_path / "regions.bed").write_text(easy_str_regions)
+        args += ["--" + constants.EASY_STR_REGIONS_NAME, str(tmp_path / "regions.bed")]
     learn_slippage_model.main_without_parsing(learn_slippage_model.parse_arguments(args))
     return SlippageModel.load(output)
 
@@ -60,6 +72,76 @@ def test_strs_get_the_maf_of_their_segment(tmp_path):
     assert mafs_s.tolist() == [0.3, 0.5, 0.3, 0.1]
 
 
+def table_of(strs) -> str:
+    """
+    a slippage counts table of NA12878 whose STRs on contig 20, each a start, repeat unit, number of units and number of
+    fragments with one unit fewer, have 100 fragments each, the others unchanged
+    """
+    rows = [
+        f"20\t{start}\t{start + len(unit) * units - 1}\t{unit}\t{units}\t0\t0\t0\t{slips}\t{100 - slips}\t0\t0\t0\t0\t0\t"
+        "0\tNaN\t0\tNaN\n"
+        for start, unit, units, slips in strs
+    ]
+    return "#<METADATA>SAMPLE=NA12878\n" + HEADER + "".join(rows)
+
+
+# easy regions of a contig 20 of 64444167 bases: its first million bases
+EASY_REGIONS = "#contig\t20\t64444167\n20\t0\t1000000\n"
+
+# homopolymers of 12 bases, 300 inside the easy regions whose fragments slip 1% of the time and 300 outside them that
+# slip 2% or 8% of the time
+TIERED_STRS = [(1000 * n + 1, "T", 12, 1) for n in range(300)]
+TIERED_STRS += [(2000000 + 1000 * n + 1, "T", 12, 2 if n % 2 else 8) for n in range(300)]
+
+
+def learn_from(tmp_path, strs, easy_str_regions: str = None) -> SlippageModel:
+    """the slippage model learned from a table of the STRs and, if given, easy STR regions"""
+    return learn(tmp_path, table=table_of(strs), easy_str_regions=easy_str_regions)
+
+
+def test_learns_the_bulk_slip_rates_of_easy_and_hard_strs_and_keeps_the_regions(tmp_path):
+    model = learn_from(tmp_path, TIERED_STRS, EASY_REGIONS)
+    assert model.easy_str_regions.contig_names == ["20"] and model.easy_str_regions.num_regions() == 1
+    homopolymer = (0, length_bins(torch.tensor(12)).item())
+    assert model.bulk_means_dul[(EASY, *homopolymer)].item() == pytest.approx(0.01, rel=0.01)
+    assert model.bulk_means_dul[(HARD, *homopolymer)].item() == pytest.approx(0.05, rel=0.01)
+    assert model.cell_means_ul[homopolymer].item() == pytest.approx(0.03, rel=0.01)
+    # only the homopolymers' tiers and cell have STRs
+    assert torch.sum(~torch.isnan(model.bulk_means_dul)) == 2 and torch.sum(~torch.isnan(model.cell_means_ul)) == 1
+
+
+def test_without_easy_str_regions_strs_have_the_bulk_slip_rates_of_their_cell(tmp_path):
+    model = learn_from(tmp_path, TIERED_STRS)
+    assert model.easy_str_regions is None
+    assert torch.all(torch.isnan(model.bulk_means_dul))
+    assert model.cell_means_ul[0, length_bins(torch.tensor(12)).item()].item() == pytest.approx(0.03, rel=0.01)
+
+
+@pytest.mark.parametrize(
+    "regions, strs, message",
+    [
+        # chr20 rather than 20
+        (EASY_REGIONS.replace("20\t", "chr20\t"), TIERED_STRS, "share no contig"),
+        # a contig 20 too short for the STRs
+        ("#contig\t20\t1500000\n20\t0\t1000000\n", TIERED_STRS, "goes past the end of its contig"),
+        # dinucleotide STRs of 30 bases, which are hard in the regions' reference, inside the regions
+        (
+            EASY_REGIONS,
+            [(1000 * n + 1, "AC", 15, 1) for n in range(learn_slippage_model.MIN_LONG_STRS)],
+            "longer than 24",
+        ),
+    ],
+)
+def test_easy_str_regions_of_another_reference_are_an_error(tmp_path, regions, strs, message):
+    with pytest.raises(ValueError, match=message):
+        learn_from(tmp_path, strs, regions)
+
+
+def test_few_long_strs_inside_the_regions_are_fine(tmp_path):
+    long_strs = [(1000 * n + 1, "AC", 15, 1) for n in range(learn_slippage_model.MIN_LONG_STRS - 1)]
+    assert learn_from(tmp_path, TIERED_STRS + long_strs, EASY_REGIONS).easy_str_regions is not None
+
+
 def test_arguments():
     args = ["--input", "counts.table", "--output", "slippage.pt"]
     parsed = learn_slippage_model.parse_arguments(args)
@@ -68,11 +150,14 @@ def test_arguments():
     assert getattr(parsed, constants.GERMLINE_MODEL_NAME) is None
     assert getattr(parsed, constants.DEFAULT_ALLELE_FREQUENCY_NAME) == DEFAULT_ALLELE_FREQUENCY
     assert getattr(parsed, constants.MIN_DEPTH_NAME) == learn_slippage_model.DEFAULT_MIN_DEPTH
+    assert getattr(parsed, constants.EASY_STR_REGIONS_NAME) is None
     optional = ["--germline_model", "germline.pt", "--default_allele_frequency", "1e-6", "--min_depth", "20"]
+    optional += ["--easy_str_regions", "regions.bed"]
     parsed = learn_slippage_model.parse_arguments(args + optional)
     assert getattr(parsed, constants.GERMLINE_MODEL_NAME) == "germline.pt"
     assert getattr(parsed, constants.DEFAULT_ALLELE_FREQUENCY_NAME) == 1e-6
     assert getattr(parsed, constants.MIN_DEPTH_NAME) == 20
+    assert getattr(parsed, constants.EASY_STR_REGIONS_NAME) == "regions.bed"
     # the input and output are required
     for n in range(0, len(args), 2):
         with pytest.raises(SystemExit):
