@@ -210,6 +210,17 @@ def vcf_contig_ranks(input_vcf, contig_index_to_name_map) -> dict[str, int]:
     return {name: rank for rank, name in enumerate(names)}
 
 
+def vcf_contig_lengths(input_vcf) -> tuple[list[str], list[int]]:
+    """the names and lengths of the contigs of a VCF's header contig lines, or empty lists for a header without them"""
+    vcf = cyvcf2.VCF(input_vcf)
+    try:
+        names, lengths = list(vcf.seqnames), [int(length) for length in vcf.seqlens]
+    except AttributeError:  # cyvcf2's error for a header without contig lengths
+        names, lengths = [], []
+    vcf.close()
+    return names, lengths
+
+
 def position_key(contig_rank: int, position: int) -> int:
     """
     A variant's contig rank and position as one integer, which sorts like the records of a VCF sorted by position
