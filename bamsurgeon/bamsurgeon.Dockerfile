@@ -53,14 +53,14 @@ RUN wget https://github.com/samtools/samtools/releases/download/1.9/samtools-1.9
     && make install \
     && cd .. \
     && rm -rf samtools-1.9*
-# Download and install BWA 0.7.12
-RUN wget https://sourceforge.net/projects/bio-bwa/files/bwa-0.7.12.tar.bz2/download -O bwa-0.7.12.tar.bz2 \
-    && tar -xvjf bwa-0.7.12.tar.bz2 \
-    && cd bwa-0.7.12 \
-    && make \
-    && mv bwa /usr/local/bin/ \
-    && cd .. \
-    && rm -rf bwa-0.7.12 bwa-0.7.12.tar.bz2
+# Install BWA 0.7.15 and 0.7.17 as bwa-<version>; bam_surgeon.wdl realigns with the version of the original alignment
+# (BAMSURGEON_BWA).  Plain `bwa` is 0.7.17.  0.7.12 had no ALT-aware alignment.
+RUN for v in 0.7.15 0.7.17; do \
+        wget -q https://github.com/lh3/bwa/archive/refs/tags/v${v}.tar.gz -O bwa.tar.gz && tar xzf bwa.tar.gz \
+        && make -C bwa-${v} CFLAGS="-g -Wall -Wno-unused-function -O2 -fcommon" && cp bwa-${v}/bwa /usr/local/bin/bwa-${v} \
+        && rm -rf bwa-${v} bwa.tar.gz || exit 1; \
+    done \
+    && ln -s /usr/local/bin/bwa-0.7.17 /usr/local/bin/bwa
 # Retrieve and install velvet:1.2.10 from GitHub
 RUN wget https://github.com/dzerbino/velvet/archive/refs/tags/v1.2.10.tar.gz \
     && tar -xvzf v1.2.10.tar.gz \
@@ -81,8 +81,11 @@ RUN wget https://github.com/broadinstitute/picard/releases/download/2.18.9/picar
     && export BAMSURGEON_PICARD_JAR=/usr/local/bin/picard.jar
 # Install Pysam
 RUN pip install pysam==0.15.2
-# Retrieve and install bamsurgeon from GitHub
+# Retrieve and install bamsurgeon from GitHub, with our patch (see README.md): bwa binary and options from the
+# environment (for -I insert-size statistics), mutations on reads of any base quality and pairing, deletions padded at the
+# 3' end of reverse reads, and --phase to put each mutation on one haplotype
+COPY bamsurgeon-1.4.1.patch /tmp/
 RUN git clone https://github.com/adamewing/bamsurgeon.git --branch 1.4.1 \
-    && export PATH=$PATH:/usr/local/bin/ && cd bamsurgeon
+    && cd bamsurgeon && git apply /tmp/bamsurgeon-1.4.1.patch && rm /tmp/bamsurgeon-1.4.1.patch
 # Set default command
 CMD ["/bin/bash"]
