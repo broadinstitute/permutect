@@ -1,121 +1,178 @@
 version 1.0
 
+# DeepSomatic (https://github.com/google/deepsomatic) on a tumor-normal pair or a tumor alone, scattered over genomic
+# shards to run on small preemptible VMs:
+#   1. SplitIntervals splits the calling intervals, minus the masks, into BED shards.
+#   2. For each shard, SliceReads streams the reads overlapping the shard, padded, from the bucket into a small BAM, so
+#      that no task localizes a whole BAM.  DeepSomaticShard runs run_deepsomatic on the slices with --regions set to
+#      the unpadded shard, so that every candidate is called in exactly one shard and sees all of its reads.
+#   3. MergeVCFs merges the shards' VCFs, and Concordance optionally evaluates the merged VCF against a truth VCF.
+# The read slices are intermediate outputs as large as the BAMs, so on Terra run with "Delete intermediate outputs".
 workflow DeepSomatic {
     input {
+        # The reference and its index and sequence dictionary.  The tasks that stream from the bucket find the index and
+        # dictionary by name beside the FASTA.
         File ref_fasta
-        File ref_dict
         File ref_fai
+        File ref_dict
 
         File tumor_bam
         File tumor_bai
-        File normal_bam
-        File normal_bai
+        # the normal's reads, or unset for a tumor-only run
+        File? normal_bam
+        File? normal_bai
+        # ignore the normal and call the tumor alone, eg to compare a pair's tumor-only calls with its tumor-normal calls.
+        # Without normal_bam the run is tumor-only regardless.
+        Boolean tumor_only = false
 
-        # Can be WGS,WES,PACBIO,ONT,FFPE_WGS,FFPE_WES,WGS_TUMOR_ONLY,PACBIO_TUMOR_ONLY,ONT_TUMOR_ONLY
-        String model_type
+        # DeepSomatic's model is FFPE_ if is_ffpe, then WES if is_exome and WGS otherwise, then _TUMOR_ONLY for a tumor-only
+        # run, eg FFPE_WES or WGS_TUMOR_ONLY, unless model_type gives another, eg PACBIO.
+        Boolean is_exome = false
+        Boolean is_ffpe = false
+        String? model_type
 
-        File intervals
+        # the genomic intervals to call, minus the masks, as files that GATK accepts with -L and -XL, such as .interval_list
+        # or .bed files.  Without intervals, the whole genome is called.  For exomes, the intervals should be the capture
+        # targets or a subset of them, as Google's WES case study gives DeepSomatic the capture BED as its regions.
+        File? intervals
         File? masks
 
-        Int print_reads_mem = 8
-        Int print_reads_disk = 100
+        # Tumor-only models' population allele frequencies (DeepSomatic's AF channel) and the panel of normals with which
+        # tumor-only runs filter germline variants.  Without them, DeepSomatic uses the files in its docker image, which
+        # are GRCh38 only, so other references, such as b37, need their own, eg lifted over from those.  Tumor-normal runs
+        # use neither.
+        File? af_vcf
+        File? af_vcf_idx
+        File? pon
+        File? pon_idx
 
+        # the number of shards, by default 6 for exomes and 30 for genomes, which makes shards take about half an hour
+        Int? scatter_count
+
+        # extra arguments of run_deepsomatic, and comma-separated flag=value pairs for its make_examples step, which this
+        # workflow passes to run_deepsomatic's --make_examples_extra_args along with the AF VCF
         String deepsomatic_extra_args = ""
+        String make_examples_extra_args = ""
 
         File? truth_vcf    # used for evaluation
         File? truth_vcf_idx
 
         String gatk_docker = "us.gcr.io/broad-gatk/gatk"
-        String deepsomatic_docker = "us.gcr.io/broad-dsde-methods/davidben/deepsomatic"
-
-        Int scatter_count
-
+        String deepsomatic_docker = "google/deepsomatic:1.10.0"
         String? gcs_project_for_requester_pays
     }
 
-    # WDL version 1.0 does not have an empty Optional literal.  Such a literal is very useful because Terra has a bug
-    # where whenever a data table is updated, empty values silently and invisibly get converted to empty strings "".
-    # Thus it is useful to recognize empty strings and declare empty Optionals.  A declaration inside a conditional is
-    # an Optional outside of it, so NONE is always an empty Optional.
+    # Terra turns unset values in data tables into "" whenever a table is updated, so treat "" as unset.  WDL 1.0 has no
+    # empty Optional literal, but a declaration inside a conditional is an Optional outside of it, so NONE is always an
+    # empty Optional.
     if (false) {
         File NONE = ""
     }
+    File? normal_bam_hack = if select_first([normal_bam, ""]) == "" then NONE else normal_bam
+    File? normal_bai_hack = if select_first([normal_bai, ""]) == "" then NONE else normal_bai
+    File? intervals_hack = if select_first([intervals, ""]) == "" then NONE else intervals
+    File? masks_hack = if select_first([masks, ""]) == "" then NONE else masks
+    File? af_vcf_hack = if select_first([af_vcf, ""]) == "" then NONE else af_vcf
+    File? af_vcf_idx_hack = if select_first([af_vcf_idx, ""]) == "" then NONE else af_vcf_idx
+    File? pon_hack = if select_first([pon, ""]) == "" then NONE else pon
+    File? pon_idx_hack = if select_first([pon_idx, ""]) == "" then NONE else pon_idx
+    File? truth_vcf_hack = if select_first([truth_vcf, ""]) == "" then NONE else truth_vcf
+    String? model_type_hack = if select_first([model_type, ""]) == "" then NONE else model_type
+    String? gcs_project_for_requester_pays_hack = if select_first([gcs_project_for_requester_pays, ""]) == "" then NONE else gcs_project_for_requester_pays
 
-    call GetSampleName {
+    Boolean tumor_only_mode = tumor_only || !defined(normal_bam_hack)
+    String default_model_type = (if is_ffpe then "FFPE_" else "") + (if is_exome then "WES" else "WGS") + (if tumor_only_mode then "_TUMOR_ONLY" else "")
+    String model = select_first([model_type_hack, default_model_type])
+    Int num_shards = select_first([scatter_count, if is_exome then 6 else 30])
+
+    call SplitIntervals {
         input:
+            intervals = intervals_hack,
+            masks = masks_hack,
             ref_fasta = ref_fasta,
             ref_fai = ref_fai,
             ref_dict = ref_dict,
-            tumor_bam = tumor_bam,
-            tumor_bai = tumor_bai,
-            normal_bam = normal_bam,
-            normal_bai = normal_bai,
-            gcs_project_for_requester_pays = gcs_project_for_requester_pays,
+            scatter_count = num_shards,
+            gcs_project_for_requester_pays = gcs_project_for_requester_pays_hack,
             gatk_docker = gatk_docker
     }
 
-    call GetContigStrings {
-        input:
-            ref_dict = ref_dict
-    }
+    scatter (shard in SplitIntervals.shards) {
+        call SliceReads as SliceTumor {
+            input:
+                reads = tumor_bam,
+                reads_index = tumor_bai,
+                name = "tumor",
+                shard = shard,
+                num_shards = num_shards,
+                ref_fasta = ref_fasta,
+                ref_fai = ref_fai,
+                ref_dict = ref_dict,
+                gcs_project_for_requester_pays = gcs_project_for_requester_pays_hack,
+                gatk_docker = gatk_docker
+        }
 
+        if (!tumor_only_mode) {
+            call SliceReads as SliceNormal {
+                input:
+                    reads = select_first([normal_bam_hack]),
+                    reads_index = select_first([normal_bai_hack]),
+                    name = "normal",
+                    shard = shard,
+                    num_shards = num_shards,
+                    ref_fasta = ref_fasta,
+                    ref_fai = ref_fai,
+                    ref_dict = ref_dict,
+                    gcs_project_for_requester_pays = gcs_project_for_requester_pays_hack,
+                    gatk_docker = gatk_docker
+            }
+        }
 
-    #call SplitIntervals {
-    #    input:
-    #        intervals = intervals,
-    #        masked_intervals = masks,
-    #        ref_fasta = ref_fasta,
-    #        ref_fai = ref_fai,
-    #        ref_dict = ref_dict,
-    #        scatter_count = scatter_count,
-    #        gatk_docker = gatk_docker
-    #}
-
-    #scatter (contig in GetContigStrings.contigs ) {
-
-    #}
-
-            call Deepsomatic {
+        call DeepSomaticShard {
             input:
                 ref_fasta = ref_fasta,
-                ref_dict = ref_dict,
                 ref_fai = ref_fai,
-                tumor_bam = tumor_bam,
-                tumor_bai = tumor_bai,
-                tumor_sample = GetSampleName.tumor_sample,
-                normal_bam = normal_bam,
-                normal_bai = normal_bai,
-                normal_sample = GetSampleName.normal_sample,
-                model_type = model_type,
+                regions = shard,
+                tumor_reads = SliceTumor.slice,
+                tumor_reads_index = SliceTumor.slice_index,
+                normal_reads = SliceNormal.slice,
+                normal_reads_index = SliceNormal.slice_index,
+                model_type = model,
+                af_vcf = if tumor_only_mode then af_vcf_hack else NONE,
+                af_vcf_idx = if tumor_only_mode then af_vcf_idx_hack else NONE,
+                pon = if tumor_only_mode then pon_hack else NONE,
+                pon_idx = if tumor_only_mode then pon_idx_hack else NONE,
+                tumor_only = tumor_only_mode,
+                make_examples_extra_args = make_examples_extra_args,
                 deepsomatic_extra_args = deepsomatic_extra_args,
                 deepsomatic_docker = deepsomatic_docker
         }
+    }
 
+    call MergeVCFs {
+        input:
+            input_vcfs = DeepSomaticShard.output_vcf,
+            input_vcf_indices = DeepSomaticShard.output_vcf_idx,
+            gatk_docker = gatk_docker
+    }
 
-    #call MergeVCFs {
-    #    input:
-    #        input_vcfs = Deepsomatic.output_vcf,
-    #        input_vcf_indices = Deepsomatic.output_vcf_idx
-    #}
-
-
-
-    if (defined(truth_vcf)){
+    if (defined(truth_vcf_hack)) {
         call Concordance {
             input:
-                intervals = intervals,
-                masks = if masks == "" then NONE else masks,
-                truth_vcf = select_first([truth_vcf]),
+                intervals = intervals_hack,
+                masks = masks_hack,
+                truth_vcf = select_first([truth_vcf_hack]),
                 truth_vcf_idx = select_first([truth_vcf_idx]),
-                eval_vcf = Deepsomatic.output_vcf,
-                eval_vcf_idx = Deepsomatic.output_vcf_idx,
+                eval_vcf = MergeVCFs.merged_vcf,
+                eval_vcf_idx = MergeVCFs.merged_vcf_idx,
                 gatk_docker = gatk_docker
         }
     }
 
     output {
-        File deepsomatic_calls_vcf = Deepsomatic.output_vcf
-        File deepsomatic_calls_vcf_idx = Deepsomatic.output_vcf_idx
+        File deepsomatic_calls_vcf = MergeVCFs.merged_vcf
+        File deepsomatic_calls_vcf_idx = MergeVCFs.merged_vcf_idx
+        String deepsomatic_model_type = model
 
         File? fn = Concordance.fn
         File? fn_idx = Concordance.fn_idx
@@ -132,50 +189,199 @@ workflow DeepSomatic {
     }
 }
 
-task Deepsomatic {
+# Split the intervals minus the masks, or the whole reference, into BED files of about equal territory.
+task SplitIntervals {
     input {
+        File? intervals
+        File? masks
         File ref_fasta
-        File ref_dict
         File ref_fai
+        File ref_dict
+        Int scatter_count
+        String? split_intervals_extra_args
+        String? gcs_project_for_requester_pays
 
-        File tumor_bam
-        File tumor_bai
-        String tumor_sample
-        File normal_bam
-        File normal_bai
-        String normal_sample
-        String? contig
-        String model_type
-        String deepsomatic_extra_args
+        String gatk_docker
+        Int mem_gb = 4
+        Int preemptible = 3
+        Int max_retries = 1
+    }
 
-        String deepsomatic_docker
-
-        Int cpu = 32
-        Int mem_gb = 96
-        Int disk_gb = 500
-        Int boot_disk_gb = 10
-        Int max_retries = 0
-        Int preemptible = 0
+    parameter_meta {
+        intervals: {localization_optional: true}
+        masks: {localization_optional: true}
+        ref_fasta: {localization_optional: true}
+        ref_fai: {localization_optional: true}
+        ref_dict: {localization_optional: true}
     }
 
     command <<<
+        set -euo pipefail
+        mkdir interval-files
+        gatk --java-options "-Xmx~{mem_gb - 1}g" SplitIntervals \
+            -R ~{ref_fasta} \
+            ~{"-L " + intervals} \
+            ~{"-XL " + masks} \
+            -scatter ~{scatter_count} \
+            -O interval-files \
+            ~{"--gcs-project-for-requester-pays " + gcs_project_for_requester_pays} \
+            ~{split_intervals_extra_args}
 
+        for file in interval-files/*.interval_list; do
+            gatk IntervalListToBed --INPUT $file --OUTPUT $(basename ${file%.interval_list}).bed
+        done
+    >>>
+
+    runtime {
+        docker: gatk_docker
+        memory: mem_gb + " GB"
+        disks: "local-disk 10 HDD"
+        preemptible: preemptible
+        maxRetries: max_retries
+    }
+
+    output {
+        Array[File] shards = glob("*.bed")
+    }
+}
+
+# Stream the reads overlapping a shard, padded, from a BAM or CRAM in the bucket into a BAM and its index.
+task SliceReads {
+    input {
+        File reads
+        File reads_index
+        String name
+        File shard
+        # the shard's share of the reads, which sizes the disk
+        Int num_shards
+        # reads within this many bases of the shard are included, so that candidates near the shard's ends see all their
+        # reads, as do the windows that DeepSomatic realigns
+        Int padding = 1000
+        File ref_fasta
+        File ref_fai
+        File ref_dict
+        String? gcs_project_for_requester_pays
+
+        String gatk_docker
+        Int mem_gb = 4
+        Int preemptible = 3
+        Int max_retries = 1
+    }
+
+    parameter_meta {
+        reads: {localization_optional: true}
+        reads_index: {localization_optional: true}
+        ref_fasta: {localization_optional: true}
+        ref_fai: {localization_optional: true}
+        ref_dict: {localization_optional: true}
+    }
+
+    # at least 100 GB, since a persistent disk's throughput is proportional to its size
+    Int slice_gb = ceil(3 * size(reads, "GB") / num_shards)
+    Int disk_gb = if slice_gb + 20 > 100 then slice_gb + 20 else 100
+
+    command <<<
+        set -euo pipefail
+        # GATK's default read filter for PrintReads, WellformedReadFilter, is off, so that DeepSomatic sees the reads it
+        # would see in the BAM
+        gatk --java-options "-Xmx~{mem_gb - 1}g" PrintReads \
+            -R ~{ref_fasta} \
+            -I ~{reads} \
+            --read-index ~{reads_index} \
+            -L ~{shard} \
+            -ip ~{padding} \
+            --disable-tool-default-read-filters true \
+            -O ~{name}.bam \
+            ~{"--gcs-project-for-requester-pays " + gcs_project_for_requester_pays}
+
+        # GATK names the index ~{name}.bai
+        mv ~{name}.bai ~{name}.bam.bai
+    >>>
+
+    runtime {
+        docker: gatk_docker
+        memory: mem_gb + " GB"
+        cpu: 2
+        disks: "local-disk " + disk_gb + " SSD"
+        preemptible: preemptible
+        maxRetries: max_retries
+    }
+
+    output {
+        File slice = "~{name}.bam"
+        File slice_index = "~{name}.bam.bai"
+    }
+}
+
+# run_deepsomatic on one shard's read slices
+task DeepSomaticShard {
+    input {
+        File ref_fasta
+        File ref_fai
+        File regions
+        File tumor_reads
+        File tumor_reads_index
+        File? normal_reads
+        File? normal_reads_index
+        String model_type
+        Boolean tumor_only
+        File? af_vcf
+        File? af_vcf_idx
+        File? pon
+        File? pon_idx
+        String make_examples_extra_args
+        String deepsomatic_extra_args
+
+        String deepsomatic_docker
+        Int cpu = 16
+        # On DREAM challenge set 1, with the default 30 shards, the peak memory in use was 23 GB per shard for
+        # tumor-normal calls and 13 GB for tumor-only calls.
+        Int mem_gb = 32
+        Int boot_disk_gb = 10
+        Int preemptible = 3
+        Int max_retries = 1
+        # DeepSomatic's TensorFlow models are fastest with AVX-512.  On Google, Cromwell gives Ice Lake and Cascade Lake
+        # tasks N2 machines.
+        String cpu_platform = "Intel Ice Lake"
+    }
+
+    # the slices, examples about as large, and the reference and resources, but at least 100 GB, since a persistent
+    # disk's throughput is proportional to its size
+    Int data_gb = ceil(3 * (size(tumor_reads, "GB") + size(normal_reads, "GB")) + size(ref_fasta, "GB") + size(af_vcf, "GB") + size(pon, "GB")) + 20
+    Int disk_gb = if data_gb > 100 then data_gb else 100
+
+    command <<<
+        set -euo pipefail
+
+        # record the memory in use every 10 seconds, to report the peak
+        (while true; do awk '/^MemTotal/ {t = $2} /^MemAvailable/ {a = $2} END {print int((t - a) / 1024)}' /proc/meminfo >> memory_mb.txt; sleep 10; done) &
+        monitor_pid=$!
+
+        # the AF VCF goes to make_examples along with any other make_examples arguments
+        make_examples_args="~{make_examples_extra_args}"
+        af_vcf="~{af_vcf}"
+        if [ -n "$af_vcf" ]; then
+            make_examples_args="population_vcfs=${af_vcf}${make_examples_args:+,${make_examples_args}}"
+        fi
+
+        # tumor-only runs filter with the given panel of normals or else DeepSomatic's GRCh38 one
         run_deepsomatic \
             --model_type=~{model_type} \
             --ref=~{ref_fasta} \
-            ~{" --regions=" + contig} \
-            --reads_normal=~{normal_bam} \
-            --reads_tumor=~{tumor_bam} \
-            --output_vcf=output/output.vcf.gz \
-            --output_gvcf=output/output.g.vcf.gz \
-            --sample_name_tumor=~{tumor_sample} \
-            --sample_name_normal=~{normal_sample} \
+            --reads_tumor=~{tumor_reads} \
+            ~{"--reads_normal=" + normal_reads} \
+            --regions=~{regions} \
+            --output_vcf=output.vcf.gz \
             --num_shards=~{cpu} \
-            --logging_dir=output/logs \
-            --intermediate_results_dir output/intermediate_results_dir \
-            --use_default_pon_filtering=false \
-            --dry_run=false \
+            --logging_dir=logs \
+            --intermediate_results_dir=intermediate \
+            ~{"--pon_filtering=" + pon} \
+            ~{if tumor_only && !defined(pon) then "--use_default_pon_filtering=true" else ""} \
+            ${make_examples_args:+--make_examples_extra_args="${make_examples_args}"} \
             ~{deepsomatic_extra_args}
+
+        kill $monitor_pid
+        echo "peak memory in use: $(sort -n memory_mb.txt | tail -n 1) MB of ~{mem_gb} GB"
     >>>
 
     runtime {
@@ -183,18 +389,49 @@ task Deepsomatic {
         bootDiskSizeGb: boot_disk_gb
         memory: mem_gb + " GB"
         disks: "local-disk " + disk_gb + " SSD"
+        cpu: cpu
+        cpuPlatform: cpu_platform
         preemptible: preemptible
         maxRetries: max_retries
-        cpu: cpu
     }
 
     output {
-        File output_vcf = "output/output.vcf.gz"
-        File output_vcf_idx = "output/output.vcf.gz.tbi"
+        File output_vcf = "output.vcf.gz"
+        File output_vcf_idx = "output.vcf.gz.tbi"
     }
 }
 
+task MergeVCFs {
+    input {
+        Array[File] input_vcfs
+        Array[File] input_vcf_indices
 
+        String gatk_docker
+        Int mem_gb = 4
+        Int preemptible = 3
+        Int max_retries = 1
+    }
+
+    Int disk_gb = ceil(3 * size(input_vcfs, "GB")) + 10
+
+    command <<<
+        set -euo pipefail
+        gatk --java-options "-Xmx~{mem_gb - 1}g" MergeVcfs -I ~{sep=' -I ' input_vcfs} -O deepsomatic.vcf.gz
+    >>>
+
+    runtime {
+        docker: gatk_docker
+        memory: mem_gb + " GB"
+        disks: "local-disk " + disk_gb + " HDD"
+        preemptible: preemptible
+        maxRetries: max_retries
+    }
+
+    output {
+        File merged_vcf = "deepsomatic.vcf.gz"
+        File merged_vcf_idx = "deepsomatic.vcf.gz.tbi"
+    }
+}
 
 task Concordance {
     input {
@@ -205,9 +442,8 @@ task Concordance {
     	File eval_vcf
     	File eval_vcf_idx
 
-    	# runtime
-    	String gatk_docker = "us.gcr.io/broad-gatk/gatk"
-    	Int preemptible = 0
+    	String gatk_docker
+    	Int preemptible = 3
 	}
 
     command {
@@ -250,9 +486,9 @@ task Concordance {
     runtime {
         memory: "5 GB"
         bootDiskSizeGb: 12
-        docker: "${gatk_docker}"
+        docker: gatk_docker
         disks: "local-disk " + 100 + " HDD"
-        preemptible: select_first([preemptible, 2])
+        preemptible: preemptible
     }
 
     output {
@@ -268,369 +504,5 @@ task Concordance {
         File ftn_idx = "filtered_true_negatives.vcf.idx"
         File summary = "summary.txt"
         File filter_analysis = "filter-analysis.txt"
-    }
-}
-
-task GetSampleName {
-    input {
-        File ref_fasta
-        File ref_fai
-        File ref_dict
-        File tumor_bam
-        File tumor_bai
-        File? normal_bam
-        File? normal_bai
-        String? gcs_project_for_requester_pays
-
-        String gatk_docker
-        Int mem = 2
-        Int boot_disk_size = 10
-        Int preemptible = 0
-        Int max_retries = 0
-        Int disk_space = 10
-        Int cpu = 1
-    }
-
-
-    parameter_meta{
-        ref_fasta: {localization_optional: true}
-        ref_fai: {localization_optional: true}
-        ref_dict: {localization_optional: true}
-        tumor_bam: {localization_optional: true}
-        tumor_bai: {localization_optional: true}
-        normal_bam: {localization_optional: true}
-        normal_bai: {localization_optional: true}
-    }
-
-    command <<<
-        touch normal_names.txt
-        if [[ ! -z "~{normal_bam}" ]]; then
-            gatk GetSampleName -R ~{ref_fasta} -I ~{normal_bam} -O normal_names.txt -encode \
-                ~{"--gcs-project-for-requester-pays " + gcs_project_for_requester_pays}
-        fi
-
-        gatk GetSampleName -R ~{ref_fasta} -I ~{tumor_bam} -O tumor_names.txt -encode \
-                ~{"--gcs-project-for-requester-pays " + gcs_project_for_requester_pays}
-    >>>
-
-    runtime {
-        docker: gatk_docker
-        bootDiskSizeGb: boot_disk_size
-        memory: mem + " GB"
-        disks: "local-disk " + disk_space + " SSD"
-        preemptible: preemptible
-        maxRetries: max_retries
-        cpu: cpu
-    }
-
-    output {
-        String normal_sample = read_string("normal_names.txt")
-        String tumor_sample = read_string("tumor_names.txt")
-    }
-}
-
-
-task IntervalListToBed {
-    input {
-        String gatk_docker
-        File intervals
-
-        Int cpu = 2
-        Int mem_gb = 4
-        Int disk_gb = 100
-        Int boot_disk_gb = 4
-        Int max_retries = 0
-        Int preemptible = 0
-    }
-
-    command <<<
-        gatk IntervalListToBed --INPUT ~{intervals} --OUTPUT intervals.bed
-    >>>
-
-    runtime {
-        docker: gatk_docker
-        bootDiskSizeGb: boot_disk_gb
-        memory: mem_gb + " GB"
-        disks: "local-disk " + disk_gb + " SSD"
-        preemptible: preemptible
-        maxRetries: max_retries
-        cpu: cpu
-    }
-
-    output {
-        File output_bed = "intervals.bed"
-    }
-}
-
-
-
-task GetContigStrings {
-    input {
-        File ref_dict
-    }
-
-    command <<<
-        cat ~{ref_dict} | grep -v -E "random|chrUn|chrM|chrEBV|alt|HLA" | cut -f 2 | grep SN | sed 's/SN://g' > contigs.txt
-    >>>
-
-    output {
-        Array[String] contigs = read_lines("contigs.txt")
-    }
-
-    runtime {
-        docker: "quay.io/biocontainers/bedtools:2.31.0--hf5e1c6e_2"
-        cpu: 1
-        memory: "2 GB"
-        disk: "10 GB"
-        maxRetries: 0
-        preemptible: 0
-    }
-}
-
-# copied from PacBio's DeepSomatic WDL: https://github.com/PacificBiosciences/HiFi-somatic-WDL/blob/main/tasks/common.wdl
-# Use bedtools to split contigs
-task SplitContigs {
-  input {
-    File ref_fasta_index
-    Int chunk_size = 75000000
-    Int threads
-  }
-
-  Float file_size = ceil(size(ref_fasta_index, "GB") + 10)
-
-  command <<<
-  set -euxo pipefail
-
-  bedtools --version
-
-  echo "Splitting contigs for ~{ref_fasta_index}"
-  bedtools makewindows -g ~{ref_fasta_index} -w ~{chunk_size} > contigs.bed
-  grep -v -E "random|chrUn|chrM|chrEBV|alt|HLA" contigs.bed > noalt.bed
-  # Split the contig bed files into one file for each line
-  split -l 1 noalt.bed contigs_split.
-  # Add .bed to all the contigs_split file
-  for file in $(ls contigs_split.*); do mv $file $file.bed; done
-  >>>
-
-  output {
-    Array[File] contigs = glob("contigs_split.*.bed")
-  }
-
-  runtime {
-    docker: "quay.io/biocontainers/bedtools:2.31.0--hf5e1c6e_2"
-    cpu: threads
-    memory: "~{threads * 4} GB"
-    disk: file_size + " GB"
-    maxRetries: 2
-    preemptible: 1
-  }
-}
-
-task DeepSomaticPacBio {
-    input {
-        File tumor_bam
-        File? normal_bam
-        File tumor_bam_index
-        File? normal_bam_index
-        String tumor_sample
-        String? normal_sample
-        String model_type
-        File ref_fasta
-        File ref_fasta_index
-        File? contig
-        Int threads = 16
-        Int disk = 500
-    }
-
-    # Float file_size = ceil(size(tumor_bam, "GB") * 2 + size(normal_bam, "GB") * 2 + size(ref_fasta, "GB") + size(contig, "GB") + 20)
-
-    command <<<
-    set -euxo pipefail
-
-    /opt/deepvariant/bin/deepsomatic/run_deepsomatic --version
-
-    /opt/deepvariant/bin/deepsomatic/run_deepsomatic \
-        --model_type=~{model_type} \
-        ~{if defined(normal_bam) then "" else "--use_default_pon_filtering=true"} \
-        --ref=~{ref_fasta} \
-        ~{if (defined(normal_bam)) then "--reads_normal=~{normal_bam}" else ""} \
-        --reads_tumor=~{tumor_bam} \
-        --output_vcf=deepsomatic.vcf.gz \
-        --output_gvcf=deepsomatic.g.vcf.gz \
-        --sample_name_tumor=~{tumor_sample} \
-        ~{if (defined(normal_bam)) then "--sample_name_normal=~{normal_sample}" else ""} \
-        --num_shards=~{threads} \
-        --postprocess_variants_extra_args="--cpus=~{threads / 2},--num_partitions=~{threads / 2}" \
-        --logging_dir=logs \
-        ~{"--regions=" + contig}
-    >>>
-
-    output {
-        File deepsomatic_vcf = "deepsomatic.vcf.gz"
-        File deepsomatic_vcf_idx = "deepsomatic.vcf.gz.tbi"
-    }
-
-    runtime {
-        docker: "google/deepsomatic@sha256:d9797b8950bf615ec7010d1336b7ee0a2f12ea09323dc3585f7e9fe39b082bde"
-        cpu: threads
-        memory: "~{threads * 8} GB"
-        disks: "local-disk " + disk + " SSD"
-        maxRetries: 0
-        preemptible: 1
-    }
-}
-
-task MergeVCFs {
-    input {
-        Array[File] input_vcfs
-        Array[File] input_vcf_indices
-
-        Int mem = 8
-        Int boot_disk_size = 8
-        Int disk = 100
-        Int preemptible = 0
-        Int max_retries =  1
-        Int cpu = 1
-    }
-
-    command {
-        set -e
-        gatk MergeVcfs -I ~{sep=' -I ' input_vcfs} -O merged.vcf
-    }
-
-    runtime {
-        docker: "us.gcr.io/broad-gatk/gatk"
-        bootDiskSizeGb: boot_disk_size
-        memory: mem + " GB"
-        disks: "local-disk " + disk + " HDD"
-        preemptible: preemptible
-        maxRetries: max_retries
-        cpu: cpu
-    }
-
-    output {
-        File merged_vcf = "merged.vcf"
-        File merged_vcf_idx = "merged.vcf.idx"
-    }
-}
-
-task SplitIntervals {
-    input {
-        File? intervals
-        File? masked_intervals
-        File ref_fasta
-        File ref_fai
-        File ref_dict
-        Int scatter_count
-        String? split_intervals_extra_args
-
-        # runtime
-        String gatk_docker
-        Int mem = 4
-        Int boot_disk_size = 5
-        Int disk = 10
-
-    }
-
-    parameter_meta{
-        intervals: {localization_optional: true}
-        masked_intervals: {localization_optional: true}
-        ref_fasta: {localization_optional: true}
-        ref_fai: {localization_optional: true}
-        ref_dict: {localization_optional: true}
-    }
-
-    command <<<
-        set -e
-
-        mkdir interval-files
-        gatk SplitIntervals \
-            -R ~{ref_fasta} \
-            ~{"-L " + intervals} \
-            ~{"-XL " + masked_intervals} \
-            -scatter ~{scatter_count} \
-            -O interval-files \
-            ~{split_intervals_extra_args}
-        cp interval-files/*.interval_list .
-
-        for file in *.interval_list; do
-            gatk IntervalListToBed --INPUT $file --OUTPUT ${file%.interval_list}.bed
-        done
-    >>>
-
-    runtime {
-        docker: gatk_docker
-        bootDiskSizeGb: boot_disk_size
-        memory: mem + " GB"
-        disks: "local-disk " + disk + " HDD"
-        preemptible: 0
-        maxRetries: 0
-        cpu: 1
-    }
-
-    output {
-        Array[File] interval_files = glob("*.bed")
-    }
-}
-
-task MakeCramForIntervals {
-    input {
-        String gatk_docker
-        String? gcs_project_for_requester_pays
-        File original_bam       # this can be a BAM or CRAM
-        File original_bam_idx
-        File ref_fasta          # GATK PrintReads requires a reference for CRAMs
-        File ref_fai
-        File ref_dict
-        File intervals
-
-        Int cpu = 2
-        Int num_threads = 4
-        Int mem_gb = 8
-        Int disk_gb = 100
-        Int boot_disk_gb = 5
-        Int max_retries = 0
-        Int preemptible = 1
-    }
-
-    parameter_meta{
-        intervals: {localization_optional: true}
-        ref_fasta: {localization_optional: true}
-        ref_fai: {localization_optional: true}
-        ref_dict: {localization_optional: true}
-        original_bam: {localization_optional: true}
-        original_bam_idx: {localization_optional: true}
-    }
-
-    command <<<
-        # this command also produces the accompanying index hla.bai
-        gatk PrintReads -R ~{ref_fasta} -I ~{original_bam} -L ~{intervals} -O restricted.cram \
-            ~{"--gcs-project-for-requester-pays " + gcs_project_for_requester_pays}
-
-        ls .
-
-        # OH DEAR! HORRID GATK BUG!  The index is named restricted.cram.bai
-        # That's disgusting!!!!!
-        mv restricted.cram.bai restricted.cram.crai
-
-
-        # samtools sort -@ ~{num_threads} hla-unsorted.bam > hla.bam
-        # gatk BuildBamIndex -I hla.bam
-        # gatk ValidateSamFile -I hla.bam
-    >>>
-
-    runtime {
-        docker: gatk_docker
-        bootDiskSizeGb: boot_disk_gb
-        memory: mem_gb + " GB"
-        disks: "local-disk " + disk_gb + " SSD"
-        preemptible: preemptible
-        maxRetries: max_retries
-        cpu: cpu
-    }
-
-    output {
-        File restricted_cram = "restricted.cram"
-        File restricted_crai = "restricted.cram.crai"
     }
 }
