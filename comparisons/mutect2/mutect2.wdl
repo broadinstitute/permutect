@@ -691,10 +691,11 @@ task LearnReadOrientationModel {
       Int? disk_space
     }
 
-    # memory in MB and disk in GB, from the F1R2 counts (for a genome's 80 MB, a heap of 150 MB; they extract to 5 times
-    # their size)
+    # memory in MB and disk in GB.  Memory is fixed: GATK 4.7.0.0's LearnReadOrientationModel ran out of memory on SEQC2's
+    # FFPE genomes at 2.1 GB, though their F1R2 counts are small, and needed 8 GB on FFG_IL_TN_24h.  The F1R2 counts
+    # extract to 5 times their size.
     Float f1r2_gb = size(f1r2_tar_gz, "GB")
-    Int machine_mem = select_first([mem, 2000 + ceil(4000 * f1r2_gb)])
+    Int machine_mem = select_first([mem, 8000])
     Int command_mem = machine_mem - 500
     Int disk_needed = ceil(6 * f1r2_gb) + 5 + runtime_params.emergency_extra_disk
     Int disk = select_first([disk_space, if disk_needed > 10 then disk_needed else 10])
