@@ -1,0 +1,272 @@
+diff -ruN a/bin/addindel.py b/bin/addindel.py
+--- a/bin/addindel.py
++++ b/bin/addindel.py
+@@ -132,16 +132,20 @@
+         orig_name, readpos, pairend = readname.split(',')
+         readtrack[orig_name].append('%s,%s' % (readpos, pairend))
+ 
+-    usedreads = 0
+-    newreadlist = []
++    if args.phase:
++        newreadlist = mutation.phased_readlist(args, bamfile, chrom, list(range(start - 1, max(end, start + 1))), readtrack,
++                                               outreads, mutmates, vaf, mutid)
++    else:
++        usedreads = 0
++        newreadlist = []
+ 
+-    for orig_name in readtrack:
+-        for read_instance in readtrack[orig_name]:
+-            newreadlist.append(orig_name + ',' + read_instance)
+-            usedreads += 1
++        for orig_name in readtrack:
++            for read_instance in readtrack[orig_name]:
++                newreadlist.append(orig_name + ',' + read_instance)
++                usedreads += 1
+ 
+-        if usedreads >= lastread:
+-            break
++            if usedreads >= lastread:
++                break
+ 
+     readlist = newreadlist
+ 
+@@ -382,6 +386,7 @@
+     parser.add_argument('--ignorepileup', action='store_true', default=False, help="do not check pileup depth in mutation regions")
+     parser.add_argument('--tmpdir', default='addindel.tmp', help='temporary directory (default=addindel.tmp)')
+     parser.add_argument('--seed', default=None, help='seed random number generation')
++    parser.add_argument('--phase', action='store_true', default=False, help='put the mutation on one haplotype, phased with nearby germline hets (else reads are picked at random)')
+     args = parser.parse_args()
+ 
+     if 'BAMSURGEON_PICARD_JAR' in os.environ:
+diff -ruN a/bin/addsnv.py b/bin/addsnv.py
+--- a/bin/addsnv.py
++++ b/bin/addsnv.py
+@@ -177,16 +177,20 @@
+         orig_name, readpos, pairend = readname.split(',')
+         readtrack[orig_name].append('%s,%s' % (readpos, pairend))
+ 
+-    usedreads = 0
+-    newreadlist = []
++    if args.phase:
++        newreadlist = mutation.phased_readlist(args, bamfile, chrom, [p - 1 for p in mutpos_list], readtrack, outreads,
++                                               mutmates, vaf, hapstr)
++    else:
++        usedreads = 0
++        newreadlist = []
+ 
+-    for orig_name in readtrack:
+-        for read_instance in readtrack[orig_name]:
+-            newreadlist.append(orig_name + ',' + read_instance)
+-            usedreads += 1
++        for orig_name in readtrack:
++            for read_instance in readtrack[orig_name]:
++                newreadlist.append(orig_name + ',' + read_instance)
++                usedreads += 1
+ 
+-        if usedreads >= lastread:
+-            break
++            if usedreads >= lastread:
++                break
+ 
+     readlist = newreadlist
+ 
+@@ -472,6 +476,7 @@
+     parser.add_argument('--alignopts', default=None, help='aligner-specific options as comma delimited list of option1:value1,option2:value2,...')
+     parser.add_argument('--tmpdir', default='addsnv.tmp', help='temporary directory (default=addsnv.tmp)')
+     parser.add_argument('--seed', default=None, help='seed random number generation')
++    parser.add_argument('--phase', action='store_true', default=False, help='put the mutation on one haplotype, phased with nearby germline hets (else reads are picked at random)')
+     args = parser.parse_args()
+ 
+     if 'BAMSURGEON_PICARD_JAR' in os.environ:
+diff -ruN a/bin/bamsurgeon/aligners.py b/bin/bamsurgeon/aligners.py
+--- a/bin/bamsurgeon/aligners.py
++++ b/bin/bamsurgeon/aligners.py
+@@ -184,10 +184,17 @@
+ 
+     sam_cmd = []
+ 
++    # BAMSURGEON_BWA picks the bwa binary and BAMSURGEON_BWA_MEM_ARGS replaces the default '-Y -M' options, e.g. to
++    # match the options of the original alignment and to pass fixed insert-size statistics with -I.  Without -I, bwa
++    # estimates insert sizes from the few dozen pairs of a single mutation, which often fails and turns proper pairs
++    # into improper ones with low MAPQ.
++    bwa = os.environ.get('BAMSURGEON_BWA', 'bwa')
++    mem_args = os.environ.get('BAMSURGEON_BWA_MEM_ARGS', '-Y -M').split()
++
+     if paired:
+-        sam_cmd  = ['bwa', 'mem', '-Y', '-t', str(threads), '-M', '-p', fastaref, fastq] # interleaved
++        sam_cmd  = [bwa, 'mem', '-t', str(threads)] + mem_args + ['-p', fastaref, fastq] # interleaved
+     else:
+-        sam_cmd  = ['bwa', 'mem', '-Y', '-t', str(threads), '-M', fastaref, fastq] # single-end
++        sam_cmd  = [bwa, 'mem', '-t', str(threads)] + mem_args + [fastaref, fastq] # single-end
+ 
+     assert len(sam_cmd) > 0
+ 
+diff -ruN a/bin/bamsurgeon/mutation.py b/bin/bamsurgeon/mutation.py
+--- a/bin/bamsurgeon/mutation.py
++++ b/bin/bamsurgeon/mutation.py
+@@ -1,7 +1,8 @@
+ #!/usr/bin/env python
+ 
+ from bamsurgeon.common import *
+-from collections import OrderedDict as od
++from collections import Counter, OrderedDict as od
++import random
+ import subprocess
+ 
+ import logging
+@@ -147,12 +148,22 @@
+         right = ref.fetch(chrom, end, end+(len(read.seq) - len(left)))
+ 
+     else:
+-        logger.debug("DEBUG: DEL: del starts and ends within read.") 
++        logger.debug("DEBUG: DEL: del starts and ends within read.")
+ 
+         assert end_in_read <= orig_len and start_in_read >= 0 # deletion contained within the read
+         left  = read.seq[:start_in_read]
+         right = read.seq[end_in_read:]
+-        right += ref.fetch(chrom, read.pos+len(read.seq), read.pos+len(read.seq)+(len(read.seq)-len(left)-len(right)))
++        missing = orig_len - len(left) - len(right)
++        # the read keeps its 5' end, so the bases it no longer spends on the deleted sequence come from the reference
++        # beyond its 3' end: on the right for forward reads, on the left for reverse reads
++        if read.is_reverse:
++            lclip = read.cigartuples[0][1] if read.cigartuples[0][0] == 4 else 0
++            first = read.reference_start - lclip
++            left = ref.fetch(chrom, max(0, first - missing), first) + left
++        else:
++            rclip = read.cigartuples[-1][1] if read.cigartuples[-1][0] == 4 else 0
++            last = read.reference_end + rclip
++            right += ref.fetch(chrom, last, last + missing)
+ 
+     if debug:
+         logger.debug("DEBUG: DEL: newseq: %s" % (left + right))
+@@ -160,6 +171,118 @@
+     return left + right
+ 
+ 
++def find_hets(bamfile, chrom, center, window=1000, exclude=(), min_depth=10, min_minor_count=3, min_minor_frac=0.2):
++    ''' germline heterozygous SNP candidates within window of center (0-based): {pos: (major base, minor base)} '''
++    start = max(0, center - window)
++    end = min(bamfile.get_reference_length(chrom), center + window)
++    if end <= start:
++        return {}
++    counts = bamfile.count_coverage(chrom, start, end, quality_threshold=20, read_callback='all')
++    hets = {}
++    for i in range(end - start):
++        c = [counts[b][i] for b in range(4)]
++        depth = sum(c)
++        if depth < min_depth or start + i in exclude:
++            continue
++        order = sorted(range(4), key=lambda b: -c[b])
++        major, minor = c[order[0]], c[order[1]]
++        if minor >= min_minor_count and minor >= min_minor_frac * (major + minor) and major + minor >= 0.9 * depth:
++            hets[start + i] = ('ACGT'[order[0]], 'ACGT'[order[1]])
++    return hets
++
++
++def observe_alleles(reads, hets):
++    ''' alleles (0 = major, 1 = minor) that the reads of one molecule carry at het positions: {pos: allele} '''
++    obs = {}
++    for read in reads:
++        if read is None or read.query_sequence is None:
++            continue
++        seq, quals = read.query_sequence, read.query_qualities
++        for qpos, rpos in read.get_aligned_pairs(matches_only=True):
++            if rpos not in hets or (quals is not None and quals[qpos] < 13):
++                continue
++            allele = hets[rpos].index(seq[qpos]) if seq[qpos] in hets[rpos] else None
++            if allele is None:
++                continue
++            obs[rpos] = allele if obs.get(rpos, allele) == allele else -1  # -1: overlapping mates disagree
++    return {p: a for p, a in obs.items() if a >= 0}
++
++
++def phase_molecules(observations):
++    ''' observations: {molecule: {het pos: allele}} -> {molecule: (block, haplotype 0/1) or None}.  Hets are phased
++        greedily into blocks: a block starts from the most observed unphased het and grows by the het best linked to it
++        (|score| >= 2; each molecule observing both counts +1 if consistent with the orientation so far, else -1).
++        Blocks that no molecule links have unknown relative phase. '''
++    n_obs = Counter(p for obs in observations.values() for p in obs)
++    orient, block_of, remaining, block = {}, {}, set(n_obs), 0
++    while remaining:
++        anchor = max(sorted(remaining), key=lambda p: n_obs[p])
++        orient[anchor], block_of[anchor] = 0, block  # haplotype = allele XOR orient
++        remaining.discard(anchor)
++        while True:
++            best, best_score = None, 0
++            for p in sorted(remaining):
++                score = sum((1 if (obs[q] ^ orient[q]) == obs[p] else -1) for obs in observations.values() if p in obs
++                            for q in obs if block_of.get(q) == block)
++                if abs(score) > abs(best_score):
++                    best, best_score = p, score
++            if best is None or abs(best_score) < 2:
++                break
++            orient[best], block_of[best] = (0 if best_score > 0 else 1), block
++            remaining.discard(best)
++        block += 1
++    haps = {}
++    for m, obs in observations.items():
++        votes = {}
++        for p, a in obs.items():
++            votes[block_of[p]] = votes.get(block_of[p], 0) + (1 if (a ^ orient[p]) == 0 else -1)
++        b = max(sorted(votes), key=lambda k: abs(votes[k])) if votes else None
++        haps[m] = None if b is None or votes[b] == 0 else (b, 0 if votes[b] > 0 else 1)
++    return haps
++
++
++def pick_phased(names, haps, vaf, minmut):
++    ''' choose the mutant molecules as a real heterozygous mutation would: in each phase block a random haplotype
++        carries it, so its molecules are mutant with probability 2*vaf, the other haplotype's with probability
++        max(0, 2*vaf - 1), and unphased molecules with probability vaf.  Tops up to minmut molecules, preferring the
++        mutant haplotype. '''
++    mutant = {b: random.randint(0, 1) for b in sorted(set(h[0] for h in haps.values() if h is not None))}
++    p_same, p_other = min(1.0, 2 * vaf), max(0.0, 2 * vaf - 1)
++
++    def on_mutant(name):
++        h = haps.get(name)
++        return None if h is None else h[1] == mutant[h[0]]
++
++    chosen = []
++    for name in names:
++        m = on_mutant(name)
++        if random.random() < (vaf if m is None else (p_same if m else p_other)):
++            chosen.append(name)
++    if len(chosen) < minmut:
++        same = [n for n in names if n not in chosen and on_mutant(n)]
++        unphased = [n for n in names if n not in chosen and on_mutant(n) is None]
++        random.shuffle(same)
++        random.shuffle(unphased)
++        chosen += (same + unphased)[:minmut - len(chosen)]
++    return set(chosen), len(mutant)
++
++
++def phased_readlist(args, bamfile, chrom, mutpositions, readtrack, outreads, mutmates, vaf, mutid):
++    ''' --phase: the read instances ('name,pos,pairend') to mutate, chosen by haplotype '''
++    names = sorted(readtrack)
++    reads_by_name = {}
++    for extqname, read in outreads.items():
++        reads_by_name.setdefault(read.query_name, []).append(read)
++        reads_by_name[read.query_name].append(mutmates.get(extqname))
++    exclude = set(range(min(mutpositions) - 5, max(mutpositions) + 6))
++    hets = find_hets(bamfile, chrom, min(mutpositions), exclude=exclude)
++    haps = phase_molecules({n: observe_alleles(reads_by_name.get(n, []), hets) for n in names})
++    chosen, n_blocks = pick_phased(names, haps, vaf, int(args.minmutreads))
++    logger.info("%s phasing: %d hets in %d blocks, %d of %d molecules phased, picked %d molecules" %
++                (mutid, len(hets), n_blocks, sum(1 for h in haps.values() if h is not None), len(names), len(chosen)))
++    return [n + ',' + inst for n in names if n in chosen for inst in readtrack[n]]
++
++
+ def find_mate(read, bam):
+     ''' AlignmentFile.mate() can return a non-primary alignment, so use this function instead '''
+     chrom = read.next_reference_name
+@@ -184,7 +307,10 @@
+ 
+     maxfrac = None
+ 
+-    for pcol in bamfile.pileup(reference=chrom, start=mutstart-1, end=mutend+1, max_depth=int(args.maxdepth), ignore_overlaps=False):
++    # min_base_quality=0 and ignore_orphans=False: a real mutation is carried by every read of the mutant molecules,
++    # including low-quality bases and reads that are not in a proper pair (pysam's defaults skip both)
++    for pcol in bamfile.pileup(reference=chrom, start=mutstart-1, end=mutend+1, max_depth=int(args.maxdepth), ignore_overlaps=False,
++                               min_base_quality=0, ignore_orphans=False):
+         if pcol.pos:
+             if args.ignorepileup and (pcol.pos < mutstart-1 or pcol.pos > mutend+1):
+                 continue
