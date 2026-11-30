@@ -6,7 +6,7 @@ from torch import IntTensor
 from torch.distributions import Beta
 from torch.nn.utils import parametrize
 
-from permutect.architecture.parameterizations import PositiveNumber
+from permutect.architecture.parameterizations import BoundedNumber
 from permutect.architecture.spectra.spectrum import Spectrum
 from permutect.architecture.spectra.spectrum import allele_fraction_grid
 from permutect.utils.array_utils import index_tensor
@@ -15,6 +15,13 @@ from permutect.utils.stats_utils import beta_binomial_log_lk
 
 DEPTH_CUTOFFS = [10, 20]
 NUM_DEPTH_BINS = len(DEPTH_CUTOFFS) + 1
+
+# The upper bound of the beta-binomials' alpha and beta, which bounds their concentration alpha + beta by twice it.  Alt
+# counts no more dispersed than a binomial's, such as a synthetic tumor's, have their maximum likelihood at infinite
+# concentration, and unbounded, the posterior model's EM followed that direction until beta_binomial_log_lk's float32
+# lgamma differences were noise and L-BFGS overflowed the parameters into NaN.  Up to a concentration of 6000, a
+# beta-binomial is within about 0.01 nats of a binomial even at a depth of 1000, and float32 is accurate to about 0.01.
+MAX_BETA_PARAMETER = 3000.0
 
 
 # the bin is the number of cutoffs that are met or exceeded
@@ -34,10 +41,10 @@ class ArtifactSpectra(Spectrum):
         self.D = NUM_DEPTH_BINS
 
         self.alpha_dv = torch.nn.Parameter(2 * torch.ones(self.D, self.V))
-        parametrize.register_parametrization(self, "alpha_dv", PositiveNumber())
+        parametrize.register_parametrization(self, "alpha_dv", BoundedNumber(0, MAX_BETA_PARAMETER))
 
         self.beta_dv = torch.nn.Parameter(30 * torch.ones(self.D, self.V))
-        parametrize.register_parametrization(self, "beta_dv", PositiveNumber())
+        parametrize.register_parametrization(self, "beta_dv", BoundedNumber(0, MAX_BETA_PARAMETER))
 
     """
     here x is a 2D tensor, 1st dimension batch, 2nd dimension being features that determine which Beta mixture to use

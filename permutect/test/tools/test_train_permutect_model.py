@@ -67,7 +67,7 @@ def test_refine_artifact_model():
     training_tensorboard_dir = tempfile.TemporaryDirectory()
 
     argv = ["--" + constants.TRAIN_TAR_NAME, PREPROCESSED_DATA]
-    argv += ["--" + constants.PRETRAINED_ARTIFACT_MODEL_NAME, PERMUTECT_V0_9_2_ARTIFACT_MODEL]
+    argv += ["--" + constants.PRETRAINED_ARTIFACT_MODEL_NAME, RELEASE_ARTIFACT_MODEL]
     argv += ["--" + constants.TRAINABLE_PARAMETERS_NAME, "WHOLE_MODEL"]
     argv += ["--" + constants.BATCH_SIZE_NAME, "64"]
     argv += ["--" + constants.NUM_WORKERS_NAME, "0"]
@@ -83,7 +83,7 @@ def test_refine_artifact_model():
     events.Reload()
 
     # the refined model keeps the pretrained model's hyperparameters, not the defaults, and training changed its weights
-    pretrained, refined = load_model(PERMUTECT_V0_9_2_ARTIFACT_MODEL), load_model(saved_model)
+    pretrained, refined = load_model(RELEASE_ARTIFACT_MODEL), load_model(saved_model)
     assert vars(refined._params) == vars(pretrained._params)
     assert any(not torch.equal(p, q) for p, q in zip(refined.parameters(), pretrained.parameters()))
     assert events.Tags()["scalars"]
@@ -92,7 +92,7 @@ def test_refine_artifact_model():
 def test_train_artifact_model_with_torchrun(tmp_path):
     # as the WDL runs it on a machine with several GPUs, here in two processes on the CPU
     argv = ["--" + constants.TRAIN_TAR_NAME, PREPROCESSED_DATA]
-    argv += ["--" + constants.PRETRAINED_ARTIFACT_MODEL_NAME, PERMUTECT_V0_9_2_ARTIFACT_MODEL]
+    argv += ["--" + constants.PRETRAINED_ARTIFACT_MODEL_NAME, RELEASE_ARTIFACT_MODEL]
     argv += ["--" + constants.BATCH_SIZE_NAME, "64"]
     argv += ["--" + constants.NUM_EPOCHS_NAME, "1"]
     argv += ["--" + constants.OUTPUT_NAME, str(tmp_path / "model.pt")]

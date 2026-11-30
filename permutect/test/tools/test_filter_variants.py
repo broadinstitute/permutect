@@ -58,7 +58,7 @@ from permutect.utils.enums import Variation
 
 # the arguments of the end-to-end filtering runs, including brief test-time adaptation
 SHARED_FILTERING_ARGS = {
-    constants.ARTIFACT_MODEL_NAME: PERMUTECT_V0_9_2_ARTIFACT_MODEL,
+    constants.ARTIFACT_MODEL_NAME: RELEASE_ARTIFACT_MODEL,
     constants.TRAINABLE_PARAMETERS_NAME: "CLUSTERING",
     constants.GENOMIC_SPAN_NAME: "60000000",
     constants.BATCH_SIZE_NAME: "64",
@@ -82,9 +82,9 @@ def record_filters(record) -> set:
 @pytest.fixture(scope="module")
 def seqc2_filtering(tmp_path_factory) -> SimpleNamespace:
     """
-    filter_variants on SEQC2's WES chr20 data after pre_permutect_filtering, with a germline model and a read orientation
-    model, run twice.  The first run records what it prints and the CompactPosteriorData, PosteriorResults and
-    SummaryWriters that it makes.
+    filter_variants on SEQC2's WES chr20 data after pre_permutect_filtering, with a germline model, a read orientation
+    model and the release's slippage model, run twice.  The first run records what it prints and the
+    CompactPosteriorData, PosteriorResults and SummaryWriters that it makes.
     """
     directory = tmp_path_factory.mktemp("seqc2_filtering")
     pre_filtered_vcf = run_pre_permutect_filtering(MUTECT2_SEQC2_WES_VCF, HG38_CHR20_REFERENCE)
@@ -105,6 +105,7 @@ def seqc2_filtering(tmp_path_factory) -> SimpleNamespace:
             constants.CONTIGS_TABLE_NAME: HG38_CONTIGS_TABLE,
             constants.GERMLINE_MODEL_NAME: str(germline_model),
             constants.READ_ORIENTATION_MODEL_NAME: str(read_orientation_model),
+            constants.SLIPPAGE_MODEL_NAME: SEQC2_WES_SLIPPAGE_MODEL,
             constants.OUTPUT_NAME: output_vcf,
             constants.TENSORBOARD_DIR_NAME: str(directory / f"{name}-tensorboard"),
             constants.SPECTRUM_BATCH_SIZE_NAME: "256",
@@ -203,23 +204,20 @@ def test_filtering_on_seqc2_wes_chr20(seqc2_filtering):
             values = v.INFO.get(info_key)
             assert values is None or len(values) == len(Call)
 
-    # variants with trusted artifact filters keep them and are seen by the posterior model as definite artifacts or
-    # normal artifacts, while variants that Mutect2 filtered for contamination are scored by the posterior model, which
-    # has its own contamination call
-    mutect2_contamination = {
-        (v.CHROM, v.POS, v.REF, v.ALT[0]) for v in input_records if "contamination" in record_filters(v)
-    }
-    num_scored_mutect2_contamination, num_artifact_filtered = 0, 0
+    # as in permutect.wdl, FilterMutectCalls hasn't filtered Mutect2's VCF, so the only filters are
+    # pre_permutect_filtering's trusted artifact filters and filter_variants' own.  Variants with trusted artifact
+    # filters keep them and are seen by the posterior model as definite artifacts or normal artifacts.
+    own_filters = set(FILTER_NAMES_OF_CALLS) | {filter_variants.ORIENTATION_FILTER}
+    num_artifact_filtered = 0
     for v in output_records:
         filters = record_filters(v)
+        assert filters <= own_filters | filter_variants.TRUSTED_ARTIFACT_FILTERS, f"{v.CHROM}:{v.POS} {filters}"
         posterior_probs = v.INFO.get(filter_variants.POST_PROB_INFO_KEY)
-        if (v.CHROM, v.POS, v.REF, v.ALT[0]) in mutect2_contamination and posterior_probs is not None:
-            num_scored_mutect2_contamination += 1
         if filters & filter_variants.TRUSTED_ARTIFACT_FILTERS:
             num_artifact_filtered += 1
             assert posterior_probs[Call.ARTIFACT] + posterior_probs[Call.NORMAL_ARTIFACT] == pytest.approx(1, abs=0.01)
             assert v.INFO.get(filter_variants.ARTIFACT_LOD_INFO_KEY) is None
-    assert num_scored_mutect2_contamination > 0 and num_artifact_filtered > 0
+    assert num_artifact_filtered > 0
 
     target_records = [v for v in output_records if v.CHROM == "chr20" and v.POS == 4932703]
     assert len(target_records) == 1
@@ -233,18 +231,22 @@ def test_filtering_on_seqc2_wes_chr20(seqc2_filtering):
             assert find_variant_type(v) == Variation.SNV
             assert FILTER_NAMES_OF_CALLS[Call.SEQ_ERROR] not in record_filters(v)
 
-    # Mutect2's slippage filter isn't trusted, so the posterior model scores the variants it filtered.  The posterior
-    # model's own slippage calls are one-unit indels of STRs of at least the minimum length.
-    mutect2_slippage = {(v.CHROM, v.POS, v.REF, v.ALT[0]) for v in input_records if "slippage" in record_filters(v)}
-    num_scored_mutect2_slippage, num_slippage_calls = 0, 0
+    # the posterior model's slippage calls are STR indels that the release's slippage model lets be slippage: with its
+    # learned likelihoods, changes of one or two units of STRs with units of up to five bases, at least as long as
+    # CollectSTRSlippageCounts' STRs, and as in FilterMutectCalls, changes of one unit of other STRs of at least the
+    # minimum length
+    num_slippage_calls = 0
     for v in output_records:
         scored = v.INFO.get(filter_variants.POST_PROB_INFO_KEY) is not None
-        num_scored_mutect2_slippage += scored and (v.CHROM, v.POS, v.REF, v.ALT[0]) in mutect2_slippage
-        if scored and "slippage" in record_filters(v):
+        if scored and FILTER_NAMES_OF_CALLS[Call.SLIPPAGE] in record_filters(v):
             num_slippage_calls += 1
             assert find_variant_type(v) in INDEL_VARIATIONS
-            assert abs(str_repeat_count_change(v)) == 1 and str_repeat_lengths(v)[1] >= MIN_SLIPPAGE_STR_LENGTH
-    assert num_scored_mutect2_slippage > 0 and num_slippage_calls > 0
+            (unit_length, length), change = str_repeat_lengths(v), abs(str_repeat_count_change(v))
+            min_length = min_str_lengths(torch.tensor(float(unit_length))).item()
+            learned = 1 <= unit_length <= 5 and change in (1, 2) and length >= min_length
+            like_filter_mutect_calls = unit_length > 5 and change == 1 and length >= MIN_SLIPPAGE_STR_LENGTH
+            assert learned or like_filter_mutect_calls, f"{v.CHROM}:{v.POS}"
+    assert num_slippage_calls > 0
 
 
 def test_filtering_is_deterministic(seqc2_filtering):
@@ -499,8 +501,8 @@ def test_annotated_alt_orientation_counts_come_from_the_vcf():
 
 
 def save_dropout_model(path):
-    # the v0.9.2 hyperparameters with dropout, which makes the artifact logits random in training mode
-    saved = torch.load(PERMUTECT_V0_9_2_ARTIFACT_MODEL, map_location="cpu", weights_only=False)
+    # the release model's hyperparameters with dropout, which makes the artifact logits random in training mode
+    saved = torch.load(RELEASE_ARTIFACT_MODEL, map_location="cpu", weights_only=False)
     hyperparams = saved[constants.HYPERPARAMS_NAME]
     hyperparams.dropout_p = 0.3
     model = ArtifactModel(

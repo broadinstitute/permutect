@@ -111,7 +111,9 @@ def run_permutect_wdl(
         open(placeholder, "w").close()
 
     inputs = {
-        "Permutect.artifact_model": PERMUTECT_V0_9_2_ARTIFACT_MODEL,
+        "Permutect.artifact_model": RELEASE_ARTIFACT_MODEL,
+        # as in the release's calling configuration, the slippage model of the samples' sequencing technology
+        "Permutect.slippage_model": SEQC2_WES_SLIPPAGE_MODEL,
         "Permutect.ref_fasta": HG38_CHR20_REFERENCE,
         "Permutect.primary_bam": [placeholder_bam, placeholder_bai],
         # without a normal, the empty strings that Terra may make of unset data table values, which the workflow ignores
@@ -253,6 +255,7 @@ def test_permutect_wdl_with_pcr_error_filtering(metadata_with_pcr_error_filterin
     )
     filtering_inputs = metadata_with_pcr_error_filtering["calls"]["Permutect.PermutectFiltering"][0]["inputs"]
     assert filtering_inputs["hairpin_filter"]
+    assert filtering_inputs["slippage_model"] is not None
     # the empty truth VCF counts as no truth VCF
     assert "Permutect.PermutectConcordance" not in metadata_with_pcr_error_filtering["calls"]
     records = output_vcf_records(metadata_with_pcr_error_filtering)

@@ -12,8 +12,8 @@ from permutect.data.reads_dataset import ReadsDataset
 from permutect.metrics.evaluation_metrics import EvaluationMetrics
 from permutect.parameters import TrainingParameters
 from permutect.test.process_group import run_in_process_group
-from permutect.test.test_file_names import PERMUTECT_V0_9_2_ARTIFACT_MODEL
 from permutect.test.test_file_names import PREPROCESSED_DATA
+from permutect.test.test_file_names import RELEASE_ARTIFACT_MODEL
 from permutect.training import model_training
 from permutect.training.balancer import Balancer
 from permutect.training.downsampler import Downsampler
@@ -87,7 +87,7 @@ def evaluated_and_expected_weights(tensorboard_dir) -> tuple[list[list[float]], 
     evaluated = []
     EvaluationMetrics.make_plots = lambda self, *args, **kwargs: evaluated.append(self)
     model_training.evaluate_model(
-        load_model(PERMUTECT_V0_9_2_ARTIFACT_MODEL, device=device),
+        load_model(RELEASE_ARTIFACT_MODEL, device=device),
         epoch=1,
         num_sources=1,
         balancer=Balancer(num_sources=1, device=device),  # whose weights are all 1
@@ -115,7 +115,7 @@ def trained_model_state(tensorboard_dir) -> dict:
     memory_mapped_data = MemoryMappedData.load_from_tarfile(PREPROCESSED_DATA)
     train_dataset = ReadsDataset(memory_mapped_data, 10, [0], rank=rank, world_size=world_size)
     valid_dataset = ReadsDataset(memory_mapped_data, 10, [1], rank=rank, world_size=world_size)
-    model = load_model(PERMUTECT_V0_9_2_ARTIFACT_MODEL, device=device)
+    model = load_model(RELEASE_ARTIFACT_MODEL, device=device)
     training_params = TrainingParameters(
         batch_size=64,
         num_epochs=2,
@@ -132,7 +132,7 @@ def trained_model_state(tensorboard_dir) -> dict:
 def test_distributed_training_keeps_the_models_of_the_processes_the_same(tmp_path):
     # the processes train on different shards, and synchronizing their gradients keeps their models the same
     states = run_in_process_group(2, trained_model_state, str(tmp_path))
-    pretrained = load_model(PERMUTECT_V0_9_2_ARTIFACT_MODEL, device=torch.device("cpu")).state_dict()
+    pretrained = load_model(RELEASE_ARTIFACT_MODEL, device=torch.device("cpu")).state_dict()
     assert any(not torch.equal(states[0][name], tensor) for name, tensor in pretrained.items())
     for name, tensor in states[0].items():
         assert torch.equal(states[1][name], tensor), name

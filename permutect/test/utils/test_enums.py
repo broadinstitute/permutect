@@ -7,7 +7,7 @@ from permutect import constants
 from permutect.architecture.artifact_model import load_model
 from permutect.parameters import add_training_params_to_parser
 from permutect.parameters import parse_training_params
-from permutect.test.test_file_names import PERMUTECT_V0_9_2_ARTIFACT_MODEL
+from permutect.test.test_file_names import RELEASE_ARTIFACT_MODEL
 from permutect.utils.enums import INDEL_VARIATIONS
 from permutect.utils.enums import Epoch
 from permutect.utils.enums import ParameterSet
@@ -70,7 +70,7 @@ def test_variation_get_type_trims_matching_bases_of_substitutions():
 
 @pytest.fixture(scope="module")
 def model():
-    return load_model(PERMUTECT_V0_9_2_ARTIFACT_MODEL, device=torch.device("cpu"))
+    return load_model(RELEASE_ARTIFACT_MODEL, device=torch.device("cpu"))
 
 
 def test_parameter_set_members():
