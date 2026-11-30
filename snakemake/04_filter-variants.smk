@@ -164,6 +164,9 @@ rule filter_variants_permutect:
         chunk=config['permutect']['filter_variants']['chunk_size'],
         workers=config['permutect']['filter_variants']['num_workers'],
         read_orientation=lambda wc: ('--read_orientation_model ' + read_orientation_model(wc)) if is_ffpe(wc) else '',
+        # the slippage model of the samples' sequencing technology, from gs://permutect/slippage-models
+        slippage=('--slippage_model ' + config['permutect']['slippage_model'])
+                 if config['permutect'].get('slippage_model', '') != '' else '',
         optargs=config['permutect']['filter_variants']['optargs'],
         ref=config['ref']['reference_filepath']
     benchmark:
@@ -192,9 +195,9 @@ rule filter_variants_permutect:
             --contigs_table {params.contigs} \
             --output {output.vcf} \
             --tensorboard_dir $tensorboard_dir \
-            --batch_size {params.batch} --num_workers {params.workers} \
+            --batch_size {params.batch} --num_workers {params.workers} --num_processes {threads} \
             --genomic_span $genomic_span \
-            {params.read_orientation} \
+            {params.read_orientation} {params.slippage} \
             {params.optargs}
 
         tar -cvf {output.tb} $tensorboard_dir && rm -r $tensorboard_dir
