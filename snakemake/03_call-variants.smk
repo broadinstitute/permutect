@@ -188,11 +188,17 @@ rule gather_metrics_mutect2:
          java "-Xmx${{command_mem}}m" -jar {params.jar} GatherPileupSummaries \
             $tpups_input \
             --sequence-dictionary {params.ref} \
-            -O {output.tpup} && \
-         java "-Xmx${{command_mem}}m" -jar {params.jar} GatherPileupSummaries \
-            $npups_input \
-            --sequence-dictionary {params.ref} \
-            -O {output.npup}
+            -O {output.tpup}
+
+        # A tumor-only run's normal pileups are empty placeholders, which GatherPileupSummaries rejects
+        if [ -s "${{npups[0]}}" ]; then
+            java "-Xmx${{command_mem}}m" -jar {params.jar} GatherPileupSummaries \
+                $npups_input \
+                --sequence-dictionary {params.ref} \
+                -O {output.npup}
+        else
+            touch {output.npup}
+        fi
         """
 
 
