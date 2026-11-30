@@ -87,15 +87,16 @@ rule call_variants_mutect2:
         if [ ${{#bams[@]}} -gt 1 ]; then
             normal_id=$(java -Xmx1G -jar {params.jar} GetSampleName -I "${{bams[1]}}" -O /dev/stdout 2>/dev/null)
             input_string+=" -normal $normal_id"
-            normal_pileup+=" -normal-pileup-summaries {output.normal_pileup}"
+            normal_pileup+=" --normal-pileup-summaries {output.normal_pileup}"
         else
             touch {output.normal_pileup}
         fi
 
+        # $normal_pileup unquoted: two words, or none in tumor-only mode
         java "-Xmx${{command_mem}}m" -jar {params.jar} Mutect2 \
             -R {params.ref} \
             $input_string \
-            --tumor-pileup-summaries {output.tumor_pileup} "$normal_pileup" \
+            --tumor-pileup-summaries {output.tumor_pileup} $normal_pileup \
             --downsampling-stride 20 \
             --common-variants-for-pileup-summaries {params.common_biallelic} \
             --dragstr-params-path {params.dragstr} \
