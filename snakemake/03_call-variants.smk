@@ -86,8 +86,8 @@ rule call_variants_mutect2:
         input_string=$(printf -- '-I %s ' "${{bams[@]}}")
         normal_pileup=""
         if [ ${{#bams[@]}} -gt 1 ]; then
-            # -R for CRAMs
-            normal_id=$(java -Xmx1G -jar {params.jar} GetSampleName -R {params.ref} -I "${{bams[1]}}" -O /dev/stdout 2>/dev/null)
+            # -encode for sample names with spaces, which Mutect2 decodes, and -R for CRAMs
+            normal_id=$(java -Xmx1G -jar {params.jar} GetSampleName -R {params.ref} -I "${{bams[1]}}" -O /dev/stdout -encode 2>/dev/null)
             input_string+=" -normal $normal_id"
             normal_pileup+=" --normal-pileup-summaries {output.normal_pileup}"
         else
