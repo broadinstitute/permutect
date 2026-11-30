@@ -27,8 +27,6 @@ rule filter_variants_mutect2:
         java "-Xmx${{command_mem}}m" -jar {params.jar} FilterMutectCalls \
             -R {params.ref} \
             -V {input.uvcf} \
-            --minimum-population-allele-frequency 0.01 \
-            --maximum-population-allele-frequency 0.2 \
             --orientation-bias-artifact-priors {input.priors} \
             -O {output.vcf}
         """
