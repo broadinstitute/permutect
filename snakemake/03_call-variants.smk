@@ -1,3 +1,9 @@
+# Per-sample settings of the Permutect v0.13.1 release's Terra configuration, which takes them from each sample's
+# library: an FFPE sample gets a read orientation model.
+def is_ffpe(wildcards):
+    return wildcards.unique_sample in config['permutect'].get('ffpe_samples', [])
+
+
 rule scatter_mutect2:
     input:
         intervals=config['gatk']['intervals']
@@ -64,6 +70,8 @@ rule call_variants_mutect2:
         gnomad=config['gatk']['germline_resource'],
         mask=lambda wc: ('-XL '+ mask_map[wc.unique_sample]) if (mask_map is not None) else '',
         pon=('--panel-of-normals ' + config['gatk']['pon']) if config['gatk']['pon'] != '' else '',
+        # F1R2 counts for learn_read_orientation_model, which only FFPE samples get
+        f1r2=lambda wc, output: ('--f1r2-tar-gz ' + output.f1r2) if is_ffpe(wc) else '',
         ref=config['ref']['reference_filepath'],
         optargs=config['gatk']['mutect2']['optargs']
     benchmark:
@@ -93,6 +101,8 @@ rule call_variants_mutect2:
         else
             touch {output.normal_pileup}
         fi
+        # without --f1r2-tar-gz, an empty placeholder for the declared output
+        if [ -z "{params.f1r2}" ]; then touch {output.f1r2}; fi
 
         # $normal_pileup unquoted: two words, or none in tumor-only mode
         java "-Xmx${{command_mem}}m" -jar {params.jar} Mutect2 \
@@ -117,7 +127,7 @@ rule call_variants_mutect2:
             --pileup-summaries-max-population-af 0.99 \
             --read-filter PairedReadFilter \
             -O {output.uvcf} \
-            --f1r2-tar-gz {output.f1r2} \
+            {params.f1r2} \
             --permutect-test-dataset {output.dataset} {params.optargs}
         """
 
@@ -200,34 +210,4 @@ rule gather_metrics_mutect2:
         else
             touch {output.npup}
         fi
-        """
-
-
-rule learn_read_orientation_model:
-    input:
-        f1r2=expand(
-            os.path.join(config['pipeline_params']['output_directory'], '{{unique_sample}}',
-                         'uvcf', '{{unique_sample}}.{scatter_num}.f1r2.tar.gz'), 
-            scatter_num=scatter_nums)
-    output:
-        artifact_priors=temp(os.path.join(config['pipeline_params']['output_directory'], 
-                                          '{unique_sample}', 'uvcf', 
-                                          '{unique_sample}.artifact-priors.tar.gz'))
-    params:
-        optargs=config['gatk']['learn_read_orientation_bias']['optargs'],
-        jar=config['gatk']['jar']
-    resources:
-        mem_mb=config['gatk']['learn_read_orientation_bias']['resources']['mem_mb'] 
-    threads: config['gatk']['learn_read_orientation_bias']['resources']['threads'] 
-    singularity:
-        config['gatk']['singularity']
-    shell:
-        """
-        command_mem=$(({resources.mem_mb}-1000))
-        f1r2_inputs=({input.f1r2})
-
-        input_string="$(printf -- '-I %s ' "${{f1r2_inputs[@]}}")"
-        java "-Xmx${{command_mem}}m" -jar {params.jar} LearnReadOrientationModel \
-            $input_string \
-            -O {output.artifact_priors} {params.optargs}
         """

@@ -111,13 +111,43 @@ rule segment_pileups:
         """
 
 
+rule learn_read_orientation_model:
+    input:
+        f1r2=expand(
+            os.path.join(config['pipeline_params']['output_directory'], '{{unique_sample}}',
+                         'uvcf', '{{unique_sample}}.{scatter_num}.f1r2.tar.gz'),
+            scatter_num=scatter_nums),
+        gpt=rules.segment_pileups.output.gpt
+    output:
+        model=os.path.join(config['pipeline_params']['output_directory'], '{unique_sample}', 'vcf',
+                           '{unique_sample}.read-orientation-model.pt')
+    resources:
+        # the WDL's estimate of the peak: 1.35 GB plus 81 GB per GB of F1R2 counts (with a germline model), plus 1.5 GB
+        mem_mb=lambda wc, input: int(1000 * (2.85 + 81e-9 * sum(os.path.getsize(f) for f in input.f1r2)))
+    threads: 4
+    singularity:
+        config['permutect']['singularity']
+    shell:
+        """
+        learn_read_orientation_model --input {input.f1r2} --germline_model {input.gpt} --output {output.model}
+        """
+
+
+def read_orientation_model(wildcards):
+    """learn_read_orientation_model's model of an FFPE sample, or none"""
+    if not is_ffpe(wildcards):
+        return []
+    return rules.learn_read_orientation_model.output.model.format(unique_sample=wildcards.unique_sample)
+
+
 rule filter_variants_permutect:
     input:
         dataset=rules.gather_metrics_mutect2.output.dataset,
         gpt=rules.segment_pileups.output.gpt,
         stats=rules.gather_metrics_mutect2.output.stats,
         uvcf=rules.permutect_preprocess.output.pvcf,
-        idx=rules.index_preprocess.output.pidx
+        idx=rules.index_preprocess.output.pidx,
+        read_orientation_model=read_orientation_model
     output:
         tb=os.path.join(config['pipeline_params']['output_directory'], '{unique_sample}', 'vcf',
                         'tensorboard.tar'),
@@ -130,6 +160,7 @@ rule filter_variants_permutect:
         batch=config['permutect']['filter_variants']['batch_size'],
         chunk=config['permutect']['filter_variants']['chunk_size'],
         workers=config['permutect']['filter_variants']['num_workers'],
+        read_orientation=lambda wc: ('--read_orientation_model ' + read_orientation_model(wc)) if is_ffpe(wc) else '',
         optargs=config['permutect']['filter_variants']['optargs'],
         ref=config['ref']['reference_filepath']
     benchmark:
@@ -160,6 +191,7 @@ rule filter_variants_permutect:
             --tensorboard_dir $tensorboard_dir \
             --batch_size {params.batch} --num_workers {params.workers} \
             --genomic_span $genomic_span \
+            {params.read_orientation} \
             {params.optargs}
 
         tar -cvf {output.tb} $tensorboard_dir && rm -r $tensorboard_dir
