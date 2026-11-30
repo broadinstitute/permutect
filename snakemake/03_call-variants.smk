@@ -59,10 +59,11 @@ rule call_variants_mutect2:
     params:
         jar=config['gatk']['jar'],
         common_biallelic=config['gatk']['common_biallelic_vcf'],
-        dragstr=config['gatk']['dragstr'] if config['gatk']['dragstr'] != '' else '',
+        # the option only with a model, since alone it would take the next option as its value
+        dragstr=('--dragstr-params-path ' + config['gatk']['dragstr']) if config['gatk']['dragstr'] != '' else '',
         gnomad=config['gatk']['germline_resource'],
         mask=lambda wc: ('-XL '+ mask_map[wc.unique_sample]) if (mask_map is not None) else '',
-        pon=config['gatk']['pon'],
+        pon=('--panel-of-normals ' + config['gatk']['pon']) if config['gatk']['pon'] != '' else '',
         ref=config['ref']['reference_filepath'],
         optargs=config['gatk']['mutect2']['optargs']
     benchmark:
@@ -99,10 +100,10 @@ rule call_variants_mutect2:
             --tumor-pileup-summaries {output.tumor_pileup} $normal_pileup \
             --downsampling-stride 20 \
             --common-variants-for-pileup-summaries {params.common_biallelic} \
-            --dragstr-params-path {params.dragstr} \
+            {params.dragstr} \
             --intervals {input.intervals} {params.mask} \
             --germline-resource {params.gnomad} \
-            --panel-of-normals {params.pon} \
+            {params.pon} \
             --genotype-pon-sites \
             --genotype-germline-sites \
             --genotype-germline-sites-fraction 0.02 \
