@@ -12,8 +12,8 @@ from permutect.data.batch import Batch
 from permutect.data.memory_mapped_data import MemoryMappedData
 from permutect.data.reads_dataset import ReadsDataset
 from permutect.test.host_reads import permutect_calls
-from permutect.test.test_file_names import PERMUTECT_V0_9_2_ARTIFACT_MODEL
 from permutect.test.test_file_names import PREPROCESSED_DATA
+from permutect.test.test_file_names import RELEASE_ARTIFACT_MODEL
 from permutect.training import model_training
 from permutect.training.balancer import Balancer
 from permutect.training.downsampler import Downsampler
@@ -31,7 +31,7 @@ def run_validation_epoch(memory_mapped_data, tensorboard_dir, monkeypatch, epoch
     return whether the training Balancer changed and how many times the model was evaluated
     """
     device = torch.device("cpu")
-    model = load_model(PERMUTECT_V0_9_2_ARTIFACT_MODEL, device=device)
+    model = load_model(RELEASE_ARTIFACT_MODEL, device=device)
     train_dataset = ReadsDataset(memory_mapped_data, num_folds=10, folds_to_use=[0])
     valid_dataset = ReadsDataset(memory_mapped_data, num_folds=10, folds_to_use=[1])
     num_sources = train_dataset.num_sources()
@@ -110,7 +110,7 @@ def count_permutect_item_calls(memory_mapped_data, num_batches: int, tensorboard
     the number of .item() calls by permutect's own code in a training epoch with num_batches batches of 16 data
     """
     device = torch.device("cpu")
-    model = load_model(PERMUTECT_V0_9_2_ARTIFACT_MODEL, device=device)
+    model = load_model(RELEASE_ARTIFACT_MODEL, device=device)
     data = list(itertools.islice(memory_mapped_data.generate(), 16 * num_batches))
     optimizer = torch.optim.AdamW(model.parameters())
     with permutect_calls(monkeypatch, "item") as calls:

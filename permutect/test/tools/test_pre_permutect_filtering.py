@@ -1,3 +1,4 @@
+import math
 import tempfile
 
 import cyvcf2
@@ -49,14 +50,18 @@ def test_no_hairpin_filter():
     assert not any(pre_permutect_filtering.HAIRPIN_FILTER in record_filters(v) for v in records)
 
 
-def test_multiallelic_indel_filter_matches_mutect2(filtered_seqc2_vcf):
-    # FilterMutectCalls has filtered this VCF, whose records are not split, so the multiallelic indel filter should
-    # filter exactly the records with an indel allele that FilterMutectCalls filtered as multiallelic
+def test_multiallelic_indel_filter_on_unsplit_records(filtered_seqc2_vcf):
+    # Mutect2's VCF has a record per site, so the multiallelic indel filter should filter exactly the records with an
+    # indel allele and, as for FilterMutectCalls' multiallelic filter, more than one alt allele whose tumor log odds,
+    # Mutect2's TLOD in natural log units, exceed 5
     num_filtered = 0
     for v in cyvcf2.VCF(filtered_seqc2_vcf.name):
-        filters = record_filters(v)
-        expected = "multiallelic" in filters and pre_permutect_filtering.has_indel_allele(v)
-        assert (pre_permutect_filtering.MULTIALLELIC_INDEL_FILTER in filters) == expected, f"{v.CHROM}:{v.POS}"
+        tumor_log10_odds = v.INFO.get("TLOD")
+        tumor_log10_odds = tumor_log10_odds if isinstance(tumor_log10_odds, tuple) else (tumor_log10_odds,)
+        num_passing_alts = sum(odds * math.log(10) > 5 for odds in tumor_log10_odds)
+        expected = num_passing_alts > 1 and pre_permutect_filtering.has_indel_allele(v)
+        filtered = pre_permutect_filtering.MULTIALLELIC_INDEL_FILTER in record_filters(v)
+        assert filtered == expected, f"{v.CHROM}:{v.POS}"
         num_filtered += expected
     assert num_filtered > 0
 

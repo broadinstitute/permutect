@@ -9,8 +9,8 @@ from permutect.data.batch import DownsampledBatch
 from permutect.data.datum import Data
 from permutect.data.datum import Datum
 from permutect.data.memory_mapped_data import MemoryMappedData
-from permutect.test.test_file_names import PERMUTECT_V0_9_2_ARTIFACT_MODEL
 from permutect.test.test_file_names import PREPROCESSED_DATA
+from permutect.test.test_file_names import RELEASE_ARTIFACT_MODEL
 
 META = torch.device("meta")
 
@@ -22,7 +22,7 @@ def first_data(num_data: int) -> list[Datum]:
 def test_reads_must_match_the_counts():
     # RaggedSets don't check their lengths, since on a GPU that makes the CPU wait, so the reads of a batch are checked
     # against its counts once, when its sets are made
-    model = load_model(PERMUTECT_V0_9_2_ARTIFACT_MODEL, device=torch.device("cpu"))
+    model = load_model(RELEASE_ARTIFACT_MODEL, device=torch.device("cpu"))
     data = first_data(8)
     model.calculate_features(Batch(data))
 
@@ -37,7 +37,7 @@ def test_downsampled_forward_pass_reads_device_data_on_the_cpu_once(monkeypatch)
     # meta tensors have no data, so on the meta device anything that reads GPU data on the CPU, and makes the CPU wait for
     # the GPU, fails.  Downsampling must read the numbers of kept reads once, to size the downsampled reads, so this
     # stubs that one read and checks that the forward pass of a downsampled batch makes no others.
-    model = load_model(PERMUTECT_V0_9_2_ARTIFACT_MODEL, device=torch.device("cpu")).to(META)
+    model = load_model(RELEASE_ARTIFACT_MODEL, device=torch.device("cpu")).to(META)
     batch = Batch(first_data(8)).copy_to(META, dtype=torch.float32)
 
     host_reads = []
@@ -61,7 +61,7 @@ def test_downsampled_forward_pass_reads_device_data_on_the_cpu_once(monkeypatch)
 
 def test_batch_without_ref_reads():
     # every ref tensor is empty, and the ref features of each datum come from the regularizer of its empty set
-    model = load_model(PERMUTECT_V0_9_2_ARTIFACT_MODEL, device=torch.device("cpu"))
+    model = load_model(RELEASE_ARTIFACT_MODEL, device=torch.device("cpu"))
     data = []
     for datum in first_data(16):
         alt_only = Datum(datum.int_array.copy(), datum.float_array.copy(), datum.get_alt_reads_re(), compressed=True)
