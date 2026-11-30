@@ -201,6 +201,6 @@ rule zip_vcf:
         """
         mkdir -p "$(dirname {output.vcfgz})"
 
-        bgzip -c {input.vcf} > {output.vcfgz} && \
-        tabix -p vcf {output.vcfgz}
+        bcftools view {input.vcf} -Oz -o {output.vcfgz} && \
+        bcftools index -t {output.vcfgz}
         """
