@@ -6,7 +6,7 @@ from torch import nn
 
 from permutect import constants
 from permutect.architecture.posterior_model_priors import get_ref_contexts_and_alt_bases
-from permutect.architecture.posterior_model_priors import possible_slippage_b
+from permutect.architecture.posterior_model_priors import str_annotations
 from permutect.architecture.spectra.artifact_spectra import ArtifactSpectra
 from permutect.architecture.spectra.normal_artifact_spectrum import NormalArtifactSpectrum
 from permutect.architecture.spectra.somatic_spectrum import SomaticSpectrum
@@ -120,23 +120,26 @@ class PosteriorModelSpectra(nn.Module):
         spectra_log_lks_bc[:, Call.CONTAMINATION] = self.germline_model.tumor.contamination_log_likelihoods(
             alt_counts_b, depths_b, log_afs_b
         )
-        # 0 where the prior makes slippage impossible
+        normal_seq_error_log_lks = batch.get(Data.NORMAL_SEQ_ERROR_LOG_LK)
+        # 0 where the prior makes slippage impossible.  With learned slip rates, the tumor and normal share an STR's slip
+        # probability, which gives the normal a likelihood of its own, a plain beta-binomial on the scale of the
+        # sequencing error's, and conditions the tumor's on the normal's reads.  With FilterMutectCalls' slippage model,
+        # the normal's alt reads are sequencing errors.  See SlippageModel.
+        strs = str_annotations(batch)
+        tumor_slippage_log_lks_b, normal_slippage_log_lks_b = self.slippage_model.log_likelihoods_b(
+            depths_b, alt_counts_b, normal_depths_b, normal_alt_counts_b, normal_seq_error_log_lks, strs
+        )
         spectra_log_lks_bc[:, Call.SLIPPAGE] = torch.where(
-            possible_slippage_b(self.slippage_model, batch),
-            self.slippage_model.tumor_log_likelihoods_b(depths_b, alt_counts_b),
-            0,
+            self.slippage_model.possible_b(strs), tumor_slippage_log_lks_b, 0
         )
 
-        normal_seq_error_log_lks = batch.get(Data.NORMAL_SEQ_ERROR_LOG_LK)
         normal_log_lks_bc = torch.zeros_like(spectra_log_lks_bc)
         normal_log_lks_bc[:, Call.SOMATIC] = normal_seq_error_log_lks
         normal_log_lks_bc[:, Call.ARTIFACT] = normal_seq_error_log_lks
         normal_log_lks_bc[:, Call.SEQ_ERROR] = normal_seq_error_log_lks
         # the contaminant's reads are in the tumor alone
         normal_log_lks_bc[:, Call.CONTAMINATION] = normal_seq_error_log_lks
-        # as for sequencing error, the normal's alt reads are sequencing errors.  Slippage can happen in the normal too,
-        # which a joint model of the tumor and normal could use.
-        normal_log_lks_bc[:, Call.SLIPPAGE] = normal_seq_error_log_lks
+        normal_log_lks_bc[:, Call.SLIPPAGE] = normal_slippage_log_lks_b
         normal_log_lks_bc[:, Call.NORMAL_ARTIFACT] = torch.where(
             normal_alt_counts_b < 1, constants.IMPOSSIBLE_LOG_PROB, na_normal_log_lks_b
         )

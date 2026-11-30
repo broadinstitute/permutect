@@ -16,6 +16,7 @@ from permutect import constants
 from permutect.test.test_file_names import test_dir
 from permutect.tools import edit_dataset
 from permutect.tools import learn_read_orientation_model
+from permutect.tools import learn_slippage_model
 from permutect.tools import segment_pileups
 
 SCRIPTS_DIR = os.path.abspath(os.path.join(test_dir, "..", "..", "scripts"))
@@ -24,6 +25,7 @@ CONCATENATE_WDL = os.path.join(SCRIPTS_DIR, "concatenate.wdl")
 EDIT_DATASET_WDL = os.path.join(SCRIPTS_DIR, "permutect_edit_dataset.wdl")
 MAKE_TRAINING_DATASET_WDL = os.path.join(SCRIPTS_DIR, "make_training_dataset.wdl")
 PERMUTECT_WDL = os.path.join(SCRIPTS_DIR, "permutect.wdl")
+LEARN_SLIPPAGE_MODEL_WDL = os.path.join(SCRIPTS_DIR, "learn_slippage_model.wdl")
 TRAIN_ARTIFACT_MODEL_WDL = os.path.join(SCRIPTS_DIR, "train_artifact_model.wdl")
 DOCKERFILE = os.path.join(SCRIPTS_DIR, "..", "Dockerfile")
 
@@ -298,8 +300,10 @@ def test_plain_text_data_are_normalized_by_a_process_per_cpu(wdl_path, task_name
 
 
 def test_permutect_filtering_gives_filter_variants_its_models():
-    # the germline and read orientation models, optional inputs named like the filter_variants arguments they become
+    # the germline, read orientation and slippage models, optional inputs named like the filter_variants arguments they
+    # become
     models = {constants.GERMLINE_MODEL_NAME: "germline.pt", constants.READ_ORIENTATION_MODEL_NAME: "orientation.pt"}
+    models[constants.SLIPPAGE_MODEL_NAME] = "slippage.pt"
     command = fill_placeholders(task_command(PERMUTECT_WDL, "PermutectFiltering"), defaultdict(lambda: None, models))
     words = shlex.split(command.replace("\\\n", " "))
     tool_words = words[words.index("filter_variants") :]
@@ -436,6 +440,7 @@ def test_permutect_filtering_stops_when_a_tool_fails(tmp_path, failing_tool, exp
         "spectrum_batch_size": None,
         "germline_model": None,
         "read_orientation_model": None,
+        "slippage_model": None,
         "permutect_filtering_extra_args": None,
     }
     command = fill_placeholders(task_command(PERMUTECT_WDL, "PermutectFiltering"), inputs)
@@ -588,3 +593,69 @@ def test_segment_pileups_command(tmp_path, with_normal):
     for output, argument in output_arguments.items():
         expected = None if output.startswith("normal") and not with_normal else output_files[output]
         assert getattr(arguments, argument) == expected
+
+
+@pytest.mark.parametrize("with_optional_inputs", [True, False])
+def test_collect_str_slippage_counts_command(tmp_path, with_optional_inputs):
+    # the arguments that the task gives GATK, which writes the task's output, and the optional ones only if given
+    inputs = {
+        "reads": ["gs://bucket/normal.bam"],
+        "reference": ["ref.fasta", "ref.fasta.fai", "ref.dict"],
+        "command_mem": 3500,
+    }
+    optional_inputs = {
+        "intervals": "chr20.interval_list",
+        "germline_resource": "gnomad.vcf.gz",
+        "extra_args": "--min-repeat-length 8",
+        "gatk_override": "override.jar",
+    }
+    inputs |= {name: value if with_optional_inputs else None for name, value in optional_inputs.items()}
+    command = fill_placeholders(task_command(LEARN_SLIPPAGE_MODEL_WDL, "CollectSTRSlippageCounts"), inputs)
+    fake_gatk = '#!/bin/bash\necho "$GATK_LOCAL_JAR" > jar.txt\nprintf "%s\\n" "$@" > arguments.txt\n'
+    result = run_bash(command, tmp_path, {"gatk": fake_gatk})
+    assert result.returncode == 0, result.stderr.decode()
+
+    words = (tmp_path / "arguments.txt").read_text().split()
+    arguments = words[words.index("CollectSTRSlippageCounts") + 1 :]
+
+    def value(flag):
+        return arguments[arguments.index(flag) + 1] if flag in arguments else None
+
+    assert (value("-I"), value("-R")) == ("gs://bucket/normal.bam", "ref.fasta")
+    assert "--read-index" not in arguments
+    assert value("-O") == task_output_files(LEARN_SLIPPAGE_MODEL_WDL, "CollectSTRSlippageCounts")["slippage_counts"]
+    assert value("-L") == inputs["intervals"]
+    assert value("--germline-resource") == inputs["germline_resource"]
+    assert value("--min-repeat-length") == ("8" if with_optional_inputs else None)
+    expected_jar = "override.jar" if with_optional_inputs else "/root/gatk.jar"
+    assert (tmp_path / "jar.txt").read_text().strip() == expected_jar
+
+
+@pytest.mark.parametrize("with_optional_inputs", [True, False])
+def test_learn_slippage_model_command(tmp_path, with_optional_inputs):
+    # the arguments that the task gives learn_slippage_model, which writes the task's model, and its printed output,
+    # which the task keeps as its log
+    inputs = {"slippage_counts": "counts.table", "extra_args": "--min_depth 20"}
+    optional_inputs = {"germline_model": "germline-model.pt", "easy_str_regions": "hg38.easy_str_regions.bed.gz"}
+    inputs |= {name: value if with_optional_inputs else None for name, value in optional_inputs.items()}
+    command = fill_placeholders(task_command(LEARN_SLIPPAGE_MODEL_WDL, "FitSlippageModel"), inputs)
+    fake_tool = '#!/bin/bash\nprintf "%s\\n" "$@" > arguments.txt\necho "slip rates"\n'
+    result = run_bash(command, tmp_path, {"learn_slippage_model": fake_tool})
+    assert result.returncode == 0, result.stderr.decode()
+
+    arguments = learn_slippage_model.parse_arguments((tmp_path / "arguments.txt").read_text().split())
+    assert getattr(arguments, constants.INPUT_NAME) == "counts.table"
+    assert getattr(arguments, constants.GERMLINE_MODEL_NAME) == inputs["germline_model"]
+    assert getattr(arguments, constants.EASY_STR_REGIONS_NAME) == inputs["easy_str_regions"]
+    assert getattr(arguments, constants.MIN_DEPTH_NAME) == 20
+    output_files = task_output_files(LEARN_SLIPPAGE_MODEL_WDL, "FitSlippageModel")
+    assert output_files["slippage_model"] == getattr(arguments, constants.OUTPUT_NAME)
+    assert (tmp_path / output_files["fit_log"]).read_text() == "slip rates\n"
+
+
+def test_learn_slippage_model_task_fails_when_the_tool_fails(tmp_path):
+    # despite the tee that keeps the log
+    inputs = {"slippage_counts": "counts.table", "germline_model": None, "easy_str_regions": None, "extra_args": None}
+    command = fill_placeholders(task_command(LEARN_SLIPPAGE_MODEL_WDL, "FitSlippageModel"), inputs)
+    succeeded, calls = run_with_fake_tools(tmp_path, command, {"learn_slippage_model": fake_tool(1)})
+    assert not succeeded and calls == ["learn_slippage_model"]

@@ -78,6 +78,10 @@ workflow Permutect {
         # Mutect2 collects F1R2 counts, from which learn_read_orientation_model learns the priors of GATK's read
         # orientation artifact model.  With cached Mutect2 outputs, the cache must come from a run with this true.
         Boolean run_orientation_bias_mixture_model_filter = false
+        # learn_slippage_model.wdl's slippage model of the technology that sequenced the samples, whose slip rates give
+        # filter_variants' likelihoods of polymerase slippage.  Its easy STR regions, if any, must be of ref_fasta's
+        # reference.  Without it, slippage is FilterMutectCalls'.
+        File? slippage_model
         # apply pre_permutect_filtering's hairpin filter.  pre_permutect_filtering runs regardless, for its multiallelic
         # indel filter.
         Boolean filter_pcr_errors = false
@@ -159,6 +163,7 @@ workflow Permutect {
 
     File? realignment_index_bundle_hack = if select_first([realignment_index_bundle, ""]) == "" then NONE else realignment_index_bundle
     File? dragstr_model_hack = if select_first([dragstr_model, ""]) == "" then NONE else dragstr_model
+    File? slippage_model_hack = if select_first([slippage_model, ""]) == "" then NONE else slippage_model
 
     # The truth VCF with its index, which Concordance needs here: the array as given if it has the index, and otherwise
     # the VCF and its index's path, as Mutect2's WDL derives the indices of its VCFs: the VCF's path plus .tbi if it's
@@ -305,6 +310,7 @@ workflow Permutect {
             contigs_table = select_first([Mutect2.permutect_contigs_table, ExtractM2Outputs.contigs_table]),
             germline_model = SegmentPileups.germline_model,
             read_orientation_model = LearnReadOrientationModel.read_orientation_model,
+            slippage_model = slippage_model_hack,
             mutect_stats = select_first([Mutect2.mutect_stats, ExtractM2Outputs.mutect_stats]),
             batch_size = batch_size,
             num_workers = num_workers,
@@ -369,7 +375,7 @@ workflow Permutect {
     }
 }
 
- task PermutectFiltering {
+task PermutectFiltering {
     input {
         File artifact_model
         File test_dataset
@@ -382,6 +388,7 @@ workflow Permutect {
         Boolean hairpin_filter
         File? germline_model
         File? read_orientation_model
+        File? slippage_model
         File mutect_stats
         Int? num_spectrum_iterations
         Float? spectrum_learning_rate
@@ -439,6 +446,7 @@ workflow Permutect {
             ~{" --spectrum_batch_size " + spectrum_batch_size} \
             ~{" --germline_model " + germline_model} \
             ~{" --read_orientation_model " + read_orientation_model} \
+            ~{" --slippage_model " + slippage_model} \
             --genomic_span $genomic_span ~{permutect_filtering_extra_args}
 
         tar cvf tensorboard.tar tensorboard/

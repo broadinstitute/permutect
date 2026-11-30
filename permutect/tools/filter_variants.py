@@ -41,6 +41,7 @@ from permutect.misc_utils import report_device
 from permutect.misc_utils import report_memory_usage
 from permutect.misc_utils import seed_random_number_generators
 from permutect.misc_utils import tumor_depths
+from permutect.misc_utils import vcf_contig_lengths
 from permutect.misc_utils import vcf_contig_ranks
 from permutect.parameters import TrainingParameters
 from permutect.parameters import add_num_processes_to_parser
@@ -48,6 +49,8 @@ from permutect.parameters import add_training_params_to_parser
 from permutect.parameters import parse_training_params
 from permutect.read_orientation.read_orientation_model import ReadOrientationModel
 from permutect.segmentation.germline_model import GermlineModel
+from permutect.slippage.slippage_model import MIN_SLIPPAGE_STR_LENGTH
+from permutect.slippage.slippage_model import SlippageModel
 from permutect.tools.pre_permutect_filtering import HAIRPIN_FILTER
 from permutect.tools.pre_permutect_filtering import MULTIALLELIC_INDEL_FILTER
 from permutect.training.model_training import train_artifact_model
@@ -174,6 +177,21 @@ def parse_arguments(argv=None):
         f"sequencing error only because of it is filtered as {ORIENTATION_FILTER}.  Without it, sequencing errors have "
         "Mutect2's likelihoods alone.",
     )
+    parser.add_argument(
+        "--" + constants.SLIPPAGE_MODEL_NAME,
+        help="SlippageModel from learn_slippage_model, fit to a sample sequenced with the same technology as the tumor, "
+        "whose slip rates give the likelihoods of STR indels' alt counts in the tumor and normal given polymerase "
+        "slippage.  Its easy STR regions, if any, must be of the VCF's reference.  Without it, slippage is "
+        f"FilterMutectCalls': one-unit indels of STRs of at least {MIN_SLIPPAGE_STR_LENGTH} bases with a fixed "
+        "distribution of allele fractions.",
+    )
+    parser.add_argument(
+        "--" + constants.DECOUPLE_TUMOR_AND_NORMAL_SLIPPAGE_NAME,
+        action="store_true",
+        help="flag for giving the tumor and normal independent probabilities of slipping at each STR, so that their alt "
+        "counts given slippage are independent beta-binomials, rather than one shared probability, which conditions the "
+        f"tumor's likelihood on the normal's reads.  It only matters with --{constants.SLIPPAGE_MODEL_NAME}.",
+    )
 
     parser.add_argument(
         "--" + constants.GERMLINE_MODE_NAME,
@@ -220,6 +238,14 @@ def load_read_orientation_model(path, input_vcf) -> ReadOrientationModel | None:
     return model
 
 
+def load_slippage_model(path, decouple_tumor_and_normal_slippage: bool = False) -> SlippageModel | None:
+    """the SlippageModel saved by learn_slippage_model, if any"""
+    if path is None:
+        return None
+    print("reading slippage model")
+    return SlippageModel.load(path, decouple_tumor_and_normal_slippage)
+
+
 def main_without_parsing(args):
     # default for filtering is not to retrain any of the model on test data
     training_params = parse_training_params(args, default_training_params=[])
@@ -247,6 +273,10 @@ def main_without_parsing(args):
         read_orientation_model=load_read_orientation_model(
             getattr(args, constants.READ_ORIENTATION_MODEL_NAME), getattr(args, constants.INPUT_NAME)
         ),
+        slippage_model=load_slippage_model(
+            getattr(args, constants.SLIPPAGE_MODEL_NAME),
+            getattr(args, constants.DECOUPLE_TUMOR_AND_NORMAL_SLIPPAGE_NAME),
+        ),
         num_processes=getattr(args, constants.NUM_PROCESSES_NAME),
     )
 
@@ -269,6 +299,7 @@ def make_filtered_vcf(
     no_germline_mode: bool = False,
     germline_model: GermlineModel = None,
     read_orientation_model: ReadOrientationModel = None,
+    slippage_model: SlippageModel = None,
     num_processes: int = 1,
     spectrum_batch_size: int = None,
     num_spectrum_warmup_steps: int = DEFAULT_NUM_SPECTRUM_WARMUP_STEPS,
@@ -290,6 +321,10 @@ def make_filtered_vcf(
         while line := file.readline().strip():
             contig, index = line.split()
             contig_index_to_name_map[int(index)] = contig
+    # the slippage model's easy STR regions, if any, must be of the VCF's reference, and find the data's STRs by contig
+    slippage_model = SlippageModel() if slippage_model is None else slippage_model
+    slippage_model.check_reference(*vcf_contig_lengths(input_vcf), source=f"the input VCF {input_vcf}")
+    slippage_model.bind_contigs(contig_index_to_name_map)
 
     device = gpu_if_available()
     report_device(device)
@@ -325,6 +360,7 @@ def make_filtered_vcf(
         device=device,
         germline_model=germline_model,
         read_orientation_model=read_orientation_model,
+        slippage_model=slippage_model,
     )
     posterior_data_loader = make_posterior_data_loader(
         annotated_dataset=annotated_dataset,

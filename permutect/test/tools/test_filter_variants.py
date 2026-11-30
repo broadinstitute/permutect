@@ -29,7 +29,16 @@ from permutect.misc_utils import tumor_ref_orientation_counts
 from permutect.segmentation.germline_model import GermlineModel
 from permutect.segmentation.germline_model import SampleSegmentation
 from permutect.segmentation.segmenter import Segment
+from permutect.slippage.bulk_slip_rates import EASY
+from permutect.slippage.bulk_slip_rates import HARD
+from permutect.slippage.bulk_slip_rates import BulkSlipRates
+from permutect.slippage.easy_str_regions import EasyStrRegions
+from permutect.slippage.slip_rates import MAX_ALLELE_LENGTH
+from permutect.slippage.slip_rates import MAX_UNIT_LENGTH
+from permutect.slippage.slip_rates import SLIPS
+from permutect.slippage.slippage_counts import min_str_lengths
 from permutect.slippage.slippage_model import MIN_SLIPPAGE_STR_LENGTH
+from permutect.slippage.slippage_model import SlippageModel
 from permutect.test.architecture.test_posterior_model import make_read_orientation_model
 from permutect.test.architecture.test_posterior_model_priors import make_batch
 from permutect.test.test_file_names import *
@@ -59,11 +68,10 @@ SHARED_FILTERING_ARGS = {
 }
 
 
-def parse_filtering_arguments(args: dict):
-    # the shared arguments and the given ones, each by name
-    return filter_variants.parse_arguments(
-        [word for name, value in (SHARED_FILTERING_ARGS | args).items() for word in ("--" + name, value)]
-    )
+def parse_filtering_arguments(args: dict, flags: list[str] = ()):
+    # the shared arguments and the given ones, each by name, and the given flags
+    words = [word for name, value in (SHARED_FILTERING_ARGS | args).items() for word in ("--" + name, value)]
+    return filter_variants.parse_arguments(words + ["--" + flag for flag in flags])
 
 
 def record_filters(record) -> set:
@@ -321,6 +329,113 @@ def test_the_read_orientation_model_must_be_of_the_tumor_sample(tmp_path):
     make_read_orientation_model(sample="WES_IL_N_1").save(model_path)
     with pytest.raises(ValueError, match="not the tumor sample WES_IL_T_1"):
         filter_variants.load_read_orientation_model(model_path, MUTECT2_SEQC2_WES_VCF)
+
+
+def save_learned_slippage_model(path, chr20_length: int = 64444167):
+    """
+    A learned SlippageModel whose easy STR regions are the first half of chr20, of the given length, hg38's by default,
+    and whose bulk slip rates are of homopolymers
+    """
+    rates = BulkSlipRates.unfit()
+    rates.cell_means_ul[0], rates.cell_concentrations_ul[0] = 0.01, 50.0
+    rates.means_dul[EASY, 0], rates.concentrations_dul[EASY, 0] = 0.005, 100.0
+    rates.means_dul[HARD, 0], rates.concentrations_dul[HARD, 0] = 0.03, 10.0
+    log_odds_jul = torch.full((len(SLIPS), MAX_UNIT_LENGTH, MAX_ALLELE_LENGTH), -4.0, dtype=torch.float64)
+    regions = EasyStrRegions(["chr20"], [chr20_length], [1], [0], [32000000])
+    SlippageModel(
+        slip_log_odds_jul=log_odds_jul, slip_concentration=50.0, bulk_slip_rates=rates, easy_str_regions=regions
+    ).save(path)
+
+
+# the other required arguments, which the argument tests don't read
+REQUIRED_FILTERING_ARGS = {
+    constants.INPUT_NAME: "in.vcf",
+    constants.TEST_DATASET_NAME: "data",
+    constants.OUTPUT_NAME: "out.vcf",
+    constants.CONTIGS_TABLE_NAME: "contigs.table",
+    constants.TENSORBOARD_DIR_NAME: "tensorboard",
+}
+
+
+def test_the_slippage_model_comes_from_its_argument(tmp_path):
+    # none, for FilterMutectCalls' slippage, by default, or learn_slippage_model's
+    path = getattr(parse_filtering_arguments(REQUIRED_FILTERING_ARGS), constants.SLIPPAGE_MODEL_NAME)
+    assert path is None and filter_variants.load_slippage_model(path) is None
+
+    model_path = tmp_path / "slippage_model.pt"
+    save_learned_slippage_model(model_path)
+    parsed = parse_filtering_arguments(REQUIRED_FILTERING_ARGS | {constants.SLIPPAGE_MODEL_NAME: str(model_path)})
+    model = filter_variants.load_slippage_model(getattr(parsed, constants.SLIPPAGE_MODEL_NAME))
+    assert model.has_slip_rates() and model.slip_concentration.item() == 50.0
+    assert model.easy_str_regions.contig_names == ["chr20"]
+
+
+@pytest.mark.parametrize("decouple", [False, True])
+def test_decoupling_tumor_and_normal_slippage_is_a_flag(tmp_path, decouple):
+    model_path = tmp_path / "slippage_model.pt"
+    save_learned_slippage_model(model_path)
+    args = REQUIRED_FILTERING_ARGS | {constants.SLIPPAGE_MODEL_NAME: str(model_path)}
+    parsed = parse_filtering_arguments(args, [constants.DECOUPLE_TUMOR_AND_NORMAL_SLIPPAGE_NAME] if decouple else [])
+    parsed_decouple = getattr(parsed, constants.DECOUPLE_TUMOR_AND_NORMAL_SLIPPAGE_NAME)
+    model = filter_variants.load_slippage_model(getattr(parsed, constants.SLIPPAGE_MODEL_NAME), parsed_decouple)
+    assert parsed_decouple == decouple and model.decouple_tumor_and_normal_slippage == decouple
+
+
+def learned_slippage_filtering_args(directory, model_path, input_vcf=MUTECT2_SEQC2_WES_VCF) -> dict:
+    return {
+        constants.INPUT_NAME: input_vcf,
+        constants.TEST_DATASET_NAME: SEQC2_WES_PLAIN_TEXT_DATA,
+        constants.CONTIGS_TABLE_NAME: HG38_CONTIGS_TABLE,
+        constants.SLIPPAGE_MODEL_NAME: str(model_path),
+        constants.OUTPUT_NAME: str(directory / "output.vcf"),
+        constants.TENSORBOARD_DIR_NAME: str(directory / "tensorboard"),
+        constants.SPECTRUM_BATCH_SIZE_NAME: "256",
+    }
+
+
+def test_easy_str_regions_of_another_reference_are_an_error(tmp_path):
+    # chr20 has 63025520 bases in hg19, but 64444167 in the VCF's hg38.  filter_variants stops before it loads anything.
+    model_path = tmp_path / "slippage_model.pt"
+    save_learned_slippage_model(model_path, chr20_length=63025520)
+    args = learned_slippage_filtering_args(tmp_path, model_path)
+    with pytest.raises(ValueError, match="Contig chr20 has length 64444167 in the input VCF .* but 63025520"):
+        filter_variants.main_without_parsing(parse_filtering_arguments(args))
+
+
+def test_filtering_with_a_learned_slippage_model(tmp_path):
+    # the SEQC2 WES chr20 VCF has STR indels of every kind: of one or two units of STRs with short units, some as short as
+    # CollectSTRSlippageCounts' STRs, inside and outside the easy STR regions, and of one unit of STRs with long units
+    pre_filtered_vcf = run_pre_permutect_filtering(MUTECT2_SEQC2_WES_VCF, HG38_CHR20_REFERENCE)
+    model_path = tmp_path / "slippage_model.pt"
+    save_learned_slippage_model(model_path)
+    args = learned_slippage_filtering_args(tmp_path, model_path, pre_filtered_vcf.name)
+    filter_variants.main_without_parsing(parse_filtering_arguments(args))
+
+    num_learned, num_filter_mutect_calls = 0, 0
+    for v in cyvcf2.VCF(args[constants.OUTPUT_NAME]):
+        log_priors = v.INFO.get(filter_variants.LOG_PRIOR_INFO_KEY)
+        normal_log_lks = v.INFO.get(filter_variants.NORMAL_LOG_LIKELIHOOD_INFO_KEY)
+        unit_length, length = str_repeat_lengths(v)
+        change = str_repeat_count_change(v)
+        # without known artifacts, which can't be slippage
+        if log_priors is None or record_filters(v) & filter_variants.TRUSTED_ARTIFACT_FILTERS:
+            continue
+        if find_variant_type(v) not in INDEL_VARIATIONS or unit_length == 0:
+            continue
+        possible = log_priors[Call.SLIPPAGE] > constants.IMPOSSIBLE_LOG_PROB / 2
+        min_length = min_str_lengths(torch.tensor(float(unit_length))).item()
+        if 1 <= unit_length <= 5 and abs(change) in (1, 2) and length >= min_length:
+            # learned likelihoods, including those of two-unit changes, with a normal likelihood of their own
+            num_learned += 1
+            assert possible
+            assert normal_log_lks[Call.SLIPPAGE] != normal_log_lks[Call.SEQ_ERROR]
+        elif unit_length > 5 and abs(change) == 1 and length >= MIN_SLIPPAGE_STR_LENGTH:
+            # FilterMutectCalls'
+            num_filter_mutect_calls += 1
+            assert possible and normal_log_lks[Call.SLIPPAGE] == normal_log_lks[Call.SEQ_ERROR]
+        else:
+            assert not possible
+    assert num_learned > 0 and num_filter_mutect_calls > 0
 
 
 def contig_index_to_name_map(contigs_table) -> dict[int, str]:

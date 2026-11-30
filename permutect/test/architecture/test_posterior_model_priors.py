@@ -52,6 +52,41 @@ def test_germline_log_prior_is_accurate_for_small_allele_frequencies():
     torch.testing.assert_close(germline_log_prior.double(), expected, rtol=0, atol=1e-4)
 
 
+@pytest.mark.parametrize(
+    "values, allele_frequency, expected_germline_allele_frequency",
+    [
+        # an STR indel's germline allele frequency is at least 1e-3
+        ({}, 1e-8, 1e-3),
+        ({}, 0.01, 0.01),
+        ({Data.REPEAT_COUNT_CHANGE: -3}, 1e-8, 1e-3),  # whatever its change in units
+        ({Data.REPEAT_UNIT_LENGTH: 5, Data.REPEAT_LENGTH: 10}, 1e-8, 1e-3),
+        # but not that of other variants: an indel of too short an STR, of an STR with too long a unit, or outside STRs
+        ({Data.REPEAT_LENGTH: 6}, 1e-8, 1e-8),
+        ({Data.REPEAT_UNIT_LENGTH: 6, Data.REPEAT_LENGTH: 12}, 1e-8, 1e-8),
+        ({Data.REPEAT_UNIT_LENGTH: 0, Data.REPEAT_LENGTH: 0, Data.REPEAT_COUNT_CHANGE: 0}, 1e-8, 1e-8),
+        ({Data.REPEAT_UNIT_LENGTH: math.nan, Data.REPEAT_LENGTH: math.nan}, 1e-8, 1e-8),  # not annotated from the VCF
+        ({Data.VARIANT_TYPE: Variation.SNV}, 1e-8, 1e-8),
+    ],
+)
+def test_str_indels_have_a_minimum_germline_allele_frequency(
+    values, allele_frequency, expected_germline_allele_frequency
+):
+    # the deletion of a unit of a homopolymer of 12 bases, unless values say otherwise
+    str_indel = {Data.VARIANT_TYPE: Variation.DELETION, Data.REPEAT_UNIT_LENGTH: 1, Data.REPEAT_LENGTH: 12}
+    str_indel[Data.REPEAT_COUNT_CHANGE] = -1
+    priors = PosteriorModelPriors(
+        variant_log_prior=-10, artifact_log_prior=-10, no_germline_mode=False, device=torch.device("cpu")
+    )
+    log_priors_bc = priors.log_priors_bc(make_batch([allele_frequency], str_indel | values))
+    germline_log_prior = (log_priors_bc[0, Call.GERMLINE] - log_priors_bc[0, Call.SEQ_ERROR]).item()
+    q = expected_germline_allele_frequency
+    assert germline_log_prior == pytest.approx(math.log(q * (2 - q)), abs=1e-4)
+    # the contaminant's is the population's
+    contamination_log_prior = (log_priors_bc[0, Call.CONTAMINATION] - log_priors_bc[0, Call.SEQ_ERROR]).item()
+    q = torch.tensor(allele_frequency, dtype=torch.float32).item()
+    assert contamination_log_prior == pytest.approx(math.log(q * (2 - q)), abs=1e-4)
+
+
 @pytest.mark.parametrize("no_germline_mode", [False, True])
 def test_contamination_log_prior_is_the_probability_that_the_contaminant_carries_the_allele(no_germline_mode):
     # as for germline variants, but even in no-germline mode, and not learned in the M step
