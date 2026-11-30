@@ -53,25 +53,6 @@ rule permutect_preprocess:
         """
 
 
-rule index_preprocess:
-    input:
-        pvcf=rules.permutect_preprocess.output.pvcf
-    output:
-        pidx=temp(os.path.join(config['pipeline_params']['output_directory'], '{unique_sample}',
-                               'uvcf', '{unique_sample}.split.prefiltered.vcf.idx'))
-    params:
-        jar=config['gatk']['jar']
-    resources:
-        mem_mb=4000
-    threads: 1
-    singularity:
-        config['gatk']['singularity']
-    shell:
-        """
-        command_mem=$(({resources.mem_mb}-500))
-        gatk --java-options "-Xmx${{command_mem}}m" IndexFeatureFile -I {input.pvcf}
-        """
-
 rule segment_pileups:
     input:
         tpup=rules.gather_metrics_mutect2.output.tpup,
@@ -149,7 +130,6 @@ rule filter_variants_permutect:
         gpt=rules.segment_pileups.output.gpt,
         stats=rules.gather_metrics_mutect2.output.stats,
         uvcf=rules.permutect_preprocess.output.pvcf,
-        idx=rules.index_preprocess.output.pidx,
         read_orientation_model=read_orientation_model
     output:
         tb=os.path.join(config['pipeline_params']['output_directory'], '{unique_sample}', 'vcf',
