@@ -39,7 +39,9 @@ rule permutect_preprocess:
         pvcf=temp(os.path.join(config['pipeline_params']['output_directory'], '{unique_sample}',
                                'uvcf', '{unique_sample}.split.prefiltered.vcf')),
     params:
-        ref=config['ref']['reference_filepath']
+        ref=config['ref']['reference_filepath'],
+        # the hairpin filter only for PCR-amplified libraries
+        hairpin=lambda wc: '' if is_pcr(wc) else '--no_hairpin_filter'
     resources:
 	    mem_mb=8000
     threads: 1
@@ -47,7 +49,7 @@ rule permutect_preprocess:
         config['permutect']['singularity']
     shell:
 	    """
-        pre_permutect_filtering --input {input.uvcf} --reference {params.ref} --output {output.pvcf}
+        pre_permutect_filtering --input {input.uvcf} --reference {params.ref} --output {output.pvcf} {params.hairpin}
         """
 
 

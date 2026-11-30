@@ -1,7 +1,12 @@
 # Per-sample settings of the Permutect v0.13.1 release's Terra configuration, which takes them from each sample's
-# library: an FFPE sample gets a read orientation model.
+# library: an FFPE sample gets a read orientation model, and a PCR-amplified library gets pre_permutect_filtering's
+# hairpin filter.
 def is_ffpe(wildcards):
     return wildcards.unique_sample in config['permutect'].get('ffpe_samples', [])
+
+
+def is_pcr(wildcards):
+    return wildcards.unique_sample in config['permutect'].get('pcr_samples', [])
 
 
 rule scatter_mutect2:
