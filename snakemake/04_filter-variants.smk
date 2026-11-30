@@ -1,40 +1,6 @@
-rule filter_variants_mutect2:
-    input:
-        uvcf=rules.gather_metrics_mutect2.output.uvcf,
-        priors=rules.learn_read_orientation_model.output.artifact_priors
-    output:
-        vcf=temp(os.path.join(config['pipeline_params']['output_directory'], '{unique_sample}',
-                              'vcf', '{unique_sample}.m2filtered.vcf'))
-    params:
-        jar=config['gatk']['jar'],
-        optargs=config['gatk']['filter_mutect_calls']['optargs'],
-        ref=config['ref']['reference_filepath']
-    benchmark:
-        os.path.join(config['pipeline_params']['output_directory'], '{unique_sample}', 'benchmarks',
-                     'filter_variants_mutect2.tsv')
-    resources:
-        mem_mb=config['gatk']['filter_mutect_calls']['resources']['mem_mb']
-    threads:
-        config['gatk']['filter_mutect_calls']['resources']['threads']
-    singularity:
-        config['gatk']['singularity']
-    shell:
-        """
-        command_mem=$(({resources.mem_mb}-1000))
-        out_dir=\"$(dirname {output.vcf})\"
-        mkdir -p $out_dir
-
-        java "-Xmx${{command_mem}}m" -jar {params.jar} FilterMutectCalls \
-            -R {params.ref} \
-            -V {input.uvcf} \
-            --orientation-bias-artifact-priors {input.priors} \
-            -O {output.vcf}
-        """
-
-
 rule split_multiallelics:
     input:
-        uvcf=rules.filter_variants_mutect2.output.vcf
+        uvcf=rules.gather_metrics_mutect2.output.uvcf
     output:
         uvcf=temp(os.path.join(config['pipeline_params']['output_directory'], '{unique_sample}', 'uvcf',
                               '{unique_sample}.split.unfiltered.vcf'))
