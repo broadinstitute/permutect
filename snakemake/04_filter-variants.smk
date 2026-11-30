@@ -128,13 +128,13 @@ rule segment_pileups:
     shell:
 	    """
         # guarantee output exists
-        touch "{output.ntab}""
+        touch "{output.ntab}"
         mkdir -p "$(dirname {output.gpt})"
 
         # add normal args if not empty
         nargs=""
         if [ -s "{input.npup}" ]; then
-            nargs="--normal_input ${input.npup} --normal_output ${output.ntab}"
+            nargs="--normal_input {input.npup} --normal_output {output.ntab}"
         fi
 
         segment_pileups --input {input.tpup} \
