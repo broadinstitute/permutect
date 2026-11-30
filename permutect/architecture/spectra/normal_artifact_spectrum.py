@@ -4,7 +4,7 @@ from torch import nn
 from torch.nn.utils import parametrize
 
 from permutect.architecture.parameterizations import BoundedNumber
-from permutect.architecture.parameterizations import PositiveNumber
+from permutect.architecture.spectra.artifact_spectra import MAX_BETA_PARAMETER
 from permutect.architecture.spectra.artifact_spectra import ArtifactSpectra
 from permutect.utils.enums import Variation
 from permutect.utils.stats_utils import beta_binomial_log_lk
@@ -31,8 +31,9 @@ class NormalArtifactSpectrum(nn.Module):
         self.mean_multiplier_v = torch.nn.Parameter(0.5 * torch.ones(V))
         parametrize.register_parametrization(self, "mean_multiplier_v", BoundedNumber(0, 1))
 
-        self.concentration_v = torch.nn.Parameter(30 * torch.ones(V))  # alpha + beta parameters
-        parametrize.register_parametrization(self, "concentration_v", PositiveNumber())
+        # alpha + beta parameters, bounded like ArtifactSpectra's
+        self.concentration_v = torch.nn.Parameter(30 * torch.ones(V))
+        parametrize.register_parametrization(self, "concentration_v", BoundedNumber(0, 2 * MAX_BETA_PARAMETER))
 
     def forward(
         self,
