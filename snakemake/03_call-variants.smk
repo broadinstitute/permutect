@@ -74,6 +74,7 @@ rule call_variants_mutect2:
         dragstr=('--dragstr-params-path ' + config['gatk']['dragstr']) if config['gatk']['dragstr'] != '' else '',
         gnomad=config['gatk']['germline_resource'],
         mask=lambda wc: ('-XL '+ mask_map[wc.unique_sample]) if (mask_map is not None) else '',
+        # Permutect ignores the panel of normals, and the release runs Mutect2 without one
         pon=('--panel-of-normals ' + config['gatk']['pon']) if config['gatk']['pon'] != '' else '',
         # F1R2 counts for learn_read_orientation_model, which only FFPE samples get
         f1r2=lambda wc, output: ('--f1r2-tar-gz ' + output.f1r2) if is_ffpe(wc) else '',
@@ -122,11 +123,11 @@ rule call_variants_mutect2:
             {params.pon} \
             --genotype-pon-sites \
             --genotype-germline-sites \
-            --genotype-germline-sites-fraction 0.02 \
+            --genotype-germline-sites-fraction 0.01 \
             --linked-de-bruijn-graph \
-            --max-mnp-distance 0 \
             --max-reads-per-alignment-start 6 \
             --max-suspicious-reads-per-alignment-start 6 \
+            --initial-tumor-lod 4.0 \
             --permutect-non-artifact-ratio 5 \
             --pileup-summaries-min-population-af 0.01 \
             --pileup-summaries-max-population-af 0.99 \
