@@ -277,15 +277,26 @@ class PosteriorModel(torch.nn.Module):
                 total += loss.detach()
             return total
 
-        iteration, converged, previous_mean_log_evidence = 0, False, None
+        iteration, converged, previous_mean_log_evidence, undone_iteration = 0, False, None, None
         for iteration in trange(1, num_iterations + 1, desc="AF spectra EM iteration"):
+            previous_parameters = [parameter.detach().clone() for parameter in parameters]
             lbfgs.step(negative_mean_log_evidence)
-            totals = EStepTotals(self._device)
+            iteration_totals = EStepTotals(self._device)
             with torch.no_grad():
                 for full_pass_batch in batches_on_device(full_pass_loader, device=self._device):
-                    totals.record(full_pass_batch, self.log_relative_posteriors_bc(full_pass_batch))
+                    iteration_totals.record(full_pass_batch, self.log_relative_posteriors_bc(full_pass_batch))
+            mean_log_evidence = iteration_totals.mean_log_evidence()
+            # L-BFGS's line search accepts a step to non-finite parameters or loss, after which the E step would make
+            # the priors, and then every parameter, NaN.  Such an iteration is undone, before its M step, and ends the EM.
+            parameters_finite = torch.stack([torch.isfinite(parameter).all() for parameter in parameters]).all().item()
+            if not (parameters_finite and math.isfinite(mean_log_evidence)):
+                with torch.no_grad():
+                    for parameter, previous in zip(parameters, previous_parameters):
+                        parameter.copy_(previous)
+                undone_iteration, iteration = iteration, iteration - 1
+                break
+            totals = iteration_totals
             totals.update_priors(self.priors, ignored_to_non_ignored_ratio)
-            mean_log_evidence = totals.mean_log_evidence()
             if summary_writer is not None:
                 summary_writer.add_scalar("spectra EM mean log evidence", mean_log_evidence, iteration)
             change = (
@@ -296,7 +307,12 @@ class PosteriorModel(torch.nn.Module):
                 break
             previous_mean_log_evidence = mean_log_evidence
 
-        outcome = "converged" if converged else f"stopped without converging at the maximum of {num_iterations}"
+        if undone_iteration is not None:
+            outcome = f"stopped after undoing EM iteration {undone_iteration}, which wasn't finite"
+        elif converged:
+            outcome = "converged"
+        else:
+            outcome = f"stopped without converging at the maximum of {num_iterations}"
         print(f"AF spectra: {num_epochs} warm-start epochs, then {iteration} EM iterations, {outcome}")
         if summary_writer is not None:
             self.plot_spectra_and_priors(summary_writer, totals.snv_context_totals_rrra, num_epochs + iteration)
