@@ -20,9 +20,10 @@ rule split_multiallelics:
 
         bcftools norm -m -any -f {params.ref} {input.uvcf} > $temp_split
 
+        # keeps F1R2 and F2R1, which filter_variants reads
         java "-Xmx${{command_mem}}m" -jar {params.jar} IndexFeatureFile -I $temp_split
         java "-Xmx${{command_mem}}m" -jar {params.jar} SelectVariants -V $temp_split \
-             -O {output.uvcf} --lenient -DGA DP -DGA AF -DGA F1R2 -DGA F2R1 -DGA FAD -DGA SB \
+             -O {output.uvcf} --lenient -DGA DP -DGA AF -DGA FAD -DGA SB \
              -DA AS_FilterStatus -DA AS_SB_TABLE -DA ECNT -DA GERMQ -DA MBQ -DA MFRL -DA MMQ \
              -DA MPOS
 
