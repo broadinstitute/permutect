@@ -40,7 +40,9 @@ workflow VarNet {
         # VarNet-T's germline filtering resources, which tumor-only runs require and tumor-normal runs don't use: dbSNP
         # common variants (GrCh38-dbSNP-build-156-common-variants-0-indexed-CHROMPOS.npz), gnomAD v4.1 variants
         # (combined_gnomAD_v4.1_genomes_exomes_dict.hg38.chunks.npz) and a panel of normals (1000g_pon.hg38.vcf.gz), from
-        # https://doi.org/10.6084/m9.figshare.34420128.  They support only GRCh38 with chr contig names.
+        # https://doi.org/10.6084/m9.figshare.34420128.  These are for GRCh38 with chr contig names.  VarNet looks up
+        # candidates in them by contig name and position, so another reference needs resources lifted over to it, whose
+        # panel of normals has that reference's contigs.
         File? dbsnp_npz
         File? gnomad_npz
         File? pon_vcf
@@ -356,11 +358,23 @@ task VarNetShard {
         if [ -n "$gnomad" ]; then ln -s "$gnomad" resources/combined_gnomAD_v4.1_genomes_exomes_dict.hg38.chunks.npz; fi
         if [ -n "$pon" ]; then ln -s "$pon" resources/1000g_pon.hg38.vcf.gz; fi
 
-        # The tumor-only resources use GRCh38's contig names and positions, so on another reference VarNet's germline
-        # filters would remove nothing.
-        if [ -z "~{normal_reads}" ] && ! awk '$1 == "chr1" && $2 == 248956422 {found = 1} END {exit !found}' ~{ref_fai}; then
-            echo "VarNet's tumor-only mode supports only GRCh38 with chr contig names" >&2
-            exit 1
+        # With tumor-only resources for another reference, VarNet's germline filters would remove nothing, or the wrong
+        # sites.  The resources come as a set, so the panel of normals' header stands in for all three: the contigs it
+        # shares with the reference must have the same lengths, and it must have the reference's first contig.
+        if [ -z "~{normal_reads}" ] && [ -n "$pon" ]; then
+            (gzip -cd "$pon" | grep '^##contig=' || true) > pon_contigs.txt
+            if ! awk 'FNR == NR {if (FNR == 1) first = $1; length_of[$1] = $2; next}
+                    match($0, /ID=[^,>]+/) {
+                        id = substr($0, RSTART + 3, RLENGTH - 3)
+                        if ((id in length_of) && match($0, /length=[0-9]+/)) {
+                            shared[id] = 1
+                            if (substr($0, RSTART + 7, RLENGTH - 7) != length_of[id]) mismatch = 1
+                        }
+                    }
+                    END {exit !((first in shared) && !mismatch)}' ~{ref_fai} pon_contigs.txt; then
+                echo "The panel of normals' contigs don't match the reference's: the tumor-only resources are for another reference" >&2
+                exit 1
+            fi
         fi
 
         varnet_args=(--sample_name varnet --reference ~{ref_fasta} --tumor_bam ~{tumor_reads} ~{"--normal_bam " + normal_reads} \
@@ -416,7 +430,19 @@ task MergeVCFs {
 
     command <<<
         set -euo pipefail
-        gatk --java-options "-Xmx~{mem_gb - 1}g" MergeVcfs -I ~{sep=' -I ' input_vcfs} -O varnet.vcf.gz
+        # VarNet reports candidates at N and IUPAC ambiguity codes in the reference with ALT N and no reads for either
+        # allele, eg REF M (Broad's hg38 has a few) or REF N, which htsjdk can't parse.  Drop records whose REF isn't
+        # bases, whose ALT is N, or whose ALT equals REF.
+        merge_args=()
+        i=0
+        for vcf in ~{sep=' ' input_vcfs}; do
+            i=$((i + 1))
+            awk -F'\t' '/^#/ || (toupper($4) ~ /^[ACGTN]+$/ && toupper($5) ~ /^[ACGTN*,]+$/ && toupper($5) != "N" && toupper($4) != toupper($5))' "$vcf" > shard_$i.vcf
+            dropped=$(( $(grep -vc '^#' "$vcf" || true) - $(grep -vc '^#' shard_$i.vcf || true) ))
+            if [ $dropped -gt 0 ]; then echo "$(basename $(dirname "$vcf")): dropped $dropped records at N or IUPAC reference bases"; fi
+            merge_args+=(-I shard_$i.vcf)
+        done
+        gatk --java-options "-Xmx~{mem_gb - 1}g" MergeVcfs "${merge_args[@]}" -O varnet.vcf.gz
     >>>
 
     runtime {
