@@ -52,6 +52,12 @@ error.  A remote bgzipped VCF needs its index beside it.  `GCS_REQUESTER_PAYS_PR
 requester-pays buckets, but htslib sends it only with `GCS_OAUTH_TOKEN`.  htslib's libcurl is built with its own OpenSSL,
 so unless `CURL_CA_BUNDLE` names one, mutect2 points it at the system's certificate bundle.
 
+### Workflow
+
+Permutect's workflow, `scripts/permutect.wdl`, runs the port on scatters of the intervals, given the port's binary as
+`mutect2_override` or on the `PATH` of its docker image, and then either filters its calls or prepares its training
+dataset.
+
 ## What isn't ported
 
 The plain de Bruijn graph and positional assemblers, pileup calling, force-calling (`--alleles`), GVCF output, bamouts,

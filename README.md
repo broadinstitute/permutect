@@ -32,16 +32,15 @@ This installs the command line tools (`pre_permutect_filtering`, `filter_variant
 # Pipeline
 Here we described the workflows in the Terra workspace, most of which correspond to a WDL script in the /scripts directory of this repository and a command line tool in the /tools directory.
 
-## scripts/make_training_dataset.wdl
-This runs the Mutect2 WDL as a subworkflow, invoking a mode that generates a Permutect training data file as a side effect.  Most of this workflow's inputs are straightforward things like a BAM/CRAM file, a GATK docker, reference files, a genomic intervals file, and a gnomAD VCF.  (We reiterate that requiring gnomAD for training does not restrict variant calling to human data; nor does the reference used for generating training data need to match the reference used for variant calling).  Optionally, one may give a training truth VCF of known germline variants for the BAM/CRAM sample.  Without this, Permutect generates weak truth labels based on the observation that artifacts generally occur at lower allele fractions than germline variants.  This weak labeling scheme works well, but if possible it is best to train on one of the NIST Genome in a Bottle samples.
+## scripts/permutect.wdl
+This workflow runs Mutect2, the Rust port of GATK's Mutect2 in rust/mutect2, on scatters of the genomic intervals, and then does one of two things.
 
-After generating Permutect training data in a plain text format, the workflow calls tools/preprocess_dataset.py to create a binary .tar.gz file for use in the model training workflow.
+With make_training_dataset, Mutect2 generates a Permutect training data file.  Most of the inputs for this are straightforward things like a BAM/CRAM file, reference files, a genomic intervals file, and a gnomAD VCF.  (We reiterate that requiring gnomAD for training does not restrict variant calling to human data; nor does the reference used for generating training data need to match the reference used for variant calling).  Optionally, one may give a truth VCF of known germline variants for the BAM/CRAM sample.  Without this, Permutect generates weak truth labels based on the observation that artifacts generally occur at lower allele fractions than germline variants.  This weak labeling scheme works well, but if possible it is best to train on one of the NIST Genome in a Bottle samples.  After generating Permutect training data in a plain text format, the workflow calls tools/preprocess_dataset.py to create a binary .tar.gz file for use in the model training workflow.
+
+Otherwise, Mutect2 generates both an unfiltered VCF and a plain text Permutect dataset.  The data format is the same as the training dataset but the dataset includes all unfiltered variant calls.  The workflow then uses the artifact model from the training workflow to compute artifact likelihoods, fits the sample-specific biology model, and generates a filtered VCF with tools/filter_variants.py.
 
 ## scripts/train_artifact_model.wdl
 This workflow takes the .tar.gz output from the training dataset workflow and produces a Permutect artifact model in PyTorch .pt format.  Most of the configuration comprises hyperparameters of the model architecture and we recommend copying these from the Terra workspace.  Feel free to contact David Benjamin (davidben@broadinstitute.org) regarding details.
-
-## scripts/permutect.wdl, GATK Mutect2 and tools/filter_variants.py)
-This workflow runs Mutect2 in a mode that generates both an unfiltered VCF and a plain text Permutect dataset.  The data format is the same as the training dataset workflow but the dataset includes all unfiltered variant calls.  It then uses the artifact model from the training workflow to compute artifact likelihoods, fits the sample-specific biology model, and generates a filtered VCF.
 
 # Building the Permutect Docker image
 First of all, I ought to say right now that all this engineering stuff is total voodoo to me copied from other people's example.  I have done my best to make it professional but I really have no idea what I'm doing.  Here is an overview of all the magical files in this repo that somehow work to make a docker image.

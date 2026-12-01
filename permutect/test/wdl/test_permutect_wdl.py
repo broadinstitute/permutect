@@ -20,6 +20,8 @@ from permutect.utils.gatk_table import SAMPLE_METADATA_PREFIX
 PERMUTECT_TEST_DOCKER = os.environ.get("PERMUTECT_TEST_DOCKER", "permutect:wdl-test")
 CROMWELL_JAR = os.environ.get("CROMWELL_JAR")
 PERMUTECT_WDL = os.path.abspath(os.path.join(test_dir, "..", "..", "scripts", "permutect.wdl"))
+# the workflow's calls that run Mutect2 and archive its outputs, which a run given a cache skips
+MUTECT2_CALLS = {"Permutect.SplitIntervals", "Permutect.M2", "Permutect.MergeMutect2Outputs", "Permutect.ArchiveM2Outputs"}
 
 pytestmark = pytest.mark.skipif(
     CROMWELL_JAR is None, reason="WDL tests need Cromwell and a Permutect docker image; see `pixi run -e wdl test-wdl`"
@@ -140,7 +142,7 @@ def run_permutect_wdl(
         "Permutect.intervals": [""],
         "Permutect.germline_resource": [""],
         "Permutect.common_variants_vcf": ["", ""],
-        "Permutect.test_dataset_truth_vcf": [""],
+        "Permutect.truth_vcf": [""],
         "Permutect.tumor_only_cached_m2_outputs": (
             make_cached_m2_outputs(
                 working_dir, "tumor_only_cached_m2_outputs.tar", with_pileups, False, learn_read_orientation
@@ -149,6 +151,14 @@ def run_permutect_wdl(
             else ""
         ),
     }
+    return run_cromwell(working_dir, inputs)
+
+
+def run_cromwell(working_dir, inputs: dict) -> dict:
+    """
+    Run permutect.wdl with Cromwell on the given inputs, and return the workflow metadata after checking that it
+    succeeded
+    """
     inputs_json, metadata_json = os.path.join(working_dir, "inputs.json"), os.path.join(working_dir, "metadata.json")
     with open(inputs_json, "w") as file:
         json.dump(inputs, file)
@@ -175,7 +185,7 @@ def check_cached_m2_outputs(
     # outputs as is
     calls = metadata["calls"]
     assert "Permutect.ExtractM2Outputs" in calls
-    assert "Permutect.Mutect2" not in calls and "Permutect.ArchiveM2Outputs" not in calls
+    assert not MUTECT2_CALLS & calls.keys()
     inputs, outputs = metadata["inputs"], metadata["outputs"]
     cache_used = inputs["tumor_only_cached_m2_outputs" if tumor_only_mode else "cached_m2_outputs"]
     assert calls["Permutect.ExtractM2Outputs"][0]["inputs"]["cached_m2_outputs"] == cache_used
@@ -281,3 +291,38 @@ def test_permutect_wdl_without_normal(metadata_without_normal):
     check_cached_m2_outputs(metadata_without_normal, with_pileups=False, tumor_only_mode=True)
     records = output_vcf_records(metadata_without_normal)
     assert any(v.INFO.get(POST_PROB_INFO_KEY) is not None for v in records)
+
+
+@pytest.fixture(scope="module")
+def metadata_making_a_training_dataset(tmp_path_factory):
+    # from a cached plain text dataset, so that Mutect2 is skipped
+    working_dir = tmp_path_factory.mktemp("making_a_training_dataset")
+    placeholder_bam = os.path.join(working_dir, "reads.bam")
+    open(placeholder_bam, "w").close()
+    inputs = {
+        "Permutect.make_training_dataset": True,
+        "Permutect.ref_fasta": HG38_CHR20_REFERENCE,
+        "Permutect.primary_bam": [placeholder_bam],
+        "Permutect.control_bam": [],
+        "Permutect.scatter_count": 1,
+        "Permutect.intervals": [],
+        "Permutect.germline_resource": [],
+        "Permutect.common_variants_vcf": [],
+        "Permutect.cached_plain_text_dataset": SMALL_PLAIN_TEXT_DATA,
+        "Permutect.permutect_docker": PERMUTECT_TEST_DOCKER,
+        # Terra turns unset optional inputs into empty strings, which the workflow must treat as unset
+        "Permutect.artifact_model": "",
+        "Permutect.cached_m2_outputs": "",
+    }
+    return run_cromwell(working_dir, inputs)
+
+
+def test_permutect_wdl_making_a_training_dataset(metadata_making_a_training_dataset):
+    # the cached plain text dataset is preprocessed instead of running Mutect2, and nothing is filtered
+    calls, outputs = metadata_making_a_training_dataset["calls"], metadata_making_a_training_dataset["outputs"]
+    assert "Permutect.Preprocess" in calls
+    assert not MUTECT2_CALLS & calls.keys()
+    assert "Permutect.ExtractM2Outputs" not in calls and "Permutect.PermutectFiltering" not in calls
+    assert outputs["Permutect.plain_text_dataset"] == SMALL_PLAIN_TEXT_DATA
+    assert tarfile.is_tarfile(outputs["Permutect.train_tar"])
+    assert outputs["Permutect.output_vcf"] is None and outputs["Permutect.m2_outputs"] is None

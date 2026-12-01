@@ -23,7 +23,6 @@ SCRIPTS_DIR = os.path.abspath(os.path.join(test_dir, "..", "..", "scripts"))
 COMPARE_WDL = os.path.join(SCRIPTS_DIR, "compare_permutect_results.wdl")
 CONCATENATE_WDL = os.path.join(SCRIPTS_DIR, "concatenate.wdl")
 EDIT_DATASET_WDL = os.path.join(SCRIPTS_DIR, "permutect_edit_dataset.wdl")
-MAKE_TRAINING_DATASET_WDL = os.path.join(SCRIPTS_DIR, "make_training_dataset.wdl")
 PERMUTECT_WDL = os.path.join(SCRIPTS_DIR, "permutect.wdl")
 LEARN_SLIPPAGE_MODEL_WDL = os.path.join(SCRIPTS_DIR, "learn_slippage_model.wdl")
 TRAIN_ARTIFACT_MODEL_WDL = os.path.join(SCRIPTS_DIR, "train_artifact_model.wdl")
@@ -287,7 +286,7 @@ def task_text(wdl_path: str, task_name: str) -> str:
 @pytest.mark.parametrize(
     "wdl_path, task_name, tool",
     [
-        (MAKE_TRAINING_DATASET_WDL, "Preprocess", "preprocess_dataset"),
+        (PERMUTECT_WDL, "Preprocess", "preprocess_dataset"),
         (PERMUTECT_WDL, "PermutectFiltering", "filter_variants"),
     ],
 )
@@ -309,6 +308,111 @@ def test_permutect_filtering_gives_filter_variants_its_models():
     tool_words = words[words.index("filter_variants") :]
     for name, path in models.items():
         assert tool_words[tool_words.index("--" + name) + 1] == path
+
+
+def m2_arguments(working_dir, **inputs) -> list[str]:
+    """
+    The arguments that the M2 task gives Mutect2, given inputs that override these defaults, with fakes of Mutect2, of
+    GATK, which names the normal's sample NORMAL, and of python3, which finds no GCP metadata server
+    """
+    defaults = {
+        "tumor_reads": ["tumor.bam"],
+        "normal_reads": [],
+        "germline_resource": [],
+        "blacklist_vcf": [],
+        "common_variants_vcf": [],
+        "truth_vcf": [],
+        "reference": ["ref.fasta", "ref.fasta.fai", "ref.dict"],
+        "make_training_dataset": False,
+        "run_ob_filter": False,
+        "pileups_min_population_af": 0.01,
+        "pileups_max_population_af": 0.99,
+    }
+    command = fill_placeholders(task_command(PERMUTECT_WDL, "M2"), defaultdict(lambda: None, defaults | inputs))
+    fake_tools = {
+        "mutect2": '#!/bin/bash\nprintf "%s\\n" "$@" > arguments.txt\n',
+        "gatk": '#!/bin/bash\nwhile [ $# -gt 0 ]; do [ "$1" = -O ] && printf NORMAL > "$2"; shift; done\n',
+        "python3": "#!/bin/bash\nexit 1\n",
+    }
+    result = run_bash(command, working_dir, fake_tools)
+    assert result.returncode == 0, result.stderr.decode()
+    return (working_dir / "arguments.txt").read_text().split()
+
+
+def argument_values(arguments: list[str], flag: str) -> list[str]:
+    return [arguments[n + 1] for n, argument in enumerate(arguments) if argument == flag]
+
+
+def test_m2_calls_a_matched_normal_pair(tmp_path):
+    arguments = m2_arguments(
+        tmp_path,
+        tumor_reads=["tumor.bam", "tumor.bai"],
+        normal_reads=["normal.bam", "normal.bai"],
+        germline_resource=["gnomad.vcf.gz", "gnomad.vcf.gz.tbi"],
+        common_variants_vcf=["common.vcf.gz", "common.vcf.gz.tbi"],
+        truth_vcf=["truth.vcf", "truth.vcf.idx"],
+        run_ob_filter=True,
+        intervals="scatter.interval_list",
+        m2_extra_args="--initial-tumor-lod 4.0",
+    )
+    outputs = task_output_files(PERMUTECT_WDL, "M2")
+    expected = {
+        "-R": ["ref.fasta"],
+        "-I": ["tumor.bam", "normal.bam"],
+        "--read-index": ["tumor.bai", "normal.bai"],
+        "--normal-sample": ["NORMAL"],
+        "--germline-resource": ["gnomad.vcf.gz"],
+        "--common-variants-for-pileup-summaries": ["common.vcf.gz"],
+        "--pileup-summaries-max-population-af": ["0.99"],
+        "--tumor-pileup-summaries": ["tumor-pileups.table"],
+        "--normal-pileup-summaries": ["normal-pileups.table"],
+        "--f1r2-tar-gz": [outputs["f1r2_counts"]],
+        "--permutect-test-dataset": [outputs["dataset"]],
+        "--permutect-test-truth": ["truth.vcf"],
+        "-L": ["scatter.interval_list"],
+        "-O": [outputs["unfiltered_vcf"]],
+        "--initial-tumor-lod": ["4.0"],
+        "--panel-of-normals": [],
+        "--permutect-training-dataset": [],
+    }
+    for flag, values in expected.items():
+        assert argument_values(arguments, flag) == values, flag
+    assert outputs["unfiltered_vcf_idx"] == outputs["unfiltered_vcf"] + ".tbi"
+    assert task_output_globs(PERMUTECT_WDL, "M2") == {
+        "tumor_pileups": "tumor-pileups.table",
+        "normal_pileups": "normal-pileups.table",
+    }
+
+
+def test_m2_makes_a_training_dataset(tmp_path):
+    arguments = m2_arguments(
+        tmp_path,
+        tumor_reads=["sample.bam"],
+        germline_resource=["gnomad.vcf.gz"],
+        blacklist_vcf=["blacklist.vcf.gz"],
+        truth_vcf=["truth.vcf"],
+        make_training_dataset=True,
+    )
+    expected = {
+        "-I": ["sample.bam"],
+        "--panel-of-normals": ["blacklist.vcf.gz"],
+        "--permutect-training-dataset": [task_output_files(PERMUTECT_WDL, "M2")["dataset"]],
+        "--permutect-training-truth": ["truth.vcf"],
+        "--read-index": [],
+        "--normal-sample": [],
+        "--common-variants-for-pileup-summaries": [],
+        "--f1r2-tar-gz": [],
+        "--permutect-test-dataset": [],
+        "--permutect-test-truth": [],
+    }
+    for flag, values in expected.items():
+        assert argument_values(arguments, flag) == values, flag
+
+
+def test_m2_gives_read_indices_only_if_every_sample_has_one(tmp_path):
+    arguments = m2_arguments(tmp_path, tumor_reads=["tumor.bam", "tumor.bai"], normal_reads=["normal.bam"])
+    assert argument_values(arguments, "-I") == ["tumor.bam", "normal.bam"]
+    assert argument_values(arguments, "--read-index") == []
 
 
 def compare_command(working_dir) -> str:
