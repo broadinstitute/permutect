@@ -1,0 +1,151 @@
+//! Command-line arguments, with the names and defaults of GATK Mutect2's
+
+use std::path::PathBuf;
+
+use anyhow::{Result, ensure};
+use clap::{Args, Parser};
+
+#[derive(Parser, Debug, Clone)]
+#[command(
+    name = "mutect2",
+    version,
+    about = "Call somatic SNVs and indels by local assembly of haplotypes, as GATK Mutect2 does"
+)]
+pub struct Mutect2Args {
+    /// Indexed BAM or CRAM files of the tumor and any normal reads, local or URLs such as gs://bucket/reads.bam
+    #[arg(short = 'I', long = "input", required = true)]
+    pub inputs: Vec<PathBuf>,
+
+    /// The indices of the inputs, one for each in the same order, instead of those beside them.  htslib copies the
+    /// index of a remote input to the working directory unless it's given.
+    #[arg(long = "read-index")]
+    pub read_indices: Vec<PathBuf>,
+
+    /// Indexed reference FASTA
+    #[arg(short = 'R', long)]
+    pub reference: PathBuf,
+
+    /// VCF of calls
+    #[arg(short = 'O', long)]
+    pub output: PathBuf,
+
+    /// Intervals to call: Picard interval lists, BED files, files of interval strings, or strings such as
+    /// chr1:100-200.  By default, the whole genome.
+    #[arg(short = 'L', long = "intervals")]
+    pub intervals: Vec<String>,
+
+    /// Sample names of the normals.  The other samples are tumors.
+    #[arg(long = "normal-sample", visible_alias = "normal")]
+    pub normal_samples: Vec<String>,
+
+    /// VCF of germline variants with their population allele frequencies (AF)
+    #[arg(long)]
+    pub germline_resource: Option<PathBuf>,
+
+    /// VCF of panel of normals sites
+    #[arg(long, visible_alias = "pon")]
+    pub panel_of_normals: Option<PathBuf>,
+
+    /// Threads for processing assembly regions
+    #[arg(long, default_value_t = 1)]
+    pub threads: usize,
+
+    #[command(flatten)]
+    pub activity: ActivityArgs,
+
+    #[command(flatten)]
+    pub regions: RegionArgs,
+}
+
+/// How loci are found active
+#[derive(Args, Debug, Clone)]
+pub struct ActivityArgs {
+    /// Log 10 odds threshold to consider a locus active
+    #[arg(long, default_value_t = 2.0)]
+    pub initial_tumor_lod: f64,
+
+    /// Phred-scaled PCR SNV qual for overlapping fragments
+    #[arg(long, default_value_t = 40)]
+    pub pcr_snv_qual: u8,
+
+    /// Phred-scaled PCR indel qual for overlapping fragments
+    #[arg(long, default_value_t = 40)]
+    pub pcr_indel_qual: u8,
+
+    /// Increase in the quality of each substitution to A, C, G or T for its being one of three possible
+    /// substitutions.  Set to zero to turn off.
+    #[arg(long, default_value_t = 5)]
+    pub base_qual_correction_factor: u8,
+
+    /// Maximum population allele frequency in tumor-only mode
+    #[arg(long, default_value_t = 0.001)]
+    pub max_population_af: f64,
+
+    /// Minimum depth to be considered callable for the stats.  Does not affect genotyping.
+    #[arg(long, default_value_t = 10)]
+    pub callable_depth: u32,
+
+    /// Genotype panel of normals sites, which are otherwise inactive
+    #[arg(long)]
+    pub genotype_pon_sites: bool,
+
+    /// Genotype germline sites, which are otherwise inactive
+    #[arg(long)]
+    pub genotype_germline_sites: bool,
+
+    /// Fraction of clusters of germline sites without nearby somatic sites to genotype when genotyping germline sites
+    #[arg(long, default_value_t = 1.0)]
+    pub genotype_germline_sites_fraction: f64,
+}
+
+/// How reads are downsampled and loci grouped into assembly regions
+#[derive(Args, Debug, Clone)]
+pub struct RegionArgs {
+    /// Maximum size of an assembly region
+    #[arg(long, default_value_t = 300)]
+    pub max_assembly_region_size: usize,
+
+    /// Number of bases of context to include around each assembly region
+    #[arg(long, default_value_t = 100)]
+    pub assembly_region_padding: i64,
+
+    /// Minimum probability for a locus to be considered active
+    #[arg(long, default_value_t = 0.002)]
+    pub active_probability_threshold: f64,
+
+    /// Active loci within this distance of each other go in the same region, so that they are assembled together
+    #[arg(long, default_value_t = 50)]
+    pub max_prob_propagation_distance: usize,
+
+    /// Maximum number of reads to keep per alignment start within a downsampling stride.  Set to 0 to disable.
+    #[arg(long, default_value_t = 50)]
+    pub max_reads_per_alignment_start: usize,
+
+    /// Maximum number of suspicious (mapping quality at most 50) reads per alignment start within a downsampling
+    /// stride, beyond which all its reads are discarded.  Set to 0 to disable.
+    #[arg(long, default_value_t = 0)]
+    pub max_suspicious_reads_per_alignment_start: usize,
+
+    /// Number of consecutive loci whose reads are downsampled together
+    #[arg(long, default_value_t = 1)]
+    pub downsampling_stride: usize,
+
+    /// Don't clip the soft clips of artifacts of end repair near inverted tandem repeats
+    #[arg(long)]
+    pub ignore_itr_artifacts: bool,
+}
+
+impl Mutect2Args {
+    /// Check the arguments and settle those that depend on others
+    pub fn validate(mut self) -> Result<Self> {
+        ensure!(self.threads > 0, "--threads must be positive");
+        ensure!(self.regions.downsampling_stride > 0, "--downsampling-stride must be positive");
+        ensure!(self.regions.max_assembly_region_size > 0, "--max-assembly-region-size must be positive");
+        ensure!(self.regions.assembly_region_padding >= 0, "--assembly-region-padding must not be negative");
+        // the activity profile keeps a fraction of germline-only clusters only when genotyping germline sites
+        if !self.activity.genotype_germline_sites {
+            self.activity.genotype_germline_sites_fraction = 0.0;
+        }
+        Ok(self)
+    }
+}

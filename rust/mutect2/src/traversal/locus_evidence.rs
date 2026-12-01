@@ -1,0 +1,368 @@
+//! What Mutect2 needs to know about the pileups at the loci of a contig, accumulated one read at a time.  Rather than
+//! building a pileup at every locus, each read's alignment is walked once, when the read arrives, adding to its sample's
+//! evidence at each locus: the number of pileup elements (bases and deletions) and the qualities of the elements that
+//! are evidence of an alt allele.
+//!
+//! The elements are those of GATK's pileups with deletions: one for each aligned base and each deleted reference base,
+//! except inside the adaptor.  Reads must be added in order of their starts, as they are to pileups, so the alt
+//! qualities of each sample's pileup come in the pileup's order.  Once every read starting at or before a locus has
+//! been added, the locus's evidence is complete.
+
+use std::borrow::Cow;
+
+use anyhow::{Result, ensure};
+
+use crate::genome::Interval;
+use crate::read::Read;
+use crate::read::cigar::{CigarOp, indel_after};
+use crate::reference::CachedReference;
+use crate::utils::bases::{BASES, base_index};
+use crate::utils::math::MAX_QUAL;
+
+const INITIAL_CAPACITY: usize = 1 << 12;
+
+/// Bases with lower quality are no evidence of a substitution, and soft clips next to them are no evidence of an indel
+pub const MINIMUM_BASE_QUALITY: u8 = 6;
+const INDEL_START_QUAL: u32 = 30;
+const INDEL_CONTINUATION_QUAL: u32 = 10;
+
+/// The quality that a pileup gives an indel of a given length as evidence of activity
+pub fn indel_qual(length: usize) -> u8 {
+    (INDEL_START_QUAL + (length as u32 - 1) * INDEL_CONTINUATION_QUAL).min(i8::MAX as u32) as u8
+}
+
+/// The qualities of the elements of a pileup that are evidence of each kind of alt allele: a substitution to A, C, G
+/// or T, a substitution to any other base, or an indel
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AltQuals {
+    buffers: [Vec<u8>; 6],
+}
+
+static NO_ALT_QUALS: AltQuals =
+    AltQuals { buffers: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()] };
+
+impl AltQuals {
+    pub const OTHER_SUBSTITUTION: usize = 4;
+    pub const INDEL: usize = 5;
+
+    /// Record a substitution.  The quality of a substitution to A, C, G or T is raised by a correction for its being
+    /// one of three possible substitutions.
+    fn add_substitution(&mut self, base: u8, qual: u8, correction: u8) {
+        match base_index(base) {
+            Some(index) => self.buffers[index].push(qual.saturating_add(correction).min(MAX_QUAL)),
+            None => self.buffers[Self::OTHER_SUBSTITUTION].push(qual),
+        }
+    }
+
+    fn add_indel(&mut self, qual: u8) {
+        self.buffers[Self::INDEL].push(qual);
+    }
+
+    fn extend_from(&mut self, other: &AltQuals) {
+        for (buffer, other_buffer) in self.buffers.iter_mut().zip(&other.buffers) {
+            buffer.extend_from_slice(other_buffer);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.buffers.iter_mut().for_each(Vec::clear);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.buffers.iter().all(Vec::is_empty)
+    }
+
+    #[cfg(test)]
+    pub fn quals(&self, index: usize) -> &[u8] {
+        &self.buffers[index]
+    }
+
+    pub fn qual_sum(&self, index: usize) -> u64 {
+        self.buffers[index].iter().map(|&qual| qual as u64).sum()
+    }
+
+    /// The kind of alt allele with the greatest sum of qualities, the first on ties, and its qualities
+    pub fn likeliest(&self) -> (usize, &[u8]) {
+        let mut best = (0, 0);
+        for index in 0..self.buffers.len() {
+            let sum = self.qual_sum(index);
+            if sum > best.1 {
+                best = (index, sum);
+            }
+        }
+        (best.0, &self.buffers[best.0])
+    }
+
+    /// The base of a kind of alt allele that is a substitution to A, C, G or T
+    pub fn substitution_base(index: usize) -> Option<u8> {
+        BASES.get(index).copied()
+    }
+}
+
+/// The evidence of the reads of a contig, from some locus on
+pub struct LocusEvidence<'a> {
+    contig: usize,
+    reference: &'a mut CachedReference,
+    is_normal: Vec<bool>,
+    half_pcr_snv_qual: u8,
+    substitution_qual_correction: u8,
+    /// each sample's pileup size and alt qualities at each locus from `start` to `start + capacity`, a power of two,
+    /// at index `locus & (capacity - 1)`
+    start: i64,
+    capacity: usize,
+    depths: Vec<Vec<u32>>,
+    alt_quals: Vec<Vec<AltQuals>>,
+}
+
+impl<'a> LocusEvidence<'a> {
+    /// Evidence from `start` on, for samples whose normal status is given in order
+    pub fn new(
+        contig: usize,
+        start: i64,
+        reference: &'a mut CachedReference,
+        is_normal: Vec<bool>,
+        pcr_snv_qual: u8,
+        substitution_qual_correction: u8,
+    ) -> Self {
+        let samples = is_normal.len();
+        Self {
+            contig,
+            reference,
+            is_normal,
+            half_pcr_snv_qual: pcr_snv_qual / 2,
+            substitution_qual_correction,
+            start,
+            capacity: INITIAL_CAPACITY,
+            depths: vec![vec![0; INITIAL_CAPACITY]; samples],
+            alt_quals: vec![vec![AltQuals::default(); INITIAL_CAPACITY]; samples],
+        }
+    }
+
+    fn slot(&self, locus: i64) -> usize {
+        (locus as usize) & (self.capacity - 1)
+    }
+
+    /// Add the pileup elements of a read, which must not start before any read added before it, at loci from the
+    /// start of the evidence on
+    pub fn add(&mut self, read: &Read) -> Result<()> {
+        let read_end = read.end();
+        if read_end < self.start {
+            return Ok(());
+        }
+        ensure!(read.contig == self.contig, "read {} is not on contig {}", read.name, self.contig);
+        self.ensure_capacity(read_end);
+
+        // the loci of the read in pileups: from the start of the evidence on, and outside the adaptor, which, if the
+        // fragment is at most the adaptor size, covers the loci at most its boundary for reverse-strand reads and at
+        // least it for forward-strand reads
+        let adaptor_boundary = read.reads_into_adaptor();
+        let first_locus = match adaptor_boundary {
+            Some(boundary) if read.is_reverse_strand() => self.start.max(read.start).max(boundary + 1),
+            _ => self.start.max(read.start),
+        };
+        let last_locus = match adaptor_boundary {
+            Some(boundary) if !read.is_reverse_strand() => read_end.min(boundary - 1),
+            _ => read_end,
+        };
+        if first_locus > last_locus {
+            return Ok(());
+        }
+        let reference_bases = self.reference.bases(&Interval::new(self.contig, first_locus, last_locus))?;
+
+        // substitutions where the read overlaps its mate, reckoned by the mate's start and this read's length, have
+        // their qualities capped at half the PCR qual, so that the pair's evidence adds up to the PCR qual
+        let mate_start = if read.is_properly_paired() && !read.mate_is_unmapped() { read.mate_start } else { i64::MAX };
+        let read_length = read.len() as i64;
+        let mask = self.capacity - 1;
+        let depths = &mut self.depths[read.sample];
+        let alt_quals = &mut self.alt_quals[read.sample];
+        let correction = self.substitution_qual_correction;
+
+        let cigar = read.cigar.elements();
+        let mut element_start = read.start; // the locus of the current element's first on-genome base
+        let mut element_offset = 0; // the read index of the current element's first base
+        for (k, element) in cigar.iter().enumerate() {
+            let length = element.len as i64;
+            let from = element_start.max(first_locus);
+            let to = (element_start + length - 1).min(last_locus);
+            match element.op {
+                CigarOp::M | CigarOp::Eq | CigarOp::X => {
+                    // what the element's first and last bases are next to
+                    let previous = k.checked_sub(1).map(|j| cigar[j].op);
+                    let next = cigar.get(k + 1).map(|e| e.op);
+                    let following_indel = indel_after(cigar, k);
+                    let element_end = element_start + length - 1;
+                    for locus in from..=to {
+                        depths[(locus as usize) & mask] += 1;
+                        let offset = element_offset + (locus - element_start) as usize;
+                        let qual = read.quals[offset];
+                        let base = read.bases[offset];
+                        let at_start = locus == element_start;
+                        let at_end = locus == element_end;
+                        let slot = (locus as usize) & mask;
+
+                        // the alt evidence of an indel right after this base, a soft clip next to it whose base isn't
+                        // junk, or a substitution
+                        if at_end && let Some(indel) = following_indel {
+                            alt_quals[slot].add_indel(indel_qual(indel.len));
+                        } else if qual > MINIMUM_BASE_QUALITY
+                            && ((at_end && next == Some(CigarOp::S) && read.quals[offset + 1] > MINIMUM_BASE_QUALITY)
+                                || (at_start
+                                    && previous == Some(CigarOp::S)
+                                    && read.quals[offset - 1] > MINIMUM_BASE_QUALITY))
+                        {
+                            alt_quals[slot].add_indel(indel_qual(1));
+                        } else if qual > MINIMUM_BASE_QUALITY && base != reference_bases[(locus - first_locus) as usize]
+                        {
+                            let overlaps_mate = mate_start <= locus && locus < mate_start.saturating_add(read_length);
+                            let qual = if overlaps_mate { qual.min(self.half_pcr_snv_qual) } else { qual };
+                            alt_quals[slot].add_substitution(base, qual, correction);
+                        }
+                    }
+                    element_start += length;
+                    element_offset += element.len;
+                }
+                CigarOp::D => {
+                    for locus in from..=to {
+                        let slot = (locus as usize) & mask;
+                        depths[slot] += 1;
+                        alt_quals[slot].add_indel(indel_qual(element.len));
+                    }
+                    element_start += length;
+                }
+                CigarOp::N => element_start += length, // pileups leave out reference skips
+                CigarOp::I | CigarOp::S => element_offset += element.len,
+                CigarOp::H | CigarOp::P => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Make room for the loci through a locus, moving what we know to the slots of larger arrays
+    fn ensure_capacity(&mut self, locus: i64) {
+        let needed = (locus - self.start + 1) as usize;
+        if needed <= self.capacity {
+            return;
+        }
+        let new_capacity = (2 * self.capacity).max(needed.next_power_of_two());
+        let (old_mask, new_mask) = (self.capacity - 1, new_capacity - 1);
+        for sample in 0..self.is_normal.len() {
+            let mut depths = vec![0; new_capacity];
+            let mut alt_quals = vec![AltQuals::default(); new_capacity];
+            for locus in self.start..self.start + self.capacity as i64 {
+                depths[(locus as usize) & new_mask] = self.depths[sample][(locus as usize) & old_mask];
+                alt_quals[(locus as usize) & new_mask] =
+                    std::mem::take(&mut self.alt_quals[sample][(locus as usize) & old_mask]);
+            }
+            self.depths[sample] = depths;
+            self.alt_quals[sample] = alt_quals;
+        }
+        self.capacity = new_capacity;
+    }
+
+    /// Free the loci before a locus, which must not be after the loci of reads still to come
+    pub fn discard_loci_before(&mut self, locus: i64) {
+        if locus <= self.start {
+            return;
+        }
+        for discarded in self.start..locus.min(self.start + self.capacity as i64) {
+            let slot = self.slot(discarded);
+            for sample in 0..self.is_normal.len() {
+                self.depths[sample][slot] = 0;
+                self.alt_quals[sample][slot].clear();
+            }
+        }
+        self.start = locus;
+    }
+
+    /// The total size of the tumor or normal samples' pileups at a complete locus
+    pub fn depth(&self, locus: i64, normal: bool) -> u32 {
+        let slot = self.slot(locus);
+        (0..self.is_normal.len())
+            .filter(|&sample| self.is_normal[sample] == normal)
+            .map(|sample| self.depths[sample][slot])
+            .sum()
+    }
+
+    /// The alt qualities of the tumor or normal samples' pileups at a complete locus, in the order of the samples and
+    /// then of their pileups' elements
+    pub fn alt_quals(&self, locus: i64, normal: bool) -> Cow<'_, AltQuals> {
+        let slot = self.slot(locus);
+        let mut with_evidence = (0..self.is_normal.len())
+            .filter(|&sample| self.is_normal[sample] == normal && !self.alt_quals[sample][slot].is_empty())
+            .map(|sample| &self.alt_quals[sample][slot]);
+        match (with_evidence.next(), with_evidence.next()) {
+            (None, _) => Cow::Borrowed(&NO_ALT_QUALS),
+            (Some(only), None) => Cow::Borrowed(only),
+            (Some(first), Some(second)) => {
+                let mut combined = first.clone();
+                combined.extend_from(second);
+                with_evidence.for_each(|more| combined.extend_from(more));
+                Cow::Owned(combined)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::read::testing::read;
+    use crate::reference::Reference;
+    use crate::reference::testing::{contigs_of, write_fasta};
+
+    /// A reference of one contig with the given bases
+    fn reference(reference_bases: &[u8], dir: &std::path::Path) -> CachedReference {
+        let fasta = [("1", reference_bases)];
+        CachedReference::new(Reference::open(&write_fasta(dir, &fasta), &contigs_of(&fasta)).unwrap(), 1000)
+    }
+
+    fn evidence(reference: &mut CachedReference) -> LocusEvidence<'_> {
+        LocusEvidence::new(0, 1, reference, vec![false, true], 40, 5)
+    }
+
+    #[test]
+    fn depths_and_substitutions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reference = reference(b"ACGTACGTACGTACGTACGT", dir.path());
+        let mut evidence = evidence(&mut reference);
+        // a substitution C -> T at locus 6
+        evidence.add(&read("a", 3, "6M", b"GTATGT")).unwrap();
+        evidence.add(&read("b", 4, "6M", b"TACGTA")).unwrap();
+        assert_eq!(evidence.depth(5, false), 2);
+        assert_eq!(evidence.depth(3, false), 1);
+        assert_eq!(evidence.depth(3, true), 0);
+        let alt_quals = evidence.alt_quals(6, false);
+        assert_eq!(alt_quals.likeliest(), (3, &[35u8][..])); // T, with the substitution correction
+        assert_eq!(evidence.alt_quals(5, false).likeliest(), (0, &[][..]));
+    }
+
+    #[test]
+    fn indels_and_soft_clips() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reference = reference(b"ACGTACGTACGTACGTACGT", dir.path());
+        let mut evidence = evidence(&mut reference);
+        // a 2-base deletion after locus 4, and a soft clip after locus 12
+        evidence.add(&read("d", 1, "4M2D4M2S", b"ACGTGTACAA")).unwrap();
+        assert_eq!(evidence.alt_quals(4, false).quals(AltQuals::INDEL), &[indel_qual(2)]);
+        assert_eq!(evidence.alt_quals(5, false).quals(AltQuals::INDEL), &[indel_qual(2)]);
+        assert_eq!(evidence.depth(5, false), 1);
+        assert_eq!(evidence.alt_quals(10, false).quals(AltQuals::INDEL), &[indel_qual(1)]);
+    }
+
+    #[test]
+    fn discarding_and_growing() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference_bases = crate::reference::testing::pseudorandom_bases(20_000, 3);
+        let mut reference = reference(&reference_bases, dir.path());
+        let mut evidence = evidence(&mut reference);
+        let r = read("far", 9_000, "50M", &reference_bases[8_999..9_049]);
+        evidence.add(&r).unwrap();
+        assert_eq!(evidence.depth(9_049, false), 1);
+        evidence.discard_loci_before(9_010);
+        assert_eq!(evidence.depth(9_020, false), 1);
+        evidence.add(&read("next", 9_020, "50M", &reference_bases[9_019..9_069])).unwrap();
+        assert_eq!(evidence.depth(9_030, false), 2);
+        assert_eq!(evidence.depth(9_060, false), 1);
+    }
+}

@@ -27,3 +27,6 @@ build/
 
 # Tensorboard
 runs/
+
+# Rust build output
+rust/mutect2/target/

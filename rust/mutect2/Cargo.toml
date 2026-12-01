@@ -1,0 +1,23 @@
+[package]
+name = "mutect2"
+version = "0.1.0"
+edition = "2024"
+description = "Mutect2 somatic variant calling with linked de Bruijn graph assembly, ported from GATK"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+env_logger = "0.11.12"
+libm = "0.2.16"
+log = "0.4.35"
+# curl and gcs read inputs from URLs, such as gs:// on Google Cloud Storage
+rust-htslib = { version = "1.0.2", default-features = false, features = ["bzip2", "lzma", "libdeflate", "curl", "gcs"] }
+url = "2.5.9"
+
+[profile.release]
+debug = "line-tables-only"
+
+[dev-dependencies]
+tempfile = "3.27.0"
