@@ -15,6 +15,7 @@ pub mod outputs;
 pub mod pipeline;
 pub mod read;
 pub mod reference;
+pub mod smith_waterman;
 pub mod tandem_repeats;
 pub mod traversal;
 pub mod utils;
