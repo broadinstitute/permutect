@@ -61,11 +61,15 @@ pub struct GenotypingArgs {
     pub informative_read_overlap_margin: i64,
 }
 
-/// The variants of the germline resource and panel of normals that overlap a region
+/// The variants of the germline resource, the panel of normals and the Permutect truth VCFs that overlap a region
 #[derive(Clone, Debug, Default)]
 pub struct RegionResources {
     pub germline: Vec<Variant>,
     pub panel_of_normals: Vec<Variant>,
+    /// the variants of the Permutect training truth VCF, if there is one
+    pub training_truth: Option<Vec<Variant>>,
+    /// the variants of the Permutect test truth VCF, if there is one
+    pub test_truth: Option<Vec<Variant>>,
 }
 
 /// A call with the likelihoods of its alleles and its statistics, as annotations and Permutect datasets need them

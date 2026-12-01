@@ -6,6 +6,9 @@ use std::path::PathBuf;
 
 use anyhow::{Result, ensure};
 use clap::{Args, CommandFactory, Parser};
+use log::info;
+
+use crate::permutect::PermutectArgs;
 
 use crate::assembly::AssemblyArgs;
 use crate::genotyping::GenotypingArgs;
@@ -74,6 +77,9 @@ pub struct Mutect2Args {
 
     #[command(flatten)]
     pub outputs: OutputArgs,
+
+    #[command(flatten)]
+    pub permutect: PermutectArgs,
 }
 
 /// How loci are found active
@@ -196,6 +202,15 @@ impl Mutect2Args {
         self.assembly.validate()?;
         self.likelihoods.validate()?;
         self.outputs.validate()?;
+        // Permutect training data uses germline variants as examples of non-artifacts and panel of normals sites as
+        // examples of artifacts
+        if self.permutect.permutect_training_dataset.is_some()
+            && !(self.activity.genotype_germline_sites && self.activity.genotype_pon_sites)
+        {
+            info!("--permutect-training-dataset implies --genotype-germline-sites and --genotype-pon-sites");
+            self.activity.genotype_germline_sites = true;
+            self.activity.genotype_pon_sites = true;
+        }
         // the activity profile keeps a fraction of germline-only clusters only when genotyping germline sites
         if !self.activity.genotype_germline_sites {
             self.activity.genotype_germline_sites_fraction = 0.0;

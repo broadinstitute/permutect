@@ -131,7 +131,7 @@ fn allele_specific_strand_bias(strand_counts: &[Vec<[i32; 2]>], number_of_allele
 }
 
 /// The quality of a read's base at a reference position, if the read has a base there
-fn base_quality_at(read: &Read, position: i64) -> Option<u8> {
+pub(crate) fn base_quality_at(read: &Read, position: i64) -> Option<u8> {
     if position < read.start || read.end() < position {
         return None;
     }
@@ -140,7 +140,7 @@ fn base_quality_at(read: &Read, position: i64) -> Option<u8> {
 }
 
 /// The distance of a variant's start from the nearer end of a read, counting clipped bases
-fn read_position(read: &Read, call: &VariantCall) -> Option<i32> {
+pub(crate) fn read_position(read: &Read, call: &VariantCall) -> Option<i32> {
     if call.start < read.start || read.end() < call.start {
         return None;
     }

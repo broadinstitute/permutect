@@ -1,5 +1,6 @@
 //! The calling of each active assembly region: cleaning its reads, assembling haplotypes, trimming to the variation,
-//! computing read likelihoods, realigning reads to their best haplotypes, genotyping, and annotating the calls.
+//! computing read likelihoods, realigning reads to their best haplotypes, genotyping, annotating the calls, and making
+//! their Permutect data.
 
 pub mod realignment;
 pub mod region_reads;
@@ -14,8 +15,9 @@ use crate::assembly::assemble_reads;
 use crate::assembly::trimmer::AssemblyRegionTrimmer;
 use crate::features::VariantSource;
 use crate::genome::{Contigs, Interval};
-use crate::genotyping::{RegionCalls, RegionResources, SomaticGenotyper};
+use crate::genotyping::{RegionResources, SomaticGenotyper};
 use crate::likelihoods::engine::ReadLikelihoodEngine;
+use crate::permutect::{PermutectFeaturizer, RegionRecords};
 use crate::read::fragment::clean_overlapping_read_pairs;
 use crate::reference::{CachedReference, Reference};
 use crate::traversal::regions::AssemblyRegion;
@@ -31,17 +33,20 @@ pub struct RegionJob {
     pub resources: RegionResources,
 }
 
-/// What calling a region produced
+/// What calling a region produced: its calls and their Permutect data
 #[derive(Default)]
 pub struct RegionResult {
     pub calls: Vec<VariantCall>,
+    pub dataset_records: RegionRecords,
 }
 
-/// The germline resource and panel of normals, from which the variants overlapping each region are fetched in the
-/// traversal's thread, since their readers can't be shared between threads
+/// The germline resource, panel of normals and Permutect truth VCFs, from which the variants overlapping each region
+/// are fetched in the traversal's thread, since their readers can't be shared between threads
 pub struct ResourceSources {
     germline: Option<VariantSource>,
     panel_of_normals: Option<VariantSource>,
+    training_truth: Option<VariantSource>,
+    test_truth: Option<VariantSource>,
 }
 
 impl ResourceSources {
@@ -49,17 +54,23 @@ impl ResourceSources {
         let open = |path: &Option<std::path::PathBuf>| {
             path.as_deref().map(|path| VariantSource::open(path, contigs)).transpose()
         };
-        Ok(Self { germline: open(&args.germline_resource)?, panel_of_normals: open(&args.panel_of_normals)? })
+        Ok(Self {
+            germline: open(&args.germline_resource)?,
+            panel_of_normals: open(&args.panel_of_normals)?,
+            training_truth: open(&args.permutect.permutect_training_truth)?,
+            test_truth: open(&args.permutect.permutect_test_truth)?,
+        })
     }
 
     /// The variants that overlap an interval
     pub fn for_interval(&mut self, interval: &Interval) -> Result<RegionResources> {
-        let query = |source: &mut Option<VariantSource>| {
-            source.as_mut().map_or(Ok(Vec::new()), |source| source.query(interval))
-        };
+        let query =
+            |source: &mut Option<VariantSource>| source.as_mut().map(|source| source.query(interval)).transpose();
         Ok(RegionResources {
-            germline: query(&mut self.germline)?,
-            panel_of_normals: query(&mut self.panel_of_normals)?,
+            germline: query(&mut self.germline)?.unwrap_or_default(),
+            panel_of_normals: query(&mut self.panel_of_normals)?.unwrap_or_default(),
+            training_truth: query(&mut self.training_truth)?,
+            test_truth: query(&mut self.test_truth)?,
         })
     }
 }
@@ -72,6 +83,7 @@ pub struct RegionCaller<'a> {
     trimmer: AssemblyRegionTrimmer,
     likelihood_engine: ReadLikelihoodEngine,
     genotyper: SomaticGenotyper,
+    featurizer: Option<PermutectFeaturizer>,
     number_of_samples: usize,
 }
 
@@ -93,6 +105,7 @@ impl<'a> RegionCaller<'a> {
             trimmer: AssemblyRegionTrimmer::new(&args.assembly),
             likelihood_engine: ReadLikelihoodEngine::new(&args.likelihoods),
             genotyper,
+            featurizer: PermutectFeaturizer::new(&args.permutect, is_normal.to_vec()),
             number_of_samples: is_normal.len(),
         })
     }
@@ -139,7 +152,7 @@ impl<'a> RegionCaller<'a> {
         );
 
         let contig_length = self.contigs.length(active_span.contig);
-        let RegionCalls { mut calls, .. } = self.genotyper.call_mutations(
+        let mut region_calls = self.genotyper.call_mutations(
             likelihoods,
             assembly.full_reference_with_padding(),
             reference_start,
@@ -148,9 +161,15 @@ impl<'a> RegionCaller<'a> {
             &resources,
         );
         let (reference, reference_window) = (untrimmed.padded_span_reference(), untrimmed.region().padded_span);
-        for genotyped in &mut calls {
+        for genotyped in &mut region_calls.calls {
             annotate(genotyped, reference, reference_window);
         }
-        Ok(RegionResult { calls: calls.into_iter().map(|genotyped| genotyped.call).collect() })
+        let dataset_records = self
+            .featurizer
+            .as_ref()
+            .map(|featurizer| featurizer.region_records(&region_calls, reference, reference_window, &resources))
+            .unwrap_or_default();
+        let calls = region_calls.calls.into_iter().map(|genotyped| genotyped.call).collect();
+        Ok(RegionResult { calls, dataset_records })
     }
 }

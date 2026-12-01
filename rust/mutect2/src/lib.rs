@@ -13,6 +13,7 @@ pub mod intervals;
 pub mod io;
 pub mod likelihoods;
 pub mod outputs;
+pub mod permutect;
 pub mod pipeline;
 pub mod read;
 pub mod reference;
@@ -32,11 +33,12 @@ use engine::{RegionCaller, RegionJob, ResourceSources};
 use intervals::load_intervals;
 use io::reads::ReadsInputs;
 use io::vcf::VcfWriter;
+use permutect::PermutectWriter;
 use reference::Reference;
 use traversal::Traversal;
 
-/// Run Mutect2: traverse the intervals' assembly regions, call the active ones on worker threads, write the calls in
-/// order, and write the outputs collected during the traversal
+/// Run Mutect2: traverse the intervals' assembly regions, call the active ones on worker threads, write the calls and
+/// any Permutect datasets in order, and write the outputs collected during the traversal
 pub fn run(args: Mutect2Args) -> Result<()> {
     let inputs = ReadsInputs::open(&args.inputs, &args.read_indices, &args.reference)?;
     let contigs = inputs.contigs().clone();
@@ -45,6 +47,7 @@ pub fn run(args: Mutect2Args) -> Result<()> {
     let mut traversal = Traversal::new(inputs, intervals, &args)?;
     let is_normal = traversal.is_normal().to_vec();
     let mut writer = VcfWriter::create(&args.output, &contigs, traversal.samples(), &is_normal)?;
+    let mut datasets = PermutectWriter::create(&args.permutect, &contigs, traversal.inputs().read_groups())?;
     let mut resources = ResourceSources::open(&args, &contigs)?;
 
     let (mut active_regions, mut calls) = (0usize, 0usize);
@@ -64,10 +67,12 @@ pub fn run(args: Mutect2Args) -> Result<()> {
         },
         |result| {
             calls += result.calls.len();
-            result.calls.iter().try_for_each(|call| writer.write(call))
+            result.calls.iter().try_for_each(|call| writer.write(call))?;
+            datasets.as_mut().map_or(Ok(()), |datasets| datasets.write_region(result.dataset_records))
         },
     )?;
     info!("{active_regions} active regions, {calls} calls; {} callable sites", traversal.callable_sites());
     writer.finish()?;
+    datasets.map_or(Ok(()), PermutectWriter::finish)?;
     traversal.finish()
 }
