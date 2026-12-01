@@ -701,6 +701,7 @@ dependencies = [
  "libm",
  "log",
  "rust-htslib",
+ "rustc-hash",
  "tar",
  "tempfile",
  "url",

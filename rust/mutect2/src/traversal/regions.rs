@@ -12,7 +12,8 @@ use super::activity::LocusEvaluator;
 use super::activity_profile::{ActivityProfile, RegionSpan};
 use super::locus_evidence::LocusEvidence;
 use crate::genome::Interval;
-use crate::read::Read;
+use crate::read::clipping::hard_clip_to_region;
+use crate::read::{Read, compare_coordinates};
 
 /// A region of loci, whether it is active, and, if it is active, the reads overlapping its span padded on both sides
 #[derive(Clone, Debug)]
@@ -26,6 +27,23 @@ pub struct AssemblyRegion {
 impl AssemblyRegion {
     pub fn new(span: Interval, is_active: bool, padding: i64, contig_length: i64) -> Self {
         Self { span, padded_span: span.padded(padding, contig_length), is_active, reads: Vec::new() }
+    }
+
+    /// This region trimmed to a span and padded span, as far as they lie within its own, with its reads hard clipped to
+    /// the new padded span and sorted by coordinate.  The padded span must contain the span.  This region gives up its
+    /// reads to the trimmed region.
+    pub fn trim(&mut self, span: Interval, padded_span: Interval) -> AssemblyRegion {
+        assert!(padded_span.contains(&span), "the padded span {padded_span} must contain the span {span}");
+        let span = self.span.intersect(&span).expect("the new span must overlap the region's");
+        let padded_span =
+            self.padded_span.intersect(&padded_span).expect("the new padded span must overlap the region's");
+        let mut reads: Vec<Read> = std::mem::take(&mut self.reads)
+            .into_iter()
+            .filter_map(|read| hard_clip_to_region(read, padded_span.start, padded_span.end))
+            .filter(|read| read.overlaps(&padded_span))
+            .collect();
+        reads.sort_by(compare_coordinates);
+        AssemblyRegion { span, padded_span, is_active: self.is_active, reads }
     }
 }
 

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Result, ensure};
 use clap::{Args, Parser};
 
+use crate::assembly::AssemblyArgs;
 use crate::genotyping::GenotypingArgs;
 use crate::likelihoods::LikelihoodArgs;
 use crate::outputs::OutputArgs;
@@ -59,6 +60,9 @@ pub struct Mutect2Args {
 
     #[command(flatten)]
     pub regions: RegionArgs,
+
+    #[command(flatten)]
+    pub assembly: AssemblyArgs,
 
     #[command(flatten)]
     pub likelihoods: LikelihoodArgs,
@@ -155,6 +159,7 @@ impl Mutect2Args {
         ensure!(self.regions.downsampling_stride > 0, "--downsampling-stride must be positive");
         ensure!(self.regions.max_assembly_region_size > 0, "--max-assembly-region-size must be positive");
         ensure!(self.regions.assembly_region_padding >= 0, "--assembly-region-padding must not be negative");
+        self.assembly.validate()?;
         self.likelihoods.validate()?;
         self.outputs.validate()?;
         // the activity profile keeps a fraction of germline-only clusters only when genotyping germline sites

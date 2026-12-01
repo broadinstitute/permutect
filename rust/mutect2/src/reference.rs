@@ -142,6 +142,10 @@ impl CachedReference {
         let offset = (interval.start - self.block.start) as usize;
         Ok(&self.bases[offset..offset + interval.len() as usize])
     }
+
+    pub fn contig_length(&self, contig: usize) -> i64 {
+        self.reference.contig_length(contig)
+    }
 }
 
 #[cfg(test)]

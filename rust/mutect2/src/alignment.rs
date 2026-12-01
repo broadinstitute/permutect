@@ -1,7 +1,8 @@
 //! Manipulating alignments given by CIGARs: the bases covering a reference interval, trimming CIGARs, composing them,
 //! and left-aligning indels, as GATK's AlignmentUtils does, and aligning haplotypes to the reference haplotype.
 
-use crate::read::cigar::{BuiltCigar, Cigar, CigarBuilder, CigarOp};
+use crate::read::cigar::{BuiltCigar, Cigar, CigarBuilder, CigarElement, CigarOp};
+use crate::smith_waterman::{OverhangStrategy, SwParameters, align};
 
 /// The bases that cover reference offsets `[ref_start, ref_end]`, given the alignment of the bases to the reference
 /// from its start, or `None` if either end of the interval is in a deletion.  Inserted bases before the interval are
@@ -246,6 +247,59 @@ pub fn left_align_indels(cigar: &Cigar, reference: &[u8], read: &[u8], read_star
     builder.make_and_count_removed_deletions()
 }
 
+/// Both sequences are padded with this many Ns before alignment, which anchors their ends to each other
+const SW_PAD_LENGTH: usize = 10;
+
+/// The CIGAR of an alternate haplotype against the reference haplotype, as GATK's CigarUtils.calculateCigar computes
+/// it, with the starts and ends of the haplotypes assumed to be anchored to each other, and with indels left-aligned.
+/// Deletions at either end are kept, so that the CIGAR spans the whole reference.  `None` if Smith-Waterman finds no
+/// alignment of the padded sequences from their starts without soft clips.
+pub fn calculate_cigar(
+    reference: &[u8],
+    alternate: &[u8],
+    parameters: &SwParameters,
+    overhang: OverhangStrategy,
+) -> Option<Cigar> {
+    if alternate.is_empty() {
+        return Some(Cigar(vec![CigarElement::new(CigarOp::D, reference.len())]));
+    }
+    if reference == alternate {
+        return Some(Cigar(vec![CigarElement::new(CigarOp::M, reference.len())]));
+    }
+
+    let pad = [b'N'; SW_PAD_LENGTH];
+    let padded_reference = [&pad[..], reference, &pad[..]].concat();
+    let padded_alternate = [&pad[..], alternate, &pad[..]].concat();
+    let alignment = align(&padded_reference, &padded_alternate, parameters, overhang);
+    if alignment.alignment_offset > 0 || alignment.cigar.contains(CigarOp::S) {
+        return None;
+    }
+
+    // cut off the padding, keeping trailing deletions so that they are left-aligned with the rest
+    let trimmed = trim_cigar_by_bases(&alignment.cigar, SW_PAD_LENGTH, padded_alternate.len() - SW_PAD_LENGTH - 1);
+    let mut non_standard = trimmed.cigar;
+    if trimmed.trailing_deletion_bases_removed > 0 {
+        non_standard.0.push(CigarElement::new(CigarOp::D, trimmed.trailing_deletion_bases_removed));
+    }
+    let left_aligned = left_align_indels(&non_standard, reference, alternate, trimmed.leading_deletion_bases_removed);
+
+    // restore the deletions at the ends that trimming and left-alignment removed
+    let leading_deletions = trimmed.leading_deletion_bases_removed + left_aligned.leading_deletion_bases_removed;
+    let trailing_deletions = left_aligned.trailing_deletion_bases_removed;
+    if leading_deletions == 0 && trailing_deletions == 0 {
+        return Some(left_aligned.cigar);
+    }
+    let mut elements = Vec::with_capacity(left_aligned.cigar.elements().len() + 2);
+    if leading_deletions > 0 {
+        elements.push(CigarElement::new(CigarOp::D, leading_deletions));
+    }
+    elements.extend_from_slice(left_aligned.cigar.elements());
+    if trailing_deletions > 0 {
+        elements.push(CigarElement::new(CigarOp::D, trailing_deletions));
+    }
+    Some(Cigar(elements))
+}
+
 /// The offset in the reference haplotype of a read's first aligned base, given its offset in an alt haplotype that
 /// starts where the reference haplotype does
 pub fn read_start_on_reference_haplotype(haplotype_vs_ref_cigar: &Cigar, read_start_on_haplotype: usize) -> usize {
@@ -282,7 +336,7 @@ pub fn append_clipped_elements(cigar: &Cigar, original: &Cigar) -> Cigar {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::read::cigar::CigarElement;
+    use crate::smith_waterman::NEW_SW_PARAMETERS;
     use crate::utils::random::JavaRandom;
 
     fn cigar(text: &str) -> Cigar {
@@ -406,6 +460,45 @@ mod tests {
         assert_eq!(aligned.cigar, cigar("2S2I2M"));
         // an alignment without indels is unchanged
         assert_eq!(left_align_indels(&cigar("10M"), b"ACGTACGTAC", b"ACGTACGTAC", 0).cigar, cigar("10M"));
+    }
+
+    #[test]
+    fn haplotype_cigars() {
+        for (reference, alternate, expected) in [
+            ("ATGGAAAAAGGGGC", "ATGGAAAATGGGGC", "14M"),
+            ("ATGGAAAAAGGGGC", "ATGGAAAAAAAAATGGGGC", "9M5I5M"),
+            ("ATGGAAAAAAAAAAGGGGC", "ATGGTGGGGC", "4M9D6M"),
+            ("ATGGAAAAAAAAAAGGGGC", "ATGGAAAATGGGGC", "4M5D10M"),
+            ("ATGGAAAAAAAAAAGGGGC", "ATGGAAAAAAAAATGGGGC", "19M"),
+            (
+                "NNNTGTGTGTGTGTGTGACAGAGAGAGAGAGAGAGAGAGAGAGAGAGANNN",
+                "NNNACAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGANNN",
+                "3M6I48M",
+            ),
+            ("TCCCCCGGGT", "TAAACCCCCT", "1M3I5M3D1M"),
+            ("G", "", "1D"),
+            ("", "C", "1I"),
+            ("AAAAACC", "CCGGGGGG", "5D2M6I"),
+            ("GX", "X", "1D1M"),
+            ("XAAAAACC", "XCCGGGGGG", "1M5D2M6I"),
+            ("XXXXXXXXXXXXXGX", "XXXXXXXXXXXXXX", "13M1D1M"),
+            ("XXXXXXXXXXXXXAAAAACCXXXXXXXXXXXXX", "XXXXXXXXXXXXXCCGGGGGGXXXXXXXXXXXXX", "13M5D2M6I13M"),
+            ("ATGGATTCCTCCCCAAAAAAAAAAAAGGGCCG", "ATGGAAAATTTCCTCCCCAAAAAAAAAAAAGGGGTGGCCGCCCC", "5M4I22M4I5M4I"),
+            ("ATGGAAAAATTCCTCCCCCCCCAAAAAAAAAAAAGGGGGGGCCG", "ATGGTTTCCTCCCCCCCCAAAAAAAAAAAATGGCCG", "4M4D26M4D6M"),
+            (
+                "ATGGAAAAAAAAAATTCCTCCCCCCCCCCCCCAAAAAAAAAAAAGGGGGGGGGGGGCCG",
+                "ATGGAAAATTTCCTCCCCCCCCCCCCCAAAAAAAAAAAAGGGGTGGCCGCCCC",
+                "4M5D35M5D10M4I",
+            ),
+        ] {
+            let cigar = calculate_cigar(
+                reference.as_bytes(),
+                alternate.as_bytes(),
+                &NEW_SW_PARAMETERS,
+                OverhangStrategy::Indel,
+            );
+            assert_eq!(cigar.map(|cigar| cigar.to_string()), Some(expected.to_string()), "{reference} vs {alternate}");
+        }
     }
 
     #[test]

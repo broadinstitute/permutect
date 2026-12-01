@@ -3,6 +3,7 @@
 pub mod alignment;
 pub mod annotations;
 pub mod args;
+pub mod assembly;
 pub mod engine;
 pub mod features;
 pub mod genome;
