@@ -11,6 +11,7 @@ pub mod haplotype;
 pub mod intervals;
 pub mod io;
 pub mod likelihoods;
+pub mod pipeline;
 pub mod read;
 pub mod reference;
 pub mod tandem_repeats;
