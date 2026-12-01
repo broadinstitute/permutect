@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use anyhow::{Result, ensure};
 use clap::{Args, Parser};
 
+use crate::genotyping::GenotypingArgs;
+
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "mutect2",
@@ -55,6 +57,9 @@ pub struct Mutect2Args {
 
     #[command(flatten)]
     pub regions: RegionArgs,
+
+    #[command(flatten)]
+    pub genotyping: GenotypingArgs,
 }
 
 /// How loci are found active

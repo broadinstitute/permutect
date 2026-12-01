@@ -4,6 +4,7 @@ pub mod alignment;
 pub mod args;
 pub mod features;
 pub mod genome;
+pub mod genotyping;
 pub mod haplotype;
 pub mod intervals;
 pub mod io;
@@ -12,6 +13,7 @@ pub mod read;
 pub mod reference;
 pub mod traversal;
 pub mod utils;
+pub mod variant;
 
 pub use args::Mutect2Args;
 pub use io::location::ca_bundle_for_htslib;

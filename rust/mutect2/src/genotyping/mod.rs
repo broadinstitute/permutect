@@ -1,0 +1,467 @@
+//! Somatic genotyping: from the likelihoods of a region's reads given its haplotypes, the variant sites, the tumor and
+//! normal log odds of their alt alleles, and the calls Mutect2 emits.
+
+pub mod phasing;
+pub mod population_af;
+pub mod sites;
+pub mod somatic_likelihoods;
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
+
+use clap::{ArgAction, Args};
+
+use crate::features::Variant;
+use crate::genome::Interval;
+use crate::haplotype::{Event, EventMap, Haplotype};
+use crate::likelihoods::allele_likelihoods::{Allele, AlleleLikelihoods, BestAllele};
+use crate::read::Read;
+use crate::read::fragment::Fragment;
+use crate::utils::math::{log_sum_exp, log_to_log10, log10_to_log, qual_to_log_error_prob};
+use crate::variant::{Genotype, SiteAllele, Value, VariantCall};
+use sites::{Site, events_starting_at, haplotypes_of_alleles};
+use somatic_likelihoods::{LikelihoodMatrix, allele_fractions_posterior, log_evidence};
+
+/// The default population allele frequency of alleles missing from the germline resource, in tumor-only mode
+const DEFAULT_AF_FOR_TUMOR_ONLY_CALLING: f64 = 5e-8;
+/// The default population allele frequency of alleles missing from the germline resource, with a matched normal
+const DEFAULT_AF_FOR_TUMOR_NORMAL_CALLING: f64 = 1e-6;
+
+/// How variants are genotyped and which are emitted
+#[derive(Args, Debug, Clone)]
+pub struct GenotypingArgs {
+    /// Log 10 odds threshold to emit a variant to the VCF
+    #[arg(long, default_value_t = 3.0)]
+    pub tumor_lod_to_emit: f64,
+
+    /// Log 10 odds threshold for calling a variant non-germline
+    #[arg(long, default_value_t = 2.2)]
+    pub normal_lod: f64,
+
+    /// Population allele frequency of alleles not in the germline resource.  By default, 5e-8 in tumor-only mode and
+    /// 1e-6 with a normal.
+    #[arg(long)]
+    pub af_of_alleles_not_in_resource: Option<f64>,
+
+    /// Give an MNV missing from the germline resource the smallest population allele frequency of its SNVs, if they are
+    /// all in the resource
+    #[arg(long, default_value_t = true, action = ArgAction::Set)]
+    pub assign_mnv_af_from_germline_snvs: bool,
+
+    /// Lower bound of variant allele fractions, below which their prior falls off.  Zero for a flat prior.
+    #[arg(long, default_value_t = 0.0)]
+    pub minimum_allele_fraction: f64,
+
+    /// Treat the reads of a pair as independent evidence rather than as one fragment
+    #[arg(long)]
+    pub independent_mates: bool,
+
+    /// Fragments within this distance of a variant are evidence for it
+    #[arg(long, default_value_t = 2)]
+    pub informative_read_overlap_margin: i64,
+}
+
+/// The variants of the germline resource and panel of normals that overlap a region
+#[derive(Clone, Debug, Default)]
+pub struct RegionResources {
+    pub germline: Vec<Variant>,
+    pub panel_of_normals: Vec<Variant>,
+}
+
+/// A call with the likelihoods of its alleles and its statistics, as annotations and Permutect datasets need them
+pub struct GenotypedCall {
+    pub call: VariantCall,
+    /// the likelihoods of the reads given the call's alleles, trimmed as in the call
+    pub read_likelihoods: AlleleLikelihoods<Arc<Read>, SiteAllele>,
+    /// the best allele of each read
+    pub read_best_alleles: Vec<BestAllele>,
+    /// the number of informative reads of each sample whose best allele is each allele, on the forward and on the reverse
+    /// strand
+    pub strand_counts: Vec<Vec<[i32; 2]>>,
+    /// the likelihoods of the fragments given the call's alleles, trimmed as in the call
+    pub fragment_likelihoods: AlleleLikelihoods<Fragment, SiteAllele>,
+    pub statistics: CallStatistics,
+}
+
+/// The INFO fields of a call that Permutect datasets also use
+pub struct CallStatistics {
+    /// the negative log10 population allele frequency of each alt allele (POPAF)
+    pub population_afs: Vec<f64>,
+    /// the tumor log10 odds of each alt allele (TLOD)
+    pub tumor_log10_odds: Vec<f64>,
+    /// with a normal, the normal artifact log10 odds of each alt allele (NALOD)
+    pub normal_artifact_log10_odds: Option<Vec<f64>>,
+    /// whether the call's start is in a panel of normals variant (PON)
+    pub in_panel_of_normals: bool,
+}
+
+impl GenotypedCall {
+    /// A call with the likelihoods of its alleles, whose reads it counts by best allele and strand
+    pub fn new(
+        call: VariantCall,
+        read_likelihoods: AlleleLikelihoods<Arc<Read>, SiteAllele>,
+        fragment_likelihoods: AlleleLikelihoods<Fragment, SiteAllele>,
+        statistics: CallStatistics,
+    ) -> Self {
+        let read_best_alleles = read_likelihoods.best_alleles();
+        let mut strand_counts =
+            vec![vec![[0; 2]; read_likelihoods.number_of_alleles()]; read_likelihoods.number_of_samples()];
+        for best in read_best_alleles.iter().filter(|best| best.is_informative()) {
+            let allele = best.allele.expect("informative evidence has a best allele");
+            let read = &read_likelihoods.evidence(best.sample)[best.evidence];
+            strand_counts[best.sample][allele][usize::from(read.is_reverse_strand())] += 1;
+        }
+        Self { call, read_likelihoods, read_best_alleles, strand_counts, fragment_likelihoods, statistics }
+    }
+}
+
+/// A region's calls, and the likelihoods of its fragments given its haplotypes
+pub struct RegionCalls {
+    pub calls: Vec<GenotypedCall>,
+    pub haplotype_fragment_likelihoods: AlleleLikelihoods<Fragment, Haplotype>,
+}
+
+pub struct SomaticGenotyper {
+    is_normal: Vec<bool>,
+    /// the indices of the tumor samples
+    tumor_samples: Vec<usize>,
+    /// the indices of the normal samples
+    normal_samples: Vec<usize>,
+    has_normal: bool,
+    emission_log_odds: f64,
+    normal_log_odds: f64,
+    default_af: f64,
+    alt_pseudocount: f64,
+    genotype_germline_sites: bool,
+    max_mnp_distance: usize,
+    /// how much less likely any read can be given one haplotype than given its best, if capped
+    mismapping_cap: Option<f64>,
+    args: GenotypingArgs,
+}
+
+impl SomaticGenotyper {
+    /// A genotyper for samples whose normal status is given in order.  A positive phred-scaled global read mismapping
+    /// rate caps how much less likely a read can be given one haplotype than given its best.
+    pub fn new(
+        args: &GenotypingArgs,
+        is_normal: Vec<bool>,
+        genotype_germline_sites: bool,
+        max_mnp_distance: usize,
+        global_read_mismapping_rate: i32,
+    ) -> Self {
+        let has_normal = is_normal.contains(&true);
+        let default_af = args.af_of_alleles_not_in_resource.unwrap_or(if has_normal {
+            DEFAULT_AF_FOR_TUMOR_NORMAL_CALLING
+        } else {
+            DEFAULT_AF_FOR_TUMOR_ONLY_CALLING
+        });
+        // with a minimum allele fraction, the prior on an allele fraction f is proportional to f^epsilon, where epsilon
+        // makes the prior at the minimum one half
+        let alt_pseudocount =
+            if args.minimum_allele_fraction == 0.0 { 1.0 } else { 1.0 - 2f64.ln() / args.minimum_allele_fraction.ln() };
+        let samples =
+            |normal: bool| -> Vec<usize> { (0..is_normal.len()).filter(|&s| is_normal[s] == normal).collect() };
+        Self {
+            tumor_samples: samples(false),
+            normal_samples: samples(true),
+            is_normal,
+            has_normal,
+            emission_log_odds: log10_to_log(args.tumor_lod_to_emit),
+            normal_log_odds: log10_to_log(args.normal_lod),
+            default_af,
+            alt_pseudocount,
+            genotype_germline_sites,
+            max_mnp_distance,
+            mismapping_cap: (global_read_mismapping_rate > 0)
+                .then(|| qual_to_log_error_prob(global_read_mismapping_rate as f64)),
+            args: args.clone(),
+        }
+    }
+
+    /// Call the somatic variants of a region whose active span is `active_span`, from the natural log likelihoods of its
+    /// reads given its haplotypes, which are aligned to reference bases starting at `reference_start`
+    pub fn call_mutations(
+        &self,
+        mut read_likelihoods: AlleleLikelihoods<Arc<Read>, Haplotype>,
+        reference: &[u8],
+        reference_start: i64,
+        active_span: Interval,
+        contig_length: i64,
+        resources: &RegionResources,
+    ) -> RegionCalls {
+        assert!(read_likelihoods.is_natural_log(), "genotyping needs natural log likelihoods");
+        for haplotype in read_likelihoods.alleles_mut() {
+            haplotype.event_map =
+                Some(EventMap::from_haplotype(haplotype, reference, reference_start, self.max_mnp_distance));
+        }
+        if let Some(cap) = self.mismapping_cap {
+            read_likelihoods.normalize_likelihoods(cap, true);
+        }
+        let haplotype_fragment_likelihoods = if self.args.independent_mates {
+            read_likelihoods.group_evidence(Arc::as_ptr, Fragment::from_reads)
+        } else {
+            read_likelihoods.group_evidence(|read| read.name.as_str(), Fragment::from_reads)
+        };
+        let haplotypes = read_likelihoods.alleles();
+        let event_starts: BTreeSet<i64> = haplotypes
+            .iter()
+            .flat_map(|h| h.events().starts())
+            .filter(|&start| active_span.contains_position(start))
+            .collect();
+
+        let mut calls = Vec::new();
+        let mut called_haplotypes = BTreeSet::new();
+        let mut potential_somatic_events = HashSet::new();
+        for start in event_starts {
+            let Some(site) = Site::merge(&events_starting_at(start, haplotypes)) else {
+                continue;
+            };
+            let (alleles, supporters) = haplotypes_of_alleles(&site, haplotypes);
+            let relevant = site.interval().padded(self.args.informative_read_overlap_margin, contig_length);
+            let site_fragment_likelihoods =
+                haplotype_fragment_likelihoods.marginalize_retaining(alleles.clone(), &supporters, |fragment| {
+                    fragment.interval.overlaps(&relevant)
+                });
+
+            let all_alleles: Vec<usize> = (0..alleles.len()).collect();
+            let tumor_matrix = combined_matrix(&site_fragment_likelihoods, &self.tumor_samples, &all_alleles);
+            let normal_matrix = combined_matrix(&site_fragment_likelihoods, &self.normal_samples, &all_alleles);
+            let tumor_log_odds = self.somatic_log_odds(&tumor_matrix);
+            let normal_log_odds = diploid_alt_log_odds(&normal_matrix);
+            let normal_artifact_log_odds = self.somatic_log_odds(&normal_matrix);
+
+            // the site's alts, excluding the spanning deletion, that the tumor supports, and those of them that aren't
+            // germline in the normal
+            let tumor_alts: Vec<usize> =
+                (1..=site.alts.len()).filter(|&a| tumor_log_odds[a] > self.emission_log_odds).collect();
+            let not_germline = |a: usize| !self.has_normal || normal_log_odds[a] > self.normal_log_odds;
+            for &a in tumor_alts.iter().filter(|&&a| not_germline(a)) {
+                potential_somatic_events.insert(Event::new(
+                    site.contig,
+                    site.start,
+                    site.reference.clone(),
+                    alleles[a].bases.clone(),
+                ));
+            }
+            // genotyping germline sites genotypes every germline variant; the activity profile chose which regions to call
+            if !tumor_alts.iter().any(|&a| self.genotype_germline_sites || not_germline(a)) {
+                continue;
+            }
+
+            let emitted: Vec<usize> = std::iter::once(0).chain(tumor_alts.iter().copied()).collect();
+            let (call, statistics) = self.make_call(
+                &site,
+                &alleles,
+                &emitted,
+                &site_fragment_likelihoods,
+                &tumor_log_odds,
+                &normal_log_odds,
+                &normal_artifact_log_odds,
+                resources,
+            );
+            let call = call.trim_alleles();
+
+            // the likelihoods of the call's alleles, trimmed, from the fragments' and the reads'
+            let trimmed_alleles: Vec<SiteAllele> = call
+                .alleles
+                .iter()
+                .enumerate()
+                .map(|(n, bases)| SiteAllele { bases: bases.clone(), is_reference: n == 0 })
+                .collect();
+            let emitted_singletons: Vec<Vec<usize>> = emitted.iter().map(|&a| vec![a]).collect();
+            let fragment_likelihoods =
+                site_fragment_likelihoods.marginalize(trimmed_alleles.clone(), &emitted_singletons);
+            // a site allele's likelihood is a maximum over haplotypes, never NaN, so marginalizing it again to the same
+            // allele leaves it unchanged, and the reads can go straight from the haplotypes to the emitted alleles
+            let emitted_supporters: Vec<Vec<usize>> = emitted.iter().map(|&a| supporters[a].clone()).collect();
+            let call_read_likelihoods =
+                read_likelihoods.marginalize_retaining(trimmed_alleles, &emitted_supporters, |read| {
+                    read.start <= relevant.end && read.end() >= relevant.start
+                });
+
+            called_haplotypes.extend(emitted.iter().flat_map(|&a| supporters[a].iter().copied()));
+            calls.push(GenotypedCall::new(call, call_read_likelihoods, fragment_likelihoods, statistics));
+        }
+
+        phasing::phase_calls(&mut calls, &called_haplotypes, haplotypes);
+        annotate_event_counts(&mut calls, &read_likelihoods, &potential_somatic_events);
+        RegionCalls { calls, haplotype_fragment_likelihoods }
+    }
+
+    fn prior_pseudocounts(&self, number_of_alleles: usize) -> Vec<f64> {
+        (0..number_of_alleles).map(|a| if a == 0 { 1.0 } else { self.alt_pseudocount }).collect()
+    }
+
+    /// The log odds that each alt allele (indexed as in the matrix, whose first allele is the reference) is in the
+    /// sample at some allele fraction: the log evidence with all alleles minus the log evidence without it
+    fn somatic_log_odds(&self, matrix: &LikelihoodMatrix) -> Vec<f64> {
+        // the pseudocounts of the reference and then the alts, whose prefixes are those of fewer alleles
+        let prior_pseudocounts = self.prior_pseudocounts(matrix.number_of_alleles());
+        let evidence = |matrix: &LikelihoodMatrix| {
+            if matrix.number_of_reads() == 0 {
+                0.0
+            } else {
+                log_evidence(matrix, &prior_pseudocounts[..matrix.number_of_alleles()])
+            }
+        };
+        let with_all = evidence(matrix);
+        (0..matrix.number_of_alleles())
+            .map(|a| if a == 0 { 0.0 } else { with_all - evidence(&matrix.without_allele(a)) })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_call(
+        &self,
+        site: &Site,
+        alleles: &[SiteAllele],
+        emitted: &[usize],
+        likelihoods: &AlleleLikelihoods<Fragment, SiteAllele>,
+        tumor_log_odds: &[f64],
+        normal_log_odds: &[f64],
+        normal_artifact_log_odds: &[f64],
+        resources: &RegionResources,
+    ) -> (VariantCall, CallStatistics) {
+        let call_alleles: Vec<Vec<u8>> = emitted.iter().map(|&a| alleles[a].bases.clone()).collect();
+        let alts = &emitted[1..];
+        let site_interval = site.interval();
+        let germline: Vec<&Variant> =
+            resources.germline.iter().filter(|v| site_interval.overlaps(&v.interval())).collect();
+        let population_afs = population_af::germline_alt_allele_frequencies(
+            &call_alleles,
+            site.start,
+            &germline,
+            self.default_af,
+            self.args.assign_mnv_af_from_germline_snvs,
+        );
+        let log10_of = |values: &[f64]| -> Vec<f64> { alts.iter().map(|&a| log_to_log10(values[a])).collect() };
+        let statistics = CallStatistics {
+            population_afs: population_afs.iter().map(|af| -af.log10()).collect(),
+            tumor_log10_odds: log10_of(tumor_log_odds),
+            normal_artifact_log10_odds: self.has_normal.then(|| log10_of(normal_artifact_log_odds)),
+            in_panel_of_normals: resources.panel_of_normals.iter().any(|v| v.interval().contains_position(site.start)),
+        };
+
+        let mut info = BTreeMap::from([
+            ("POPAF", Value::Floats(statistics.population_afs.clone())),
+            ("TLOD", Value::Floats(statistics.tumor_log10_odds.clone())),
+        ]);
+        if let Some(normal_artifact_log10_odds) = &statistics.normal_artifact_log10_odds {
+            info.insert("NALOD", Value::Floats(normal_artifact_log10_odds.clone()));
+            info.insert("NLOD", Value::Floats(log10_of(normal_log_odds)));
+        }
+        if statistics.in_panel_of_normals {
+            info.insert("PON", Value::Flag);
+        }
+
+        let genotypes = (0..likelihoods.number_of_samples())
+            .map(|sample| {
+                let matrix = combined_matrix(likelihoods, &[sample], emitted);
+                let flat_prior = vec![1.0; emitted.len()];
+                let posterior = if matrix.number_of_reads() == 0 {
+                    flat_prior.clone()
+                } else {
+                    allele_fractions_posterior(&matrix, &flat_prior)
+                };
+                let total: f64 = posterior.iter().sum();
+                // AD comes from the annotations, which count informative reads
+                let mut attributes = BTreeMap::new();
+                attributes.insert("AF", Value::Floats(posterior[1..].iter().map(|alpha| alpha / total).collect()));
+                // the normal is assumed to be homozygous reference
+                let genotype_alleles = if self.is_normal[sample] { vec![0, 0] } else { (0..emitted.len()).collect() };
+                Genotype { alleles: genotype_alleles, phased: false, attributes }
+            })
+            .collect();
+        let call = VariantCall { contig: site.contig, start: site.start, alleles: call_alleles, info, genotypes };
+        (call, statistics)
+    }
+}
+
+/// Add the number of events in the region (ECNT) and, for each alt allele, the number of somatic events in the best
+/// haplotype with it (ECNTH), the haplotype that's the best haplotype of the most reads
+fn annotate_event_counts(
+    calls: &mut [GenotypedCall],
+    read_likelihoods: &AlleleLikelihoods<Arc<Read>, Haplotype>,
+    somatic_events: &HashSet<Event>,
+) {
+    let haplotypes = read_likelihoods.alleles();
+    let mut support = vec![0usize; haplotypes.len()];
+    for best in read_likelihoods.best_alleles() {
+        if let Some(haplotype) = best.allele {
+            support[haplotype] += 1;
+        }
+    }
+    for GenotypedCall { call, .. } in calls {
+        let counts: Vec<i32> = call
+            .alt_alleles()
+            .iter()
+            .filter_map(|alt| {
+                let event = Event::new(call.contig, call.start, call.reference().to_vec(), alt.clone());
+                let best = (0..haplotypes.len())
+                    .filter(|&h| haplotypes[h].events().at(call.start) == Some(&event))
+                    .rev()
+                    .max_by_key(|&h| support[h])?;
+                Some(haplotypes[best].events().events().filter(|e| somatic_events.contains(e)).count() as i32)
+            })
+            .collect();
+        if !counts.is_empty() {
+            call.info.insert("ECNTH", Value::Integers(counts));
+        }
+        call.info.insert("ECNT", Value::Integer(somatic_events.len() as i32));
+    }
+}
+
+/// The likelihoods of the evidence of some samples, combined, given some of the alleles
+fn combined_matrix<E, A: Allele>(
+    likelihoods: &AlleleLikelihoods<E, A>,
+    samples: &[usize],
+    alleles: &[usize],
+) -> LikelihoodMatrix {
+    let reads: usize = samples.iter().map(|&sample| likelihoods.evidence_count(sample)).sum();
+    let mut values = Vec::with_capacity(reads * alleles.len());
+    for &sample in samples {
+        let rows: Vec<&[f64]> = alleles.iter().map(|&allele| likelihoods.allele_values(sample, allele)).collect();
+        for read in 0..likelihoods.evidence_count(sample) {
+            values.extend(rows.iter().map(|row| row[read]));
+        }
+    }
+    LikelihoodMatrix::new(alleles.len(), values)
+}
+
+/// The log odds of a homozygous reference genotype versus a heterozygous genotype with each alt allele
+fn diploid_alt_log_odds(matrix: &LikelihoodMatrix) -> Vec<f64> {
+    let reads = 0..matrix.number_of_reads();
+    let hom_ref: f64 = reads.clone().map(|read| matrix.column(read)[0]).sum();
+    (0..matrix.number_of_alleles())
+        .map(|a| {
+            if a == 0 {
+                return 0.0;
+            }
+            let het: f64 = reads
+                .clone()
+                .map(|read| {
+                    let column = matrix.column(read);
+                    log_sum_exp(&[column[0], column[a]]) + 0.5f64.ln()
+                })
+                .sum();
+            hom_ref - het
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diploid_log_odds_favor_the_reference_without_alt_reads() {
+        let matrix = LikelihoodMatrix::from_rows(&[vec![-0.1; 20], vec![-10.0; 20]]);
+        assert!(diploid_alt_log_odds(&matrix)[1] > 0.0);
+        let mut rows = vec![vec![-0.1; 20], vec![-10.0; 20]];
+        for read in 0..10 {
+            rows[0][read] = -10.0;
+            rows[1][read] = -0.1;
+        }
+        assert!(diploid_alt_log_odds(&LikelihoodMatrix::from_rows(&rows))[1] < 0.0);
+    }
+}

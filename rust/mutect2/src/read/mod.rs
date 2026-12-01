@@ -2,6 +2,7 @@
 
 pub mod cigar;
 pub mod clipping;
+pub mod fragment;
 
 use crate::genome::Interval;
 use cigar::{Cigar, CigarOp};

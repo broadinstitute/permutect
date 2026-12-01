@@ -66,6 +66,11 @@ impl<E, A: Allele> AlleleLikelihoods<E, A> {
         &self.alleles
     }
 
+    /// The alleles, to modify in ways that don't change which allele each is, such as computing their events
+    pub fn alleles_mut(&mut self) -> &mut [A] {
+        &mut self.alleles
+    }
+
     pub fn evidence(&self, sample: usize) -> &[E] {
         &self.evidence[sample]
     }
