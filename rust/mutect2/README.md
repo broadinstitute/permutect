@@ -1,0 +1,65 @@
+# mutect2
+
+A Rust port of GATK Mutect2, as of GATK's `db_6d_replace_locus_iterator` branch, with linked de Bruijn graph assembly as
+its only assembler.  It makes the same calls as GATK Mutect2 and writes the outputs Permutect's pipeline uses: the VCF and
+its stats, F1R2 counts, pileup summaries, and Permutect training and test datasets with their contigs and read-groups
+tables.
+
+## Building and testing
+
+The pixi environment `rust` has the toolchain:
+
+```
+pixi run -e rust m2-build    # target/release/mutect2
+pixi run -e rust m2-test
+pixi run -e rust m2-lint     # rustfmt and clippy
+```
+
+Beyond the environment, building on Linux needs some of the system's tools, which a minimal docker image lacks: libclang
+and the C library's headers, for rust-htslib's bindings to htslib, and perl, make and ranlib, for the OpenSSL that its
+libcurl builds.  The conda-forge toolchain names `ar` by its target, so set `AR=x86_64-conda-linux-gnu-ar` unless the
+system has its own, and if cargo can't fetch crates for lack of certificates, point `CARGO_HTTP_CAINFO` at the system's.
+
+## Running
+
+The arguments have GATK's long names and Mutect2's defaults, with two dashes or, as GATK also spells them, one, for
+example:
+
+```
+mutect2 -R ref.fasta -I tumor.bam -I normal.bam --normal-sample NORMAL --germline-resource af-only-gnomad.vcf.gz \
+    --panel-of-normals pon.vcf.gz -L intervals.interval_list -O calls.vcf.gz --threads 4 \
+    --f1r2-tar-gz f1r2.tar.gz --permutect-test-dataset test-dataset.txt
+```
+
+`mutect2 --help` lists them all.  `--linked-de-bruijn-graph` is accepted and does nothing.  Regions are called on
+`--threads` threads; the output doesn't depend on their number.
+
+### Reading from buckets
+
+The reads, the reference and the VCFs may be URLs, such as `gs://bucket/tumor.bam`, which htslib streams.  For gs://,
+htslib takes the access token from `GCS_OAUTH_TOKEN` or, rereading it before the token expires, from the file that
+`HTS_AUTH_LOCATION` names, which may hold the JSON that the GCP metadata server returns for a token:
+
+```
+curl -s -H 'Metadata-Flavor: Google' \
+    http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token > token.json
+HTS_AUTH_LOCATION=token.json mutect2 -I gs://bucket/tumor.bam --read-index tumor.bai ...
+```
+
+`--read-index` gives the indices of the reads, one for each `-I`, as GATK's does.  htslib copies the index of a remote
+file to the working directory under its own name, so without local indices, two remote inputs with the same name are an
+error.  A remote bgzipped VCF needs its index beside it.  `GCS_REQUESTER_PAYS_PROJECT` names the project to bill for
+requester-pays buckets, but htslib sends it only with `GCS_OAUTH_TOKEN`.  htslib's libcurl is built with its own OpenSSL,
+so unless `CURL_CA_BUNDLE` names one, mutect2 points it at the system's certificate bundle.
+
+## What isn't ported
+
+The plain de Bruijn graph and positional assemblers, pileup calling, force-calling (`--alleles`), GVCF output, bamouts,
+flow mode, DRAGEN mode (but `--dragstr-params-path`, DRAGstr's gap penalties, is ported) and PDHMM, the mitochondria
+and microbial modes, and Permutect's ULTIMA dataset mode.
+
+## Differences from GATK
+
+The port doesn't aim to reproduce GATK's output exactly.  Where GATK's results depend on hash iteration order or unseeded
+randomness, the port is deterministic, which can break ties differently.  Permutect datasets number read groups in the
+order of the inputs, where GATK uses the order of htsjdk's merged header.
