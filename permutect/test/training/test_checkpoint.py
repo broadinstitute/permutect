@@ -53,3 +53,15 @@ def test_load_checkpoint_if_needed():
     perturb(model)
     checkpoint.load_checkpoint_if_needed(math.nan)
     assert torch.equal(model.weight, saved_weight)
+
+
+def test_loading_a_checkpoint_keeps_the_current_learning_rate():
+    # the learning rate schedule has moved on since the checkpoint, and reloading the weights doesn't undo it
+    model, checkpoint = make_model_and_checkpoint()
+    checkpoint.save_checkpoint_if_needed(1, 1.0)
+    saved_weight = model.weight.detach().clone()
+    checkpoint.optimizer.param_groups[0]["lr"] = 0.02
+    perturb(model)
+    checkpoint.load_checkpoint_if_needed(2.5)
+    assert torch.equal(model.weight, saved_weight)
+    assert checkpoint.optimizer.param_groups[0]["lr"] == 0.02

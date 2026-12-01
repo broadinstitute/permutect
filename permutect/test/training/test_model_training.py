@@ -3,7 +3,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.tensorboard import SummaryWriter
 
 from permutect.architecture.artifact_model import ArtifactModel
@@ -131,7 +130,7 @@ def count_permutect_item_calls(memory_mapped_data, num_batches: int, tensorboard
             summary_writer=SummaryWriter(tensorboard_dir),
             train_loader=[Batch(data[n * 16 : (n + 1) * 16]) for n in range(num_batches)],
             train_optimizer=optimizer,
-            train_scheduler=ReduceLROnPlateau(optimizer),
+            train_scheduler=model_training.cosine_decay_schedule(optimizer, 3, 2 * num_batches),
             valid_loader=None,
         )
     return len(calls)
@@ -142,3 +141,32 @@ def test_training_reads_no_values_for_each_batch(memory_mapped_data, tmp_path, m
     # batch.  PyTorch's optimizers also call .item() every step, but on step counters on the CPU, which don't wait.
     one_batch = count_permutect_item_calls(memory_mapped_data, 1, tmp_path / "one", monkeypatch)
     assert count_permutect_item_calls(memory_mapped_data, 3, tmp_path / "three", monkeypatch) == one_batch
+
+
+def test_the_learning_rate_is_constant_then_decays_along_a_cosine():
+    optimizer = torch.optim.AdamW([torch.nn.Parameter(torch.zeros(1))], lr=0.001)
+    num_epochs, steps_per_epoch = 8, 4
+    schedule = model_training.cosine_decay_schedule(optimizer, num_epochs, steps_per_epoch)
+    rates = []  # the learning rate of each step
+    for _ in range(num_epochs * steps_per_epoch):
+        rates.append(optimizer.param_groups[0]["lr"])
+        optimizer.step()
+        schedule.step()
+
+    final_fraction = model_training.FINAL_LEARNING_RATE_FRACTION
+    decay_start = (num_epochs - model_training.NUM_DECAY_EPOCHS) * steps_per_epoch
+    decay_steps = model_training.NUM_DECAY_EPOCHS * steps_per_epoch
+    assert all(rate == 0.001 for rate in rates[: decay_start + 1])
+    assert all(earlier > later for earlier, later in zip(rates[decay_start:], rates[decay_start + 1 :]))
+    assert rates[decay_start + decay_steps // 2] == pytest.approx(0.001 * (1 + final_fraction) / 2)
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(0.001 * final_fraction)
+
+
+def test_a_training_shorter_than_the_decay_decays_from_the_start_in_every_parameter_group():
+    groups = [{"params": [torch.nn.Parameter(torch.zeros(1))], "lr": lr} for lr in (0.001, 0.01)]
+    optimizer = torch.optim.AdamW(groups)
+    schedule = model_training.cosine_decay_schedule(optimizer, num_epochs=2, steps_per_epoch=3)
+    optimizer.step()
+    schedule.step()
+    rate, other_rate = (group["lr"] for group in optimizer.param_groups)
+    assert rate < 0.001 and other_rate == pytest.approx(10 * rate)

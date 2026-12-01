@@ -3,6 +3,7 @@ import subprocess
 import sys
 import tempfile
 
+import pytest
 import torch
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
@@ -10,6 +11,7 @@ from permutect import constants
 from permutect.architecture.artifact_model import load_model
 from permutect.test.test_file_names import *
 from permutect.tools import train_artifact_model
+from permutect.training import model_training
 
 
 def test_train_artifact_model(capsys):
@@ -59,6 +61,10 @@ def test_train_artifact_model(capsys):
     assert (params.read_layers, params.info_layers, params.aggregation_layers) == ([10, 10, 10], [10, 10], [20, 20, 20])
     assert params.num_artifact_clusters == 4 and params.ref_seq_layer_strings == cnn_layer_strings
     assert events.Tags()["scalars"]
+    # the learning rate, recorded after each epoch, has decayed to its final fraction by the end of training
+    learning_rates = [event.value for event in events.Scalars("learning rate")]
+    assert len(learning_rates) == 2
+    assert learning_rates[-1] == pytest.approx(0.001 * model_training.FINAL_LEARNING_RATE_FRACTION)
 
 
 def test_refine_artifact_model():
