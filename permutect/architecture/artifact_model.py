@@ -13,6 +13,7 @@ from permutect.architecture.euclidean_transformation import EuclideanTransformat
 from permutect.architecture.feature_clustering import FeatureClustering
 from permutect.architecture.feature_clustering import component_name
 from permutect.architecture.gated_mlp import GatedRefAltMLP
+from permutect.architecture.honest_feature_clustering import HonestFeatureClustering
 from permutect.architecture.mlp import MLP
 from permutect.data.batch import Batch
 from permutect.data.batches_on_device import batches_on_device
@@ -28,6 +29,7 @@ from permutect.misc_utils import unfreeze
 from permutect.parameters import ModelParameters
 from permutect.sets.ragged_sets import RaggedSets
 from permutect.training.balancer import Balancer
+from permutect.utils.enums import ClusteringHead
 from permutect.utils.enums import Epoch
 from permutect.utils.enums import Label
 from permutect.utils.enums import ParameterSet
@@ -51,8 +53,10 @@ class BatchOutput:
         logits_b: Tensor,
         logits_bk: Tensor,
         weights: Tensor,
+        alt_bre: RaggedSets = None,
     ):
         self.features_be = features_be
+        self.alt_bre = alt_bre  # the alt reads' embeddings, for the density losses
         self.ref_features_be = ref_features_be
         self.logits_b = logits_b
         self.artifact_probs_b = torch.sigmoid(logits_b)
@@ -81,12 +85,16 @@ class BatchLosses:
         unsupervised_losses_b: Tensor,
         alt_count_losses_b: Tensor,
         total_losses_b: Tensor,
+        density_loss: Tensor = None,
+        density_record: dict = None,
     ):
         self.supervised_losses_b = supervised_losses_b
         self.unsupervised_losses_b = unsupervised_losses_b
         self.alt_count_losses_b = alt_count_losses_b
         self.total_losses_b = total_losses_b
-        self.total_loss = torch.sum(total_losses_b)
+        # the feature clustering's density terms, which are sums over the batch rather than per datum
+        self.density_record = {} if density_record is None else density_record
+        self.total_loss = torch.sum(total_losses_b) + (0 if density_loss is None else density_loss)
 
 
 def make_gated_ref_alt_mlp_encoder(input_dimension: int, params: ModelParameters) -> GatedRefAltMLP:
@@ -168,9 +176,8 @@ class ArtifactModel(torch.nn.Module):
         # This is also useful for domain adaptation.
         self.pre_clustering_transform = EuclideanTransformation(self.reducer.output_dimension())
 
-        self.feature_clustering = FeatureClustering(
-            feature_dimension=self.reducer.output_dimension(),
-            num_artifact_clusters=params.num_artifact_clusters,
+        self.feature_clustering = make_feature_clustering(
+            ClusteringHead(params.clustering_head), self.reducer.output_dimension(), params.num_artifact_clusters
         )
 
         self.alt_count_predictor = Adversarial(
@@ -277,6 +284,7 @@ class ArtifactModel(torch.nn.Module):
             logits_b=logits_b,
             logits_bk=logits_bk,
             weights=weights_b,
+            alt_bre=alt_bre,
         )
 
     def compute_batch_losses(self, output: BatchOutput, batch: Batch):
@@ -292,14 +300,21 @@ class ArtifactModel(torch.nn.Module):
         outlier_losses_b = BCE(clipped_logits, torch.zeros_like(output.outlier_binary_logits))
 
         unsupervised_losses_b = (1 - is_labeled_b) * outlier_losses_b
+        if not self.feature_clustering.uses_outlier_loss:
+            unsupervised_losses_b = torch.zeros_like(unsupervised_losses_b)
         alt_count_losses_b = self.compute_alt_count_losses(output.features_be, batch)
 
         total_losses_b = output.weights * (supervised_losses_b + unsupervised_losses_b + alt_count_losses_b)
+        density_loss, density_record = self.feature_clustering.density_losses(
+            output.alt_bre, batch.get(Data.LABEL), batch.get(Data.ALT_COUNT), output.weights
+        )
         return BatchLosses(
             supervised_losses_b=supervised_losses_b,
             unsupervised_losses_b=unsupervised_losses_b,
             alt_count_losses_b=alt_count_losses_b,
             total_losses_b=total_losses_b,
+            density_loss=density_loss,
+            density_record=density_record,
         )
 
     def make_dict_for_saving(self):
@@ -314,6 +329,12 @@ class ArtifactModel(torch.nn.Module):
     # save a model, optionally with artifact log priors and spectra
     def save_model(self, path):
         torch.save(self.make_dict_for_saving(), path)
+
+
+def make_feature_clustering(head: ClusteringHead, feature_dimension: int, num_artifact_clusters: int):
+    if head == ClusteringHead.LEGACY:
+        return FeatureClustering(feature_dimension=feature_dimension, num_artifact_clusters=num_artifact_clusters)
+    return HonestFeatureClustering(feature_dimension, num_artifact_clusters)
 
 
 def load_model(path, device: torch.device = None):

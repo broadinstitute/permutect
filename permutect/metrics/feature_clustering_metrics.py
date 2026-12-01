@@ -94,7 +94,7 @@ class FeatureClusteringFitMetrics:
         reads_re = alt_bre.flattened_tensor_nf
 
         nonartifact_weights_r = alt_bre.expand_from_b_to_n(1 - artifact_probs_b)
-        self.nonartifact.record(nonartifact_weights_r, reads_re / clustering.nonartifact_stdev_e)
+        self.nonartifact.record(nonartifact_weights_r, reads_re / clustering.nonartifact_scale_e())
 
         cluster_weights_rk = alt_bre.expand_from_b_to_n(cluster_probs_bk)
         for k, cluster in enumerate(self.artifact_clusters):

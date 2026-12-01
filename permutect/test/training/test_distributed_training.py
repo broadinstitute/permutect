@@ -5,6 +5,7 @@ import torch
 import torch.distributed as dist
 from torch.utils.tensorboard import SummaryWriter
 
+from permutect.architecture.artifact_model import ArtifactModel
 from permutect.architecture.artifact_model import load_model
 from permutect.data.batch import Batch
 from permutect.data.memory_mapped_data import MemoryMappedData
@@ -18,6 +19,7 @@ from permutect.training import model_training
 from permutect.training.balancer import Balancer
 from permutect.training.downsampler import Downsampler
 from permutect.training.loss_recorder import LossRecorder
+from permutect.utils.enums import ClusteringHead
 from permutect.utils.enums import Epoch
 from permutect.utils.enums import ParameterSet
 
@@ -110,12 +112,24 @@ def test_evaluation_sums_over_processes(tmp_path):
     assert weights_1 == []
 
 
-def trained_model_state(tensorboard_dir) -> dict:
+def trained_model_state(tensorboard_dir, clustering_head: str = ClusteringHead.LEGACY.value) -> dict:
     device, rank, world_size = torch.device("cpu"), dist.get_rank(), dist.get_world_size()
     memory_mapped_data = MemoryMappedData.load_from_tarfile(PREPROCESSED_DATA)
     train_dataset = ReadsDataset(memory_mapped_data, 10, [0], rank=rank, world_size=world_size)
     valid_dataset = ReadsDataset(memory_mapped_data, 10, [1], rank=rank, world_size=world_size)
     model = load_model(RELEASE_ARTIFACT_MODEL, device=device)
+    if clustering_head != ClusteringHead.LEGACY.value:
+        # a new model with the release model's architecture and the honest head, initialized differently in each
+        # process: DistributedDataParallel starts every process from process 0's parameters
+        torch.manual_seed(rank)
+        model._params.clustering_head = clustering_head
+        model = ArtifactModel(
+            model._params,
+            train_dataset.num_read_features(),
+            train_dataset.num_info_features(),
+            train_dataset.haplotypes_length(),
+            device=device,
+        )
     training_params = TrainingParameters(
         batch_size=64,
         num_epochs=2,
@@ -129,9 +143,11 @@ def trained_model_state(tensorboard_dir) -> dict:
     return model.state_dict()
 
 
-def test_distributed_training_keeps_the_models_of_the_processes_the_same(tmp_path):
-    # the processes train on different shards, and synchronizing their gradients keeps their models the same
-    states = run_in_process_group(2, trained_model_state, str(tmp_path))
+@pytest.mark.parametrize("clustering_head", [head.value for head in ClusteringHead])
+def test_distributed_training_keeps_the_models_of_the_processes_the_same(tmp_path, clustering_head):
+    # the processes train on different shards, and synchronizing their gradients keeps their models the same.  The
+    # honest heads' density terms keep the autograd graph the same in every step, as the static graph needs.
+    states = run_in_process_group(2, trained_model_state, str(tmp_path), clustering_head)
     pretrained = load_model(RELEASE_ARTIFACT_MODEL, device=torch.device("cpu")).state_dict()
     assert any(not torch.equal(states[0][name], tensor) for name, tensor in pretrained.items())
     for name, tensor in states[0].items():

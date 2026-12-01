@@ -58,6 +58,17 @@ class Epoch(enum.IntEnum):
     TEST = 2
 
 
+class ClusteringHead(enum.Enum):
+    """
+    How the artifact model's feature clustering fits its densities (see FeatureClustering and HonestFeatureClustering)
+    """
+
+    # a learned diagonal nonartifact Gaussian, densities fit by the classification loss, an outlier loss for unlabeled data
+    LEGACY = "legacy"
+    # nonartifact reads N(0, I) by a KL term, artifact clusters by maximum likelihood, a learned temperature
+    HONEST = "honest"
+
+
 class ParameterSet(enum.Enum):
     """
     Types of parameter sets to be re-fit at test time.  Generally for domain adaptation but not necessarily so.

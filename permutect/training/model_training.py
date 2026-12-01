@@ -17,6 +17,7 @@ from tqdm import trange
 
 from permutect.architecture.artifact_model import ArtifactModel
 from permutect.architecture.artifact_model import record_embeddings
+from permutect.architecture.honest_feature_clustering import TEMPERATURE_LEARNING_RATE_MULTIPLIER
 from permutect.data.batch import Batch
 from permutect.data.batch import DownsampledBatch
 from permutect.data.batches_on_device import batches_on_device
@@ -65,6 +66,20 @@ class ArtifactModelTrainingStep(torch.nn.Module):
         return losses.total_loss, output, losses
 
 
+def optimizer_parameter_groups(model: ArtifactModel, learning_rate: float) -> list[dict]:
+    """
+    The model's parameters, with the feature clustering's temperature, if any, in a group of its own with a larger
+    learning rate and no weight decay, which would pull the log temperature toward 0
+    """
+    temperature_parameters = model.feature_clustering.temperature_parameters()
+    temperature_ids = {id(parameter) for parameter in temperature_parameters}
+    groups = [{"params": [parameter for parameter in model.parameters() if id(parameter) not in temperature_ids]}]
+    if temperature_parameters:
+        multiplier = TEMPERATURE_LEARNING_RATE_MULTIPLIER
+        groups.append({"params": temperature_parameters, "lr": learning_rate * multiplier, "weight_decay": 0.0})
+    return groups
+
+
 def train_artifact_model(
     model: ArtifactModel,
     train_dataset: ReadsDataset,
@@ -89,7 +104,7 @@ def train_artifact_model(
     print(f"Is CUDA available? {is_cuda}")
 
     train_optimizer = torch.optim.AdamW(
-        model.parameters(),
+        optimizer_parameter_groups(model, training_params.learning_rate),
         lr=training_params.learning_rate,
         weight_decay=training_params.weight_decay,
     )

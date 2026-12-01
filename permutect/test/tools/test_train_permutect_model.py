@@ -3,6 +3,7 @@ import subprocess
 import sys
 import tempfile
 
+import pytest
 import torch
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
@@ -10,9 +11,11 @@ from permutect import constants
 from permutect.architecture.artifact_model import load_model
 from permutect.test.test_file_names import *
 from permutect.tools import train_artifact_model
+from permutect.utils.enums import ClusteringHead
 
 
-def test_train_artifact_model(capsys):
+@pytest.mark.parametrize("clustering_head", [head.value for head in ClusteringHead])
+def test_train_artifact_model(capsys, clustering_head):
     saved_model = tempfile.NamedTemporaryFile()
     training_tensorboard_dir = tempfile.TemporaryDirectory()
 
@@ -23,6 +26,7 @@ def test_train_artifact_model(capsys):
     argv += ["--" + constants.AGGREGATION_LAYERS_NAME, "20", "20", "20"]
     argv += ["--" + constants.TRAINABLE_PARAMETERS_NAME, "WHOLE_MODEL"]
     argv += ["--" + constants.NUM_ARTIFACT_CLUSTERS_NAME, "4"]
+    argv += ["--" + constants.CLUSTERING_HEAD_NAME, clustering_head]
     cnn_layer_strings = [
         "convolution/kernel_size=3/out_channels=64",
         "pool/kernel_size=2",
@@ -58,7 +62,11 @@ def test_train_artifact_model(capsys):
     params = load_model(saved_model)._params
     assert (params.read_layers, params.info_layers, params.aggregation_layers) == ([10, 10, 10], [10, 10], [20, 20, 20])
     assert params.num_artifact_clusters == 4 and params.ref_seq_layer_strings == cnn_layer_strings
+    assert params.clustering_head == clustering_head
     assert events.Tags()["scalars"]
+    # the honest heads record their density terms
+    has_density_terms = "feature-clustering-density/TRAIN/kl" in events.Tags()["scalars"]
+    assert has_density_terms == (clustering_head != ClusteringHead.LEGACY.value)
 
 
 def test_refine_artifact_model():

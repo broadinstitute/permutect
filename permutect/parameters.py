@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from typing import List
 
 from permutect import constants
+from permutect.utils.enums import ClusteringHead
 from permutect.utils.enums import ParameterSet
 
 DEFAULT_REF_SEQ_LAYERS = [
@@ -42,6 +43,8 @@ class ModelParameters:
     ref_seq_layer_strings: List[str]
     dropout_p: float
     batch_normalize: bool = False
+    # a ClusteringHead value.  Models saved before this field existed unpickle without it and get this class default.
+    clustering_head: str = ClusteringHead.LEGACY.value
 
 
 def parse_model_params(args) -> ModelParameters:
@@ -55,6 +58,7 @@ def parse_model_params(args) -> ModelParameters:
         ref_seq_layer_strings=getattr(args, constants.REF_SEQ_LAYER_STRINGS_NAME),
         dropout_p=getattr(args, constants.DROPOUT_P_NAME),
         batch_normalize=getattr(args, constants.BATCH_NORMALIZE_NAME),
+        clustering_head=getattr(args, constants.CLUSTERING_HEAD_NAME),
     )
 
 
@@ -104,6 +108,14 @@ def add_model_params_to_parser(parser):
         type=int,
         default=4,
         help="number of clusters for representing different types of artifact",
+    )
+    parser.add_argument(
+        "--" + constants.CLUSTERING_HEAD_NAME,
+        choices=[head.value for head in ClusteringHead],
+        default=ClusteringHead.LEGACY.value,
+        help="how the feature clustering fits its densities: legacy (through the classification loss, with an outlier "
+        "loss for unlabeled data) or honest (nonartifact reads N(0, I), artifact clusters by maximum likelihood, a "
+        "learned temperature)",
     )
     parser.add_argument(
         "--" + constants.REF_SEQ_LAYER_STRINGS_NAME,

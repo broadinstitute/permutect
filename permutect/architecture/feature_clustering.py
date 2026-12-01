@@ -159,6 +159,24 @@ class FeatureClustering(nn.Module):
         self.log_cluster_weights_k = Parameter(torch.ones(self.num_artifact_clusters))
         parametrize.register_parametrization(self, "log_cluster_weights_k", LogWeights())
 
+        # unlabeled data get the outlier loss (see ArtifactModel.compute_batch_losses)
+        self.uses_outlier_loss = True
+
+    def nonartifact_scale_e(self) -> Tensor:
+        """the standard deviations of a nonartifact read's coordinates"""
+        return self.nonartifact_stdev_e
+
+    def temperature_parameters(self) -> list:
+        """parameters that the optimizer trains at a higher learning rate (none here)"""
+        return []
+
+    def density_losses(self, alt_bre: RaggedSets, labels_b: Tensor, alt_counts_b: Tensor, weights_b: Tensor):
+        """
+        Losses that fit the densities beyond the classification loss (none here, where the classification loss alone
+        fits them), and their values for the record
+        """
+        return torch.zeros((), dtype=alt_bre.flattened_tensor_nf.dtype, device=alt_bre.flattened_tensor_nf.device), {}
+
     def nonartifact_distribution(self) -> Distribution:
         """
         The distribution of nonartifact read embeddings, a Gaussian in F dimensions
