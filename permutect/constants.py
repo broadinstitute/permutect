@@ -26,6 +26,7 @@ NUM_SELF_ATTENTION_LAYERS_NAME = "num_self_attention_layers"
 NUM_ARTIFACT_CLUSTERS_NAME = "num_artifact_clusters"
 DROPOUT_P_NAME = "dropout_p"
 BATCH_NORMALIZE_NAME = "batch_normalize"
+CONTEXT_PRIOR_NAME = "context_prior"
 
 # training parameters
 LEARNING_RATE_NAME = "learning_rate"

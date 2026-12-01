@@ -238,7 +238,7 @@ class FakeArtifactModel:
         ref_counts_b, alt_counts_b = batch.get(Data.REF_COUNT), batch.get(Data.ALT_COUNT)
         ref_bre = RaggedSets(torch.randn(int(ref_counts_b.sum()), 4), ref_counts_b)
         alt_bre = RaggedSets(torch.randn(int(alt_counts_b.sum()), 4), alt_counts_b)
-        return ref_bre, alt_bre, torch.randn(batch.size(), 4)
+        return ref_bre, alt_bre, torch.randn(batch.size(), 4), None
 
 
 def test_training_projections_use_the_same_metadata_as_filter_variants():

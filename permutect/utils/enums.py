@@ -79,6 +79,9 @@ class ParameterSet(enum.Enum):
     # the artifact model's haplotypes_cnn parameter
     HAPLOTYPES = (lambda model: model.haplotypes_cnn.parameters(),)
 
+    # the artifact model's context_prior parameters, none if it has no context prior
+    CONTEXT_PRIOR = (lambda model: [] if model.context_prior is None else model.context_prior.parameters(),)
+
     # the artifact model's ref_alt_reads_encoder parameter
     GATED_MLP = (lambda model: model.ref_alt_reads_encoder.parameters(),)
 

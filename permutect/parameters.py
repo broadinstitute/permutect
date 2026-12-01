@@ -42,6 +42,7 @@ class ModelParameters:
     ref_seq_layer_strings: List[str]
     dropout_p: float
     batch_normalize: bool = False
+    context_prior: bool = False
 
 
 def parse_model_params(args) -> ModelParameters:
@@ -55,6 +56,7 @@ def parse_model_params(args) -> ModelParameters:
         ref_seq_layer_strings=getattr(args, constants.REF_SEQ_LAYER_STRINGS_NAME),
         dropout_p=getattr(args, constants.DROPOUT_P_NAME),
         batch_normalize=getattr(args, constants.BATCH_NORMALIZE_NAME),
+        context_prior=getattr(args, constants.CONTEXT_PRIOR_NAME),
     )
 
 
@@ -123,6 +125,12 @@ def add_model_params_to_parser(parser):
         "--" + constants.BATCH_NORMALIZE_NAME,
         action="store_true",
         help="flag to turn on batch normalization",
+    )
+    parser.add_argument(
+        "--" + constants.CONTEXT_PRIOR_NAME,
+        action="store_true",
+        help="flag to feed the info and haplotype embeddings, once per variant, into the prior weights of the artifact "
+        "clusters instead of concatenating them to every read embedding before the ref/alt encoder",
     )
 
 

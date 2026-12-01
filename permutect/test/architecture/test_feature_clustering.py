@@ -285,6 +285,32 @@ def test_sample_components():
     ]
 
 
+def test_log_weight_offsets_add_once_per_variant_to_the_artifact_clusters():
+    torch.manual_seed(0)
+    clustering = make_random_clustering(feature_dim=4, num_clusters=3)
+    lengths_b = torch.tensor([2, 1, 4])
+    reads_bre = RaggedSets(torch.randn(int(lengths_b.sum()), 4, dtype=torch.float64), lengths_b)
+    offsets_bk = torch.randn(len(lengths_b), 3, dtype=torch.float64)
+
+    # not once per read, and not to the nonartifact and outlier columns
+    expected_bk = clustering.weighted_log_likelihoods_bk(reads_bre, lengths_b).detach()
+    expected_bk[:, 2:] += offsets_bk
+    actual_bk = clustering.weighted_log_likelihoods_bk(reads_bre, lengths_b, offsets_bk).detach()
+    torch.testing.assert_close(actual_bk, expected_bk)
+
+
+def test_sample_components_with_log_weight_offsets():
+    torch.manual_seed(0)
+    num_clusters, num_variants = 3, 1000
+    clustering = make_random_clustering(feature_dim=3, num_clusters=num_clusters)
+
+    # a large offset makes a different cluster certain for each variant
+    favored_b = torch.arange(num_variants) % num_clusters
+    offsets_bk = 50 * torch.nn.functional.one_hot(favored_b, num_clusters).double()
+    artifact_b = clustering.sample_components_b(torch.ones(num_variants, dtype=torch.float64), offsets_bk)
+    assert torch.equal(artifact_b, 2 + favored_b)
+
+
 def test_sample_mean_embeddings_of_one_component():
     # with no reads from the other components
     clustering = FeatureClustering(feature_dimension=3, num_artifact_clusters=2)

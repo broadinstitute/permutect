@@ -1,14 +1,19 @@
+import argparse
 import itertools
 
 import pytest
 import torch
 
+from permutect import constants
+from permutect.architecture.artifact_model import ArtifactModel
 from permutect.architecture.artifact_model import load_model
 from permutect.data.batch import Batch
 from permutect.data.batch import DownsampledBatch
 from permutect.data.datum import Data
 from permutect.data.datum import Datum
 from permutect.data.memory_mapped_data import MemoryMappedData
+from permutect.parameters import add_model_params_to_parser
+from permutect.parameters import parse_model_params
 from permutect.test.test_file_names import PREPROCESSED_DATA
 from permutect.test.test_file_names import RELEASE_ARTIFACT_MODEL
 
@@ -78,3 +83,42 @@ def test_batch_without_ref_reads():
         losses.total_losses_b.sum().backward()
         assert torch.isfinite(output.ref_features_be).all() and torch.isfinite(losses.total_losses_b).all()
         assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+
+
+def context_prior_model(batch: Batch) -> ArtifactModel:
+    parser = argparse.ArgumentParser()
+    add_model_params_to_parser(parser)
+    params = parse_model_params(parser.parse_args(["--" + constants.CONTEXT_PRIOR_NAME]))
+    return ArtifactModel(
+        params,
+        num_read_features=batch.get_reads_re().shape[1],
+        num_info_features=batch.get_info_be().shape[1],
+        haplotypes_length=batch.get_haplotypes_bs().shape[1],
+        device=torch.device("cpu"),
+    )
+
+
+def test_context_prior(tmp_path):
+    torch.manual_seed(0)
+    batch = Batch(first_data(16))
+    model = context_prior_model(batch)
+
+    # the reads enter the encoder without the info and haplotype embeddings
+    assert model.ref_alt_reads_encoder.dimension == model.read_embedding.output_dimension()
+
+    # the offsets start at zero, so every variant starts with the clusters' global weights
+    output = model.compute_batch_output(batch)
+    assert output.log_weight_offsets_bk.shape == (batch.size(), model.feature_clustering.num_artifact_clusters)
+    assert not output.log_weight_offsets_bk.any()
+
+    losses = model.compute_batch_losses(output, batch)
+    losses.total_loss.backward()
+    assert torch.isfinite(losses.total_losses_b).all()
+    assert model.context_prior._model[-1].weight.grad.abs().sum() > 0
+
+    # the context prior is saved and loaded with the model
+    path = tmp_path / "model.pt"
+    model.save_model(path)
+    loaded = load_model(path, device=torch.device("cpu"))
+    assert loaded.context_prior is not None
+    torch.testing.assert_close(loaded.compute_batch_output(batch).logits_b.detach(), output.logits_b.detach())

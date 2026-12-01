@@ -448,7 +448,9 @@ def generate_posterior_data(dataset, model: ArtifactModel, batch_size: int, num_
         # labels say whether a variant should be filtered, not whether it's an artifact, so the twin is an artifact with
         # the probability that the model assigns to the datum.
         clustering = model.feature_clustering
-        simulated_components_b = clustering.sample_components_b(torch.sigmoid(output.logits_b))
+        simulated_components_b = clustering.sample_components_b(
+            torch.sigmoid(output.logits_b), output.log_weight_offsets_bk
+        )
         simulated_be = clustering.sample_mean_embeddings_be(simulated_components_b, batch.get(Data.ALT_COUNT))
 
         for int_array, float_array, logit, embedding, simulated_embedding, simulated_component in zip(

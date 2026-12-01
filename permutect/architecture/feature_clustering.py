@@ -187,13 +187,17 @@ class FeatureClustering(nn.Module):
         )
 
     @torch.no_grad()
-    def sample_components_b(self, artifact_probs_b: Tensor) -> Tensor:
+    def sample_components_b(self, artifact_probs_b: Tensor, log_weight_offsets_bk: Tensor = None) -> Tensor:
         """
         Draw a component, as a column of weighted_log_likelihoods_bk, for each variant, which is an artifact with the given
-        probability.  The clusters of artifacts are drawn in proportion to the clusters' weights.
+        probability.  The clusters of artifacts are drawn in proportion to the clusters' weights, offset by each variant's
+        log weight offsets if given.
         """
         is_artifact_b = torch.bernoulli(artifact_probs_b).bool()
-        clusters_b = Categorical(logits=self.log_cluster_weights_k).sample(artifact_probs_b.shape)
+        if log_weight_offsets_bk is None:
+            clusters_b = Categorical(logits=self.log_cluster_weights_k).sample(artifact_probs_b.shape)
+        else:
+            clusters_b = Categorical(logits=self.log_cluster_weights_k + log_weight_offsets_bk).sample()
         return torch.where(is_artifact_b, 2 + clusters_b, 0)
 
     @torch.no_grad()
@@ -219,7 +223,14 @@ class FeatureClustering(nn.Module):
 
         return RaggedSets(reads_re, alt_counts_b).means_over_sets()
 
-    def weighted_log_likelihoods_bk(self, alt_bre: RaggedSets, alt_counts_b: IntTensor):
+    def weighted_log_likelihoods_bk(
+        self, alt_bre: RaggedSets, alt_counts_b: IntTensor, log_weight_offsets_bk: Tensor = None
+    ):
+        """
+        Each variant's alt reads' summed log likelihoods under each component, plus each artifact cluster's log weight.
+        The nonartifact and outlier components have log weight 0.  Per-variant log_weight_offsets_bk, if given, add to
+        the artifact clusters' log weights.  They aren't normalized, so they also shift artifacts relative to nonartifacts.
+        """
         alt_re = alt_bre.flattened_tensor_nf
 
         nonartifact_log_lks_r = self.nonartifact_distribution().log_prob(alt_re)
@@ -236,14 +247,18 @@ class FeatureClustering(nn.Module):
         unweighted_artifact_log_lks_bk = RaggedSets(artifact_log_lks_rk, lengths_b=alt_counts_b).sums_over_sets()
 
         log_artifact_cluster_weights_bk = self.log_cluster_weights_k[None, :]
+        if log_weight_offsets_bk is not None:
+            log_artifact_cluster_weights_bk = log_artifact_cluster_weights_bk + log_weight_offsets_bk
         artifact_log_lks_bk = unweighted_artifact_log_lks_bk + log_artifact_cluster_weights_bk
 
         # the first column is nonartifact; next is outlier; other columns are different artifact clusters
         return torch.cat((nonartifact_log_lks_bk, outlier_log_lks_bk, artifact_log_lks_bk), dim=-1)
 
-    def calculate_logits(self, alt_bre: RaggedSets, batch: Batch):
+    def calculate_logits(self, alt_bre: RaggedSets, batch: Batch, log_weight_offsets_bk: Tensor = None):
         # order is 0) nonartifact; 1) outlier; 2 and up) artifact clusters
-        log_lks_bk = self.weighted_log_likelihoods_bk(alt_bre=alt_bre, alt_counts_b=batch.get(Data.ALT_COUNT))
+        log_lks_bk = self.weighted_log_likelihoods_bk(
+            alt_bre=alt_bre, alt_counts_b=batch.get(Data.ALT_COUNT), log_weight_offsets_bk=log_weight_offsets_bk
+        )
 
         # outliers are simply ignored for classification.  They are only used for the unsupervised loss.
         # TODO: perhaps outliers should count as artifacts?

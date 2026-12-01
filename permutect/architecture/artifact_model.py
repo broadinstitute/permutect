@@ -51,6 +51,7 @@ class BatchOutput:
         logits_b: Tensor,
         logits_bk: Tensor,
         weights: Tensor,
+        log_weight_offsets_bk: Tensor = None,
     ):
         self.features_be = features_be
         self.ref_features_be = ref_features_be
@@ -58,6 +59,8 @@ class BatchOutput:
         self.artifact_probs_b = torch.sigmoid(logits_b)
         self.logits_bk = logits_bk
         self.weights = weights
+        # with a context prior, each variant's offsets to the artifact clusters' log weights
+        self.log_weight_offsets_bk = log_weight_offsets_bk
         self.outlier_binary_logits = self._outlier_binary_logits()
 
     def _outlier_binary_logits(self) -> Tensor:
@@ -95,6 +98,17 @@ def make_gated_ref_alt_mlp_encoder(input_dimension: int, params: ModelParameters
         d_ffn=params.self_attention_hidden_dimension,
         num_blocks=params.num_self_attention_layers,
     )
+
+
+def make_context_prior(context_dimension: int, num_artifact_clusters: int) -> MLP:
+    """
+    The network from a variant's info and haplotype embeddings to offsets of the artifact clusters' log weights.  Its last
+    layer starts at zero, so a new model starts with the same prior for every variant.
+    """
+    context_prior = MLP([context_dimension, -1, num_artifact_clusters])
+    nn.init.zeros_(context_prior._model[-1].weight)
+    nn.init.zeros_(context_prior._model[-1].bias)
+    return context_prior
 
 
 class ArtifactModel(torch.nn.Module):
@@ -147,11 +161,13 @@ class ArtifactModel(torch.nn.Module):
         )
         self.haplotypes_cnn = DNASequenceConvolution(params.ref_seq_layer_strings, haplotypes_length // 2)
 
-        embedding_dim = (
-            self.read_embedding.output_dimension()
-            + self.info_embedding.output_dimension()
-            + self.haplotypes_cnn.output_dimension()
+        # By default the info and haplotype embeddings are concatenated to every read embedding before the encoder.  With
+        # a context prior they bypass the reads and enter once per variant, as offsets to the artifact clusters' log weights.
+        context_dim = self.info_embedding.output_dimension() + self.haplotypes_cnn.output_dimension()
+        self.context_prior = (
+            make_context_prior(context_dim, params.num_artifact_clusters) if params.context_prior else None
         )
+        embedding_dim = self.read_embedding.output_dimension() + (0 if params.context_prior else context_dim)
 
         # TODO: reduce dimension before sending to the encoder???
         self.ref_alt_reads_encoder = make_gated_ref_alt_mlp_encoder(embedding_dim, params)
@@ -173,9 +189,10 @@ class ArtifactModel(torch.nn.Module):
             num_artifact_clusters=params.num_artifact_clusters,
         )
 
-        self.alt_count_predictor = Adversarial(
-            MLP([self.reducer.output_dimension()] + [30, -1, -1, -1, 1]), adversarial_strength=0.01
-        )
+        # the adversary sees the mean alt read features and, with a context prior, the log weight offsets, which enter the
+        # logit directly
+        adversary_dim = self.reducer.output_dimension() + (params.num_artifact_clusters if params.context_prior else 0)
+        self.alt_count_predictor = Adversarial(MLP([adversary_dim, 30, -1, -1, -1, 1]), adversarial_strength=0.01)
         self.alt_count_loss_func = torch.nn.MSELoss(reduction="none")
 
         self.num_sources = 1
@@ -221,7 +238,11 @@ class ArtifactModel(torch.nn.Module):
     # here 'b' is the batch index, 'r' is the flattened read index, and 'e' means an embedding dimension
     # so, for example, "re" means a 2D tensor with all reads in the batch stacked and "bre" means a 3D tensor indexed
     # first by variant within the batch, then the read within the variant
-    def calculate_features(self, batch: Batch) -> tuple[RaggedSets, RaggedSets, Tensor]:
+    def calculate_features(self, batch: Batch) -> tuple[RaggedSets, RaggedSets, Tensor, Tensor]:
+        """
+        The ref and alt reads' final features, the haplotype embeddings, and with a context prior the offsets of the
+        artifact clusters' log weights (otherwise None)
+        """
         ref_counts_b, alt_counts_b = batch.get(Data.REF_COUNT), batch.get(Data.ALT_COUNT)
         # the totals are known on the CPU, so slicing the reads and checking them doesn't make the CPU wait for the GPU
         total_ref, total_alt = batch.ref_and_alt_totals
@@ -232,17 +253,22 @@ class ArtifactModel(torch.nn.Module):
         ref_seq_embeddings_be = self.haplotypes_cnn(batch.get_one_hot_haplotypes_bcs().to(dtype=self._dtype))
         info_and_seq_be = torch.hstack((info_embeddings_be, ref_seq_embeddings_be))
 
-        ref_info_and_seq_re = torch.repeat_interleave(
-            info_and_seq_be, repeats=ref_counts_b, dim=0, output_size=total_ref
-        )
-        alt_info_and_seq_re = torch.repeat_interleave(
-            info_and_seq_be, repeats=alt_counts_b, dim=0, output_size=total_alt
-        )
-        info_and_seq_re = torch.vstack((ref_info_and_seq_re, alt_info_and_seq_re))
-        reads_info_seq_re = torch.hstack((read_embeddings_re, info_and_seq_re))
+        if self.context_prior is None:
+            ref_info_and_seq_re = torch.repeat_interleave(
+                info_and_seq_be, repeats=ref_counts_b, dim=0, output_size=total_ref
+            )
+            alt_info_and_seq_re = torch.repeat_interleave(
+                info_and_seq_be, repeats=alt_counts_b, dim=0, output_size=total_alt
+            )
+            info_and_seq_re = torch.vstack((ref_info_and_seq_re, alt_info_and_seq_re))
+            encoder_input_re = torch.hstack((read_embeddings_re, info_and_seq_re))
+            log_weight_offsets_bk = None
+        else:
+            encoder_input_re = read_embeddings_re
+            log_weight_offsets_bk = self.context_prior.forward(info_and_seq_be)
 
-        ref_bre = RaggedSets(flattened_tensor_nf=reads_info_seq_re[:total_ref], lengths_b=ref_counts_b)
-        alt_bre = RaggedSets(flattened_tensor_nf=reads_info_seq_re[total_ref:], lengths_b=alt_counts_b)
+        ref_bre = RaggedSets(flattened_tensor_nf=encoder_input_re[:total_ref], lengths_b=ref_counts_b)
+        alt_bre = RaggedSets(flattened_tensor_nf=encoder_input_re[total_ref:], lengths_b=alt_counts_b)
         transformed_ref_bre, transformed_alt_bre = self.ref_alt_reads_encoder.forward(ref_bre, alt_bre)
 
         reduced_ref_bre = transformed_ref_bre.apply_elementwise(self.reducer)
@@ -252,17 +278,21 @@ class ArtifactModel(torch.nn.Module):
         final_ref_bre = reduced_ref_bre.apply_elementwise(final_transform)
         final_alt_bre = reduced_alt_bre.apply_elementwise(final_transform)
 
-        return final_ref_bre, final_alt_bre, ref_seq_embeddings_be  # ref seq embeddings are useful later
+        # ref seq embeddings are useful later
+        return final_ref_bre, final_alt_bre, ref_seq_embeddings_be, log_weight_offsets_bk
 
-    def compute_alt_count_losses(self, features_be: Tensor, batch: Batch):
-        alt_count_pred_b = torch.sigmoid(self.alt_count_predictor.adversarial_forward(features_be).view(-1))
+    def compute_alt_count_losses(self, output: BatchOutput, batch: Batch):
+        offsets_bk = output.log_weight_offsets_bk
+        adversary_input_be = output.features_be if offsets_bk is None else torch.hstack((output.features_be, offsets_bk))
+        alt_count_pred_b = torch.sigmoid(self.alt_count_predictor.adversarial_forward(adversary_input_be).view(-1))
         alt_count_target_b = batch.get(Data.ALT_COUNT).to(dtype=alt_count_pred_b.dtype) / MAX_ALT_COUNT
         return self.alt_count_loss_func(alt_count_pred_b, alt_count_target_b)
 
     # update_balancer=False uses the balancer's weights without counting this batch, eg for validation data
     def compute_batch_output(self, batch: Batch, balancer: Balancer = None, update_balancer: bool = True):
-        ref_bre, alt_bre, _ = self.calculate_features(batch)  # ragged sets of reduced and transformed reads
-        logits_b, logits_bk = self.feature_clustering.calculate_logits(alt_bre, batch)
+        # ragged sets of reduced and transformed reads
+        ref_bre, alt_bre, _, log_weight_offsets_bk = self.calculate_features(batch)
+        logits_b, logits_bk = self.feature_clustering.calculate_logits(alt_bre, batch, log_weight_offsets_bk)
 
         artifact_probs_b = torch.sigmoid(logits_b).detach()
         if balancer is None:
@@ -277,6 +307,7 @@ class ArtifactModel(torch.nn.Module):
             logits_b=logits_b,
             logits_bk=logits_bk,
             weights=weights_b,
+            log_weight_offsets_bk=log_weight_offsets_bk,
         )
 
     def compute_batch_losses(self, output: BatchOutput, batch: Batch):
@@ -292,7 +323,7 @@ class ArtifactModel(torch.nn.Module):
         outlier_losses_b = BCE(clipped_logits, torch.zeros_like(output.outlier_binary_logits))
 
         unsupervised_losses_b = (1 - is_labeled_b) * outlier_losses_b
-        alt_count_losses_b = self.compute_alt_count_losses(output.features_be, batch)
+        alt_count_losses_b = self.compute_alt_count_losses(output, batch)
 
         total_losses_b = output.weights * (supervised_losses_b + unsupervised_losses_b + alt_count_losses_b)
         return BatchLosses(
@@ -352,13 +383,13 @@ def artifact_probabilities_b(labels_b: Tensor, logits_b: Tensor) -> Tensor:
 
 
 def simulate_alt_means(
-    clustering: FeatureClustering, artifact_probs_b: Tensor, alt_counts_b: Tensor
+    clustering: FeatureClustering, artifact_probs_b: Tensor, alt_counts_b: Tensor, log_weight_offsets_bk: Tensor = None
 ) -> tuple[Tensor, List[str]]:
     """
     The mean alt embedding of a variant simulated from the feature clustering model for each variant, with the same alt
     count and an artifact with the given probability, and the name of the component from which it was drawn
     """
-    components_b = clustering.sample_components_b(artifact_probs_b)
+    components_b = clustering.sample_components_b(artifact_probs_b, log_weight_offsets_bk)
     simulated_means_be = clustering.sample_mean_embeddings_be(components_b, alt_counts_b)
     return simulated_means_be, [component_name(component) for component in components_b.tolist()]
 
@@ -373,16 +404,18 @@ def record_embeddings(model: ArtifactModel, loader, summary_writer: SummaryWrite
 
     batch: Batch
     for batch in tqdm(batches_on_device(loader, device=model._device), mininterval=60, total=len(loader)):
-        ref_bre, alt_bre, ref_alt_seq_embeddings_be = model.calculate_features(batch)
+        ref_bre, alt_bre, ref_alt_seq_embeddings_be, log_weight_offsets_bk = model.calculate_features(batch)
 
         alt_means_be = alt_bre.means_over_sets().cpu()
         ref_means_be = ref_bre.means_over_sets().cpu()
         ref_alt_seq_embeddings_be = ref_alt_seq_embeddings_be.cpu()
         # a labeled datum's twin is an artifact if and only if the datum is, and so are its reads in the fit metrics
-        logits_b, log_lks_bk = clustering.calculate_logits(alt_bre, batch)
+        logits_b, log_lks_bk = clustering.calculate_logits(alt_bre, batch, log_weight_offsets_bk)
         artifact_probs_b = artifact_probabilities_b(batch.get(Data.LABEL), logits_b)
         alt_counts_b = batch.get(Data.ALT_COUNT)
-        simulated_alt_means_be, simulated_sources = simulate_alt_means(clustering, artifact_probs_b, alt_counts_b)
+        simulated_alt_means_be, simulated_sources = simulate_alt_means(
+            clustering, artifact_probs_b, alt_counts_b, log_weight_offsets_bk
+        )
         clustering_fit_metrics.record_batch(clustering, alt_bre, log_lks_bk, artifact_probs_b)
 
         labels = batch.get(Data.LABEL).tolist()

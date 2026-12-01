@@ -18,6 +18,7 @@ PARAMETER_SET_NAMES = [
     "INITIAL_READ_EMBEDDING",
     "INFO",
     "HAPLOTYPES",
+    "CONTEXT_PRIOR",
     "GATED_MLP",
     "REDUCER",
     "PRECLUSTERING",
@@ -96,7 +97,8 @@ def test_get_parameters(model):
     all_parameters = {id(p) for p in model.parameters()}
     for parameter_set in ParameterSet:
         parameters = list(parameter_set.get_parameters(model))
-        assert len(parameters) > 0
+        # the release model has no context prior
+        assert len(parameters) > 0 or parameter_set == ParameterSet.CONTEXT_PRIOR
         assert all(id(p) in all_parameters for p in parameters)
 
     assert {id(p) for p in ParameterSet.WHOLE_MODEL.get_parameters(model)} == all_parameters
