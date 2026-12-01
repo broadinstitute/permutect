@@ -1,6 +1,7 @@
 //! Mutect2 somatic variant calling, ported from GATK with linked de Bruijn graph assembly as its only assembler.
 
 pub mod alignment;
+pub mod annotations;
 pub mod args;
 pub mod features;
 pub mod genome;
@@ -11,6 +12,7 @@ pub mod io;
 pub mod likelihoods;
 pub mod read;
 pub mod reference;
+pub mod tandem_repeats;
 pub mod traversal;
 pub mod utils;
 pub mod variant;
