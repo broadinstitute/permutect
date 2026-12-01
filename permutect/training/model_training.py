@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import time
 from collections import defaultdict
 from queue import PriorityQueue
@@ -9,7 +10,7 @@ import torch
 from torch import device
 from torch.nn.parallel import DistributedDataParallel
 from torch.optim import AdamW
-from torch.optim.lr_scheduler import ReduceLROnPlateau
+from torch.optim.lr_scheduler import LambdaLR
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
@@ -42,6 +43,32 @@ from permutect.utils.enums import Epoch
 from permutect.utils.enums import Label
 
 WORST_OFFENDERS_QUEUE_SIZE = 100
+
+# each parent batch is downsampled this many times per training epoch, with an optimizer step for each
+DOWNSAMPLINGS_PER_BATCH = 2
+
+# The learning rate is constant until the final NUM_DECAY_EPOCHS epochs and then falls along a cosine to this fraction of
+# its peak.  At a constant learning rate the last epoch leaves the model wherever its final steps happen to swing, and
+# the balance between artifact and variant calls differs from one training to the next.
+NUM_DECAY_EPOCHS = 5
+FINAL_LEARNING_RATE_FRACTION = 0.01
+
+
+def cosine_decay_schedule(optimizer: torch.optim.Optimizer, num_epochs: int, steps_per_epoch: int) -> LambdaLR:
+    """
+    Scales each parameter group's initial learning rate by a factor of the number of optimizer steps taken: 1 until the
+    final NUM_DECAY_EPOCHS epochs (all of them, in a shorter training), then a cosine from 1 down to
+    FINAL_LEARNING_RATE_FRACTION after the last step.  Step it after every optimizer step.
+    """
+    decay_steps = max(min(NUM_DECAY_EPOCHS, num_epochs) * steps_per_epoch, 1)
+    decay_start = num_epochs * steps_per_epoch - decay_steps
+
+    def factor(step: int) -> float:
+        progress = min(max(step - decay_start, 0) / decay_steps, 1.0)
+        cosine = 0.5 * (1 + math.cos(math.pi * progress))
+        return FINAL_LEARNING_RATE_FRACTION + (1 - FINAL_LEARNING_RATE_FRACTION) * cosine
+
+    return LambdaLR(optimizer, factor)
 
 
 class ArtifactModelTrainingStep(torch.nn.Module):
@@ -93,14 +120,6 @@ def train_artifact_model(
         lr=training_params.learning_rate,
         weight_decay=training_params.weight_decay,
     )
-    scheduler_kwargs = {
-        "factor": 0.2,
-        "patience": 5,
-        "threshold": 0.001,
-        "min_lr": (training_params.learning_rate / 100),
-    }
-    train_scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(train_optimizer, **scheduler_kwargs)
-
     checkpoint = Checkpoint(device, model, train_optimizer)
 
     # DistributedDataParallel tracks the parameters that require gradients when it is constructed, so they are chosen
@@ -118,6 +137,9 @@ def train_artifact_model(
         None
         if valid_dataset is None
         else valid_dataset.make_data_loader(training_params.batch_size, is_cuda, training_params.num_workers)
+    )
+    train_scheduler = cosine_decay_schedule(
+        train_optimizer, training_params.num_epochs, DOWNSAMPLINGS_PER_BATCH * len(train_loader)
     )
     report_memory_usage("Loaders created, about to train.")
 
@@ -147,6 +169,8 @@ def train_artifact_model(
             )
 
         # done with training and validation for this epoch
+        if is_main_process():
+            summary_writer.add_scalar("learning rate", train_optimizer.param_groups[0]["lr"], epoch)
         report_memory_usage(f"End of epoch {epoch}.")
         print(f"Time elapsed(s): {time.time() - start_of_epoch:.1f}")
         # note that we have not learned the AF spectrum yet
@@ -172,7 +196,7 @@ def train_one_epoch(
     summary_writer: SummaryWriter,
     train_loader: DataLoader[Any],
     train_optimizer: AdamW,
-    train_scheduler: ReduceLROnPlateau,
+    train_scheduler: LambdaLR,
     valid_loader: DataLoader[Any],
     training_step: torch.nn.Module = None,
 ):
@@ -189,7 +213,7 @@ def train_one_epoch(
     parent_batches = batches_on_device(loader, device=model._device)
     for parent_batch in tqdm(parent_batches, mininterval=60, total=len(loader), disable=not is_main_process()):
         batch: DownsampledBatch
-        for downsampling_iteration in range(2):
+        for downsampling_iteration in range(DOWNSAMPLINGS_PER_BATCH):
             ref_fracs_b, alt_fracs_b = downsampler.calculate_downsampling_fractions(parent_batch)
             batch = DownsampledBatch(parent_batch, ref_fracs_b, alt_fracs_b)
             # validation needs no autograd graph
@@ -203,6 +227,7 @@ def train_one_epoch(
                 num_very_large_losses += average_loss > 100.0
 
                 backpropagate(train_optimizer, total_loss, params_to_clip=model.parameters())
+                train_scheduler.step()
         # done with this downsampled batch
     # done with this parent batch
     loss_recorder.all_reduce()
@@ -211,7 +236,6 @@ def train_one_epoch(
     check_for_nan(model)
     if epoch_type == Epoch.TRAIN:
         mean_loss = loss_recorder.mean_loss()
-        train_scheduler.step(mean_loss)
 
     generate_plots = epoch % epochs_per_evaluation == 0 or epoch == last_epoch
     if is_main_process():

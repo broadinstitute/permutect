@@ -32,4 +32,8 @@ class Checkpoint:
             print(f"Anomalously large mean loss: {loss:.1f}, loading checkpoint.")
             saved = torch.load(self.checkpoint_file.name, map_location=self.device)
             self.model.load_state_dict(saved[constants.STATE_DICT_NAME])
+            # the learning rates follow the schedule, not the checkpoint
+            learning_rates = [group["lr"] for group in self.optimizer.param_groups]
             self.optimizer.load_state_dict(saved[constants.OPTIMIZER_STATE_DICT_NAME])
+            for group, learning_rate in zip(self.optimizer.param_groups, learning_rates):
+                group["lr"] = learning_rate

@@ -187,8 +187,8 @@ def add_training_params_to_parser(parser):
     parser.add_argument(
         "--" + constants.NUM_EPOCHS_NAME,
         type=int,
-        default=10,
-        help="number of epochs for training model",
+        default=15,
+        help="number of epochs for training model; the learning rate decays over the final epochs",
     )
     parser.add_argument(
         "--" + constants.TRAINABLE_PARAMETERS_NAME,
