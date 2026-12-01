@@ -2,6 +2,10 @@ name: Code checks
 
 on:
   push:
+    # the Rust port of Mutect2 has its own workflow, mutect2.yml
+    paths-ignore:
+      - "rust/**"
+      - ".github/workflows/mutect2.yml"
   workflow_call:
 
 jobs:

@@ -1,0 +1,42 @@
+name: Mutect2 port
+
+# Lints, builds and tests the Rust port of Mutect2 in rust/mutect2 when a push changes it or its pixi toolchain.  The
+# Permutect workflows ignore changes only to the port.
+on:
+  push:
+    paths:
+      - "rust/**"
+      - "pixi.toml"
+      - "pixi.lock"
+      - ".github/workflows/mutect2.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      # cc-rs, which compiles htslib, can't find the conda-forge toolchain's ar, which is named by its target
+      AR: x86_64-conda-linux-gnu-ar
+      CARGO_HTTP_CAINFO: /etc/ssl/certs/ca-certificates.crt
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+      # rust-htslib generates its bindings to htslib with bindgen, which needs libclang
+      - name: Install libclang
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y -qq libclang-dev
+          echo "LIBCLANG_PATH=$(dirname "$(find /usr/lib -name 'libclang*.so*' -print -quit)")" >> "$GITHUB_ENV"
+
+      - uses: prefix-dev/setup-pixi@a0af7a228712d6121d37aba47adf55c1332c9c2e  # v0.9.4
+        with:
+          cache: true
+          environments: rust
+
+      - name: Rustfmt and clippy
+        run: pixi run -e rust m2-lint
+
+      - name: Tests
+        run: pixi run -e rust m2-test
