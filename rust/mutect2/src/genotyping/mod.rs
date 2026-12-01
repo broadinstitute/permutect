@@ -31,11 +31,11 @@ const DEFAULT_AF_FOR_TUMOR_NORMAL_CALLING: f64 = 1e-6;
 #[derive(Args, Debug, Clone)]
 pub struct GenotypingArgs {
     /// Log 10 odds threshold to emit a variant to the VCF
-    #[arg(long, default_value_t = 3.0)]
+    #[arg(long, default_value_t = 3.0, allow_negative_numbers = true)]
     pub tumor_lod_to_emit: f64,
 
     /// Log 10 odds threshold for calling a variant non-germline
-    #[arg(long, default_value_t = 2.2)]
+    #[arg(long, default_value_t = 2.2, allow_negative_numbers = true)]
     pub normal_lod: f64,
 
     /// Population allele frequency of alleles not in the germline resource.  By default, 5e-8 in tumor-only mode and

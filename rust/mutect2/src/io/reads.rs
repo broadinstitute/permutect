@@ -1,14 +1,14 @@
 //! The reads of indexed BAM and CRAM files: their samples and read groups, and the reads overlapping a contig's
 //! intervals, merged across files in coordinate order and filtered as Mutect2 filters them.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail, ensure};
 use rust_htslib::bam::{self, Read as _, record::Aux};
 
-use super::location::{open_indexed_reads, retrying};
+use super::location::{is_url, open_indexed_reads, retrying};
 use crate::genome::{Contigs, Interval};
 use crate::read::cigar::{Cigar, CigarOp};
 use crate::read::{IndelQuals, Read, flags};
@@ -48,6 +48,30 @@ pub struct ReadsInputs {
     read_group_samples: Vec<usize>,
 }
 
+/// Fail if htslib would copy the indices of two remote inputs to the same file of the working directory, where the
+/// second would read the first's: two remote indices with the same name, or two remote reads with the same name whose
+/// indices aren't given
+fn check_cached_index_names(paths: &[PathBuf], indices: &[PathBuf]) -> Result<()> {
+    let mut names = HashSet::new();
+    for (n, path) in paths.iter().enumerate() {
+        let remote = match indices.get(n) {
+            Some(index) => is_url(index).then_some(index),
+            None => is_url(path).then_some(path),
+        };
+        if let Some(remote) = remote
+            && let Some(name) = remote.file_name()
+        {
+            ensure!(
+                names.insert(name),
+                "{} has the same name as another remote input, whose index htslib would copy to the same file: give \
+                 local indices with --read-index",
+                remote.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 impl ReadsInputs {
     /// Open indexed BAM or CRAM files, local or remote, with their indices, one for each file if any are given, or else
     /// those beside them.  CRAMs are decoded with the reference.
@@ -59,6 +83,7 @@ impl ReadsInputs {
             indices.len(),
             paths.len()
         );
+        check_cached_index_names(paths, indices)?;
         let mut files = Vec::with_capacity(paths.len());
         let mut contigs: Option<Contigs> = None;
         let mut read_groups = Vec::new();
@@ -743,5 +768,16 @@ mod tests {
         assert_eq!(before.len(), cut_read - 1);
         assert!(before.iter().all(Result::is_ok));
         assert!(format!("{:#}", last.as_ref().unwrap_err()).contains("cut short"));
+    }
+
+    #[test]
+    fn remote_inputs_whose_indices_would_share_a_cached_file_are_errors() {
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let same_name = paths(&["gs://a/sample.bam", "gs://b/sample.bam"]);
+        assert!(check_cached_index_names(&same_name, &[]).is_err());
+        assert!(check_cached_index_names(&same_name, &paths(&["a.bai", "b.bai"])).is_ok());
+        assert!(check_cached_index_names(&same_name, &paths(&["gs://a/x.bai", "gs://b/x.bai"])).is_err());
+        assert!(check_cached_index_names(&paths(&["a/sample.bam", "b/sample.bam"]), &[]).is_ok());
+        assert!(check_cached_index_names(&paths(&["gs://a/tumor.bam", "gs://a/normal.bam"]), &[]).is_ok());
     }
 }

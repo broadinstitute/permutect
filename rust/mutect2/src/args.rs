@@ -1,9 +1,11 @@
 //! Command-line arguments, with the names and defaults of GATK Mutect2's
 
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use anyhow::{Result, ensure};
-use clap::{Args, Parser};
+use clap::{Args, CommandFactory, Parser};
 
 use crate::assembly::AssemblyArgs;
 use crate::genotyping::GenotypingArgs;
@@ -78,7 +80,7 @@ pub struct Mutect2Args {
 #[derive(Args, Debug, Clone)]
 pub struct ActivityArgs {
     /// Log 10 odds threshold to consider a locus active
-    #[arg(long, default_value_t = 2.0)]
+    #[arg(long, default_value_t = 2.0, allow_negative_numbers = true)]
     pub initial_tumor_lod: f64,
 
     /// Phred-scaled PCR SNV qual for overlapping fragments
@@ -153,6 +155,38 @@ pub struct RegionArgs {
 }
 
 impl Mutect2Args {
+    /// Parse command-line arguments, accepting GATK's single-dash spelling of long options, such as -normal and
+    /// -max-mnp-distance, so that the arguments of a GATK Mutect2 command line carry over.  On an error, print it and
+    /// exit, as clap does.
+    pub fn parse_gatk_style<I, T>(args: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString>,
+    {
+        Self::try_parse_gatk_style(args).unwrap_or_else(|error| error.exit())
+    }
+
+    /// Parse command-line arguments as [`Self::parse_gatk_style`] does, returning any error
+    pub fn try_parse_gatk_style<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString>,
+    {
+        let command = Self::command();
+        let long_names: HashSet<&str> = command
+            .get_arguments()
+            .flat_map(|arg| arg.get_long().into_iter().chain(arg.get_all_aliases().unwrap_or_default()))
+            .collect();
+        let args = args.into_iter().map(Into::into).map(|arg: OsString| {
+            let single_dash_long_option = arg.to_str().and_then(|text| {
+                let name = text.strip_prefix('-').filter(|name| !name.starts_with('-'))?;
+                long_names.contains(name.split('=').next()?).then(|| format!("-{text}"))
+            });
+            single_dash_long_option.map(OsString::from).unwrap_or(arg)
+        });
+        Self::try_parse_from(args)
+    }
+
     /// Check the arguments and settle those that depend on others
     pub fn validate(mut self) -> Result<Self> {
         ensure!(self.threads > 0, "--threads must be positive");
@@ -167,5 +201,46 @@ impl Mutect2Args {
             self.activity.genotype_germline_sites_fraction = 0.0;
         }
         Ok(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gatk_style_long_options_take_one_dash() {
+        let args = Mutect2Args::try_parse_gatk_style([
+            "mutect2",
+            "-R",
+            "ref.fasta",
+            "-I",
+            "tumor.bam",
+            "-O",
+            "calls.vcf",
+            "-L",
+            "chr1",
+            "-normal",
+            "NORMAL",
+            "-linked-de-bruijn-graph",
+            "-downsampling-stride",
+            "20",
+            "-max-mnp-distance=0",
+            "--normal-lod",
+            "-1.5",
+        ])
+        .unwrap();
+        assert_eq!(args.normal_samples, ["NORMAL"]);
+        assert!(args.assembly.linked_de_bruijn_graph);
+        assert_eq!(args.regions.downsampling_stride, 20);
+        assert_eq!(args.assembly.max_mnp_distance, 0);
+        assert_eq!(args.genotyping.normal_lod, -1.5);
+        assert_eq!(args.intervals, ["chr1"]);
+    }
+
+    #[test]
+    fn unknown_single_dash_options_are_still_errors() {
+        let args = ["mutect2", "-R", "ref.fasta", "-I", "tumor.bam", "-O", "calls.vcf", "-smith-waterman", "JAVA"];
+        assert!(Mutect2Args::try_parse_gatk_style(args).is_err());
     }
 }

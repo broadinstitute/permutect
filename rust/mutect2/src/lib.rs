@@ -28,24 +28,46 @@ pub use io::location::ca_bundle_for_htslib;
 use anyhow::Result;
 use log::info;
 
+use engine::{RegionCaller, RegionJob, ResourceSources};
 use intervals::load_intervals;
 use io::reads::ReadsInputs;
+use io::vcf::VcfWriter;
 use reference::Reference;
 use traversal::Traversal;
 
-/// Run Mutect2.  For now, this traverses the assembly regions of the intervals and writes the outputs collected along
-/// the way.
+/// Run Mutect2: traverse the intervals' assembly regions, call the active ones on worker threads, write the calls in
+/// order, and write the outputs collected during the traversal
 pub fn run(args: Mutect2Args) -> Result<()> {
     let inputs = ReadsInputs::open(&args.inputs, &args.read_indices, &args.reference)?;
-    let reference = Reference::open(&args.reference, inputs.contigs())?;
-    let intervals = load_intervals(&args.intervals, inputs.contigs(), |contig| reference.has_contig(contig))?;
+    let contigs = inputs.contigs().clone();
+    let reference = Reference::open(&args.reference, &contigs)?;
+    let intervals = load_intervals(&args.intervals, &contigs, |contig| reference.has_contig(contig))?;
     let mut traversal = Traversal::new(inputs, intervals, &args)?;
-    let (mut regions, mut active_regions) = (0, 0);
-    traversal.for_each_region(|region| {
-        regions += 1;
-        active_regions += usize::from(region.is_active);
-        Ok(())
-    })?;
-    info!("{regions} assembly regions, {active_regions} active; {} callable sites", traversal.callable_sites());
+    let is_normal = traversal.is_normal().to_vec();
+    let mut writer = VcfWriter::create(&args.output, &contigs, traversal.samples(), &is_normal)?;
+    let mut resources = ResourceSources::open(&args, &contigs)?;
+
+    let (mut active_regions, mut calls) = (0usize, 0usize);
+    pipeline::run_ordered(
+        args.threads,
+        || RegionCaller::new(&args, &contigs, &is_normal),
+        |caller, job| caller.call(job),
+        |submit| {
+            traversal.for_each_region(|region| {
+                if !region.is_active {
+                    return Ok(());
+                }
+                active_regions += 1;
+                let resources = resources.for_interval(&region.padded_span)?;
+                submit(RegionJob { region, resources })
+            })
+        },
+        |result| {
+            calls += result.calls.len();
+            result.calls.iter().try_for_each(|call| writer.write(call))
+        },
+    )?;
+    info!("{active_regions} active regions, {calls} calls; {} callable sites", traversal.callable_sites());
+    writer.finish()?;
     traversal.finish()
 }

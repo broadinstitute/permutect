@@ -80,11 +80,11 @@ pub struct AssemblyArgs {
     pub adaptive_pruning_initial_error_rate: f64,
 
     /// Natural log likelihood ratio threshold for adaptive pruning to keep a chain
-    #[arg(long, default_value_t = LN_10)]
+    #[arg(long, default_value_t = LN_10, allow_negative_numbers = true)]
     pub pruning_lod_threshold: f64,
 
     /// Natural log likelihood ratio threshold for adaptive pruning to seed the subgraph of good chains
-    #[arg(long, default_value_t = 4.0 * LN_10)]
+    #[arg(long, default_value_t = 4.0 * LN_10, allow_negative_numbers = true)]
     pub pruning_seeding_lod_threshold: f64,
 
     /// Maximum number of variants in a graph that adaptive pruning keeps
