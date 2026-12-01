@@ -1,7 +1,8 @@
 //! What Mutect2 needs to know about the pileups at the loci of a contig, accumulated one read at a time.  Rather than
 //! building a pileup at every locus, each read's alignment is walked once, when the read arrives, adding to its sample's
-//! evidence at each locus: the number of pileup elements (bases and deletions) and the qualities of the elements that
-//! are evidence of an alt allele.
+//! evidence at each locus: the number of pileup elements (bases and deletions), the qualities of the elements that are
+//! evidence of an alt allele and, when F1R2 counts are collected, the F1R2 statistics of each tumor sample.  When pileup
+//! summaries are collected, the elements of their tables' pileups at their sites are counted too.
 //!
 //! The elements are those of GATK's pileups with deletions: one for each aligned base and each deleted reference base,
 //! except inside the adaptor.  Reads must be added in order of their starts, as they are to pileups, so the alt
@@ -13,6 +14,9 @@ use std::borrow::Cow;
 use anyhow::{Result, ensure};
 
 use crate::genome::Interval;
+use crate::outputs::ContigOutputs;
+use crate::outputs::f1r2::{F1R2CountsCollector, F1R2Thresholds, PileupStatistics};
+use crate::outputs::pileup_summaries::PileupSummarySites;
 use crate::read::Read;
 use crate::read::cigar::{CigarOp, indel_after};
 use crate::reference::CachedReference;
@@ -25,6 +29,8 @@ const INITIAL_CAPACITY: usize = 1 << 12;
 pub const MINIMUM_BASE_QUALITY: u8 = 6;
 const INDEL_START_QUAL: u32 = 30;
 const INDEL_CONTINUATION_QUAL: u32 = 10;
+/// The base quality of a deletion in a pileup
+const DELETION_QUAL: u8 = 16;
 
 /// The quality that a pileup gives an indel of a given length as evidence of activity
 pub fn indel_qual(length: usize) -> u8 {
@@ -99,7 +105,7 @@ impl AltQuals {
     }
 }
 
-/// The evidence of the reads of a contig, from some locus on
+/// The evidence of the reads of a contig, from some locus on, and the collectors of the outputs of its loci
 pub struct LocusEvidence<'a> {
     contig: usize,
     reference: &'a mut CachedReference,
@@ -112,10 +118,16 @@ pub struct LocusEvidence<'a> {
     capacity: usize,
     depths: Vec<Vec<u32>>,
     alt_quals: Vec<Vec<AltQuals>>,
+    /// each tumor sample's F1R2 statistics at the same slots, if F1R2 counts are collected, and none for normal samples
+    f1r2_statistics: Vec<Vec<PileupStatistics>>,
+    f1r2_counts: Option<&'a mut F1R2CountsCollector>,
+    f1r2_thresholds: F1R2Thresholds,
+    pileup_summaries: Option<PileupSummarySites<'a>>,
 }
 
 impl<'a> LocusEvidence<'a> {
-    /// Evidence from `start` on, for samples whose normal status is given in order
+    /// Evidence from `start` on, for samples whose normal status is given in order, which feeds the collectors of the
+    /// contig's outputs
     pub fn new(
         contig: usize,
         start: i64,
@@ -123,8 +135,17 @@ impl<'a> LocusEvidence<'a> {
         is_normal: Vec<bool>,
         pcr_snv_qual: u8,
         substitution_qual_correction: u8,
+        outputs: ContigOutputs<'a>,
     ) -> Self {
         let samples = is_normal.len();
+        let ContigOutputs { f1r2: f1r2_counts, pileup_summaries } = outputs;
+        let f1r2_statistics = is_normal
+            .iter()
+            .map(|&normal| match f1r2_counts {
+                Some(_) if !normal => vec![PileupStatistics::default(); INITIAL_CAPACITY],
+                _ => Vec::new(),
+            })
+            .collect();
         Self {
             contig,
             reference,
@@ -135,6 +156,10 @@ impl<'a> LocusEvidence<'a> {
             capacity: INITIAL_CAPACITY,
             depths: vec![vec![0; INITIAL_CAPACITY]; samples],
             alt_quals: vec![vec![AltQuals::default(); INITIAL_CAPACITY]; samples],
+            f1r2_statistics,
+            f1r2_thresholds: f1r2_counts.as_deref().map(F1R2CountsCollector::thresholds).unwrap_or_default(),
+            f1r2_counts,
+            pileup_summaries,
         }
     }
 
@@ -177,6 +202,10 @@ impl<'a> LocusEvidence<'a> {
         let depths = &mut self.depths[read.sample];
         let alt_quals = &mut self.alt_quals[read.sample];
         let correction = self.substitution_qual_correction;
+        let f1r2_statistics = &mut self.f1r2_statistics[read.sample];
+        let F1R2Thresholds { min_base_quality: f1r2_min_base_quality, min_median_mapping_quality } =
+            self.f1r2_thresholds;
+        let is_f1r2 = read.is_f1r2();
 
         let cigar = read.cigar.elements();
         let mut element_start = read.start; // the locus of the current element's first on-genome base
@@ -191,6 +220,7 @@ impl<'a> LocusEvidence<'a> {
                     let previous = k.checked_sub(1).map(|j| cigar[j].op);
                     let next = cigar.get(k + 1).map(|e| e.op);
                     let following_indel = indel_after(cigar, k);
+                    let before_deletion = following_indel.is_some_and(|indel| indel.op == CigarOp::D);
                     let element_end = element_start + length - 1;
                     for locus in from..=to {
                         depths[(locus as usize) & mask] += 1;
@@ -218,6 +248,18 @@ impl<'a> LocusEvidence<'a> {
                             let qual = if overlaps_mate { qual.min(self.half_pcr_snv_qual) } else { qual };
                             alt_quals[slot].add_substitution(base, qual, correction);
                         }
+
+                        if !f1r2_statistics.is_empty() && qual > f1r2_min_base_quality {
+                            let next_to_indel =
+                                (at_start && previous == Some(CigarOp::I)) || (at_end && before_deletion);
+                            f1r2_statistics[slot].add(
+                                base_index(base),
+                                is_f1r2,
+                                next_to_indel,
+                                read.mapping_quality,
+                                min_median_mapping_quality,
+                            );
+                        }
                     }
                     element_start += length;
                     element_offset += element.len;
@@ -227,6 +269,15 @@ impl<'a> LocusEvidence<'a> {
                         let slot = (locus as usize) & mask;
                         depths[slot] += 1;
                         alt_quals[slot].add_indel(indel_qual(element.len));
+                        if !f1r2_statistics.is_empty() && DELETION_QUAL > f1r2_min_base_quality {
+                            f1r2_statistics[slot].add(
+                                None,
+                                is_f1r2,
+                                true,
+                                read.mapping_quality,
+                                min_median_mapping_quality,
+                            );
+                        }
                     }
                     element_start += length;
                 }
@@ -234,6 +285,10 @@ impl<'a> LocusEvidence<'a> {
                 CigarOp::I | CigarOp::S => element_offset += element.len,
                 CigarOp::H | CigarOp::P => {}
             }
+        }
+
+        if let Some(pileup_summaries) = &mut self.pileup_summaries {
+            pileup_summaries.count_read(read, first_locus, last_locus)?;
         }
         Ok(())
     }
@@ -249,13 +304,22 @@ impl<'a> LocusEvidence<'a> {
         for sample in 0..self.is_normal.len() {
             let mut depths = vec![0; new_capacity];
             let mut alt_quals = vec![AltQuals::default(); new_capacity];
+            let mut f1r2_statistics = if self.f1r2_statistics[sample].is_empty() {
+                Vec::new()
+            } else {
+                vec![PileupStatistics::default(); new_capacity]
+            };
             for locus in self.start..self.start + self.capacity as i64 {
-                depths[(locus as usize) & new_mask] = self.depths[sample][(locus as usize) & old_mask];
-                alt_quals[(locus as usize) & new_mask] =
-                    std::mem::take(&mut self.alt_quals[sample][(locus as usize) & old_mask]);
+                let (old_slot, new_slot) = ((locus as usize) & old_mask, (locus as usize) & new_mask);
+                depths[new_slot] = self.depths[sample][old_slot];
+                alt_quals[new_slot] = std::mem::take(&mut self.alt_quals[sample][old_slot]);
+                if !f1r2_statistics.is_empty() {
+                    f1r2_statistics[new_slot] = self.f1r2_statistics[sample][old_slot];
+                }
             }
             self.depths[sample] = depths;
             self.alt_quals[sample] = alt_quals;
+            self.f1r2_statistics[sample] = f1r2_statistics;
         }
         self.capacity = new_capacity;
     }
@@ -270,9 +334,36 @@ impl<'a> LocusEvidence<'a> {
             for sample in 0..self.is_normal.len() {
                 self.depths[sample][slot] = 0;
                 self.alt_quals[sample][slot].clear();
+                if let Some(statistics) = self.f1r2_statistics[sample].get_mut(slot) {
+                    *statistics = PileupStatistics::default();
+                }
             }
         }
         self.start = locus;
+        if let Some(pileup_summaries) = &mut self.pileup_summaries {
+            pileup_summaries.discard_before(locus);
+        }
+    }
+
+    /// Write the pileup summaries of a complete locus, if pileup summaries are collected and it is one of their sites
+    pub fn write_pileup_summaries(&mut self, locus: i64) -> Result<()> {
+        match &mut self.pileup_summaries {
+            Some(pileup_summaries) => pileup_summaries.write(locus),
+            None => Ok(()),
+        }
+    }
+
+    /// Collect the F1R2 counts of a complete locus from the tumor samples' statistics there, if they are collected
+    pub fn collect_f1r2_counts(&mut self, locus: i64) -> Result<()> {
+        let slot = self.slot(locus);
+        let Some(collector) = self.f1r2_counts.as_deref_mut() else {
+            return Ok(());
+        };
+        let tumor_statistics = self.f1r2_statistics.iter().filter(|statistics| !statistics.is_empty());
+        for (tumor, statistics) in tumor_statistics.enumerate() {
+            collector.process(tumor, &statistics[slot], self.contig, locus)?;
+        }
+        Ok(())
     }
 
     /// The total size of the tumor or normal samples' pileups at a complete locus
@@ -307,9 +398,11 @@ impl<'a> LocusEvidence<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::outputs::f1r2::F1R2Args;
+    use crate::read::flags;
     use crate::read::testing::read;
     use crate::reference::Reference;
-    use crate::reference::testing::{contigs_of, write_fasta};
+    use crate::reference::testing::{contigs_of, pseudorandom_bases, write_fasta};
 
     /// A reference of one contig with the given bases
     fn reference(reference_bases: &[u8], dir: &std::path::Path) -> CachedReference {
@@ -318,7 +411,7 @@ mod tests {
     }
 
     fn evidence(reference: &mut CachedReference) -> LocusEvidence<'_> {
-        LocusEvidence::new(0, 1, reference, vec![false, true], 40, 5)
+        LocusEvidence::new(0, 1, reference, vec![false, true], 40, 5, ContigOutputs::default())
     }
 
     #[test]
@@ -364,5 +457,55 @@ mod tests {
         evidence.add(&read("next", 9_020, "50M", &reference_bases[9_019..9_069])).unwrap();
         assert_eq!(evidence.depth(9_030, false), 2);
         assert_eq!(evidence.depth(9_060, false), 1);
+    }
+
+    #[test]
+    fn f1r2_statistics() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reference_bases = pseudorandom_bases(10_000, 3);
+        reference_bases[..8].copy_from_slice(b"ACGTACGT");
+        let fasta = [("1", &reference_bases[..])];
+        let (path, contigs) = (write_fasta(dir.path(), &fasta), contigs_of(&fasta));
+        let output = Some(dir.path().join("f1r2.tar.gz"));
+        let args = F1R2Args { f1r2_tar_gz: output, f1r2_median_mq: 50, f1r2_min_bq: 20, f1r2_max_depth: 200 };
+        let mut collector =
+            F1R2CountsCollector::new(&args, &path, &contigs, vec!["tumor".to_string()]).unwrap().unwrap();
+        let empty = PileupStatistics::default();
+        let mut reference = CachedReference::new(Reference::open(&path, &contigs).unwrap(), 1000);
+        let outputs = ContigOutputs { f1r2: Some(&mut collector), pileup_summaries: None };
+        let mut evidence = LocusEvidence::new(0, 1, &mut reference, vec![false, true], 40, 5, outputs);
+
+        // a read with a base of low quality at 4, an F1R2 read with an insertion after 4, a read with a deletion after
+        // 4, whose deleted bases are of too low a quality, and a normal read, which has no statistics
+        let mut low_quality = read("a", 3, "6M", b"GTATGT");
+        low_quality.quals[1] = 10;
+        let mut f1r2 = read("b", 3, "2M1I3M", b"GTCACG");
+        f1r2.flags = flags::REVERSE;
+        let deletion = read("c", 3, "2M2D2M", b"GTGT");
+        let mut normal = read("d", 3, "6M", b"GTACGT");
+        normal.sample = 1;
+        for read in [&low_quality, &f1r2, &deletion, &normal] {
+            evidence.add(read).unwrap();
+        }
+        // a read far away, for which the statistics move to larger arrays
+        evidence.add(&read("far", 9_000, "50M", &reference_bases[8_999..9_049])).unwrap();
+
+        // each element's base, whether its read is F1R2 and whether it is next to an indel
+        let expected = |elements: &[(usize, bool, bool)]| {
+            let mut statistics = empty;
+            elements
+                .iter()
+                .for_each(|&(base, is_f1r2, next_to_indel)| statistics.add(Some(base), is_f1r2, next_to_indel, 60, 50));
+            statistics
+        };
+        let statistics = |evidence: &LocusEvidence, locus| evidence.f1r2_statistics[0][evidence.slot(locus)];
+        assert_eq!(statistics(&evidence, 3), expected(&[(2, false, false), (2, true, false), (2, false, false)]));
+        assert_eq!(statistics(&evidence, 4), expected(&[(3, true, false), (3, false, true)]));
+        assert_eq!(statistics(&evidence, 5), expected(&[(0, false, false), (0, true, true)]));
+        assert!(evidence.f1r2_statistics[1].is_empty());
+
+        evidence.discard_loci_before(4);
+        assert_eq!(evidence.f1r2_statistics[0][evidence.slot(3)], empty);
+        assert_eq!(statistics(&evidence, 4), expected(&[(3, true, false), (3, false, true)]));
     }
 }

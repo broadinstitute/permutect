@@ -31,7 +31,8 @@ use io::reads::ReadsInputs;
 use reference::Reference;
 use traversal::Traversal;
 
-/// Run Mutect2.  For now, this traverses the assembly regions of the intervals.
+/// Run Mutect2.  For now, this traverses the assembly regions of the intervals and writes the outputs collected along
+/// the way.
 pub fn run(args: Mutect2Args) -> Result<()> {
     let inputs = ReadsInputs::open(&args.inputs, &args.read_indices, &args.reference)?;
     let reference = Reference::open(&args.reference, inputs.contigs())?;
@@ -44,5 +45,5 @@ pub fn run(args: Mutect2Args) -> Result<()> {
         Ok(())
     })?;
     info!("{regions} assembly regions, {active_regions} active; {} callable sites", traversal.callable_sites());
-    Ok(())
+    traversal.finish()
 }

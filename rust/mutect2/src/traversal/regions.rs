@@ -140,7 +140,7 @@ impl<'a, R: Iterator<Item = Result<Read>>> RegionIterator<'a, R> {
                 self.next_locus = last + 1;
                 last
             } else {
-                let (probability, kind) = self.evaluator.evaluate(&self.evidence, locus)?;
+                let (probability, kind) = self.evaluator.evaluate(&mut self.evidence, locus)?;
                 self.profile.add(locus.start, probability, kind);
                 locus.start
             };
@@ -210,6 +210,7 @@ impl<R: Iterator<Item = Result<Read>>> Iterator for RegionIterator<'_, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::outputs::ContigOutputs;
     use crate::read::testing::read;
     use crate::reference::testing::{contigs_of, pseudorandom_bases, write_fasta};
     use crate::reference::{CachedReference, Reference};
@@ -224,7 +225,7 @@ mod tests {
         let fasta = [("1", &bases[..])];
         let mut reference =
             CachedReference::new(Reference::open(&write_fasta(dir.path(), &fasta), &contigs_of(&fasta)).unwrap(), 1000);
-        let evidence = LocusEvidence::new(0, 1, &mut reference, vec![false], 40, 5);
+        let evidence = LocusEvidence::new(0, 1, &mut reference, vec![false], 40, 5, ContigOutputs::default());
         let activity_settings = ActivitySettings {
             initial_log_odds: 0.0,
             min_callable_depth: 10,

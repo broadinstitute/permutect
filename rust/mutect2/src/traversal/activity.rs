@@ -58,10 +58,14 @@ impl LocusEvaluator {
         self.callable_sites
     }
 
-    /// Decide a locus, all of whose evidence is in: the probability that the locus is active, which Mutect2 makes 0 or
-    /// 1, and what it looks like
-    pub fn evaluate(&mut self, evidence: &LocusEvidence, locus: Interval) -> Result<(f64, ActivityKind)> {
+    /// Decide a locus, all of whose evidence is in, and collect its outputs: the probability that the locus is active,
+    /// which Mutect2 makes 0 or 1, and what it looks like
+    pub fn evaluate(&mut self, evidence: &mut LocusEvidence, locus: Interval) -> Result<(f64, ActivityKind)> {
         let position = locus.start;
+
+        // before any early return, so that the pileup summaries include every site
+        evidence.write_pileup_summaries(position)?;
+
         let tumor_depth = evidence.depth(position, false);
         let depth = tumor_depth + evidence.depth(position, true);
         if depth == 0 {
@@ -71,6 +75,7 @@ impl LocusEvaluator {
         if deep_enough {
             self.callable_sites += 1;
         }
+        evidence.collect_f1r2_counts(position)?;
 
         let tumor_alt_quals = evidence.alt_quals(position, false);
         let (tumor_alt, tumor_quals) = tumor_alt_quals.likeliest();

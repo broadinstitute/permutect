@@ -17,6 +17,7 @@ use crate::features::VariantSource;
 use crate::genome::Interval;
 use crate::intervals::merge;
 use crate::io::reads::ReadsInputs;
+use crate::outputs::TraversalOutputs;
 use crate::reference::{CachedReference, Reference};
 use activity::{ActivitySettings, LocusEvaluator};
 use activity_profile::{ActivityProfile, ProfileSettings};
@@ -27,7 +28,7 @@ use regions::{AssemblyRegion, RegionIterator};
 /// Reference bases are fetched in blocks of this many bases
 const REFERENCE_BLOCK_SIZE: i64 = 100_000;
 
-/// The traversal of the assembly regions of a set of intervals
+/// The traversal of the assembly regions of a set of intervals, which collects the outputs of its loci
 pub struct Traversal {
     inputs: ReadsInputs,
     /// the reference of every contig's locus evidence, opened once rather than for each contig, since opening a
@@ -46,6 +47,7 @@ pub struct Traversal {
     /// the PCR SNV quality and the substitution quality correction of the locus evidence
     pcr_snv_qual: u8,
     substitution_qual_correction: u8,
+    outputs: TraversalOutputs,
 }
 
 impl Traversal {
@@ -81,6 +83,7 @@ impl Traversal {
             max_region_size: args.regions.max_assembly_region_size,
             germline_fraction: args.activity.genotype_germline_sites_fraction,
         };
+        let outputs = TraversalOutputs::new(args, contigs, samples, &is_normal)?;
         let open_reference = || -> Result<CachedReference> {
             Ok(CachedReference::new(Reference::open(&args.reference, contigs)?, REFERENCE_BLOCK_SIZE))
         };
@@ -103,6 +106,7 @@ impl Traversal {
             padding: args.regions.assembly_region_padding,
             pcr_snv_qual: args.activity.pcr_snv_qual,
             substitution_qual_correction: args.activity.base_qual_correction_factor,
+            outputs,
         })
     }
 
@@ -148,6 +152,7 @@ impl Traversal {
                 self.is_normal.clone(),
                 self.pcr_snv_qual,
                 self.substitution_qual_correction,
+                self.outputs.for_contig(contig, contig_intervals[0].start, contig_length),
             );
             let profile = ActivityProfile::new(contig, self.profile_settings.clone());
             let regions = RegionIterator::new(
@@ -164,5 +169,11 @@ impl Traversal {
             }
         }
         Ok(())
+    }
+
+    /// Write the outputs collected during the traversal: the stats, and the F1R2 counts and pileup summaries if they
+    /// were requested
+    pub fn finish(self) -> Result<()> {
+        self.outputs.write(self.evaluator.callable_sites())
     }
 }
