@@ -22,10 +22,6 @@ impl Contigs {
         self.names.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.names.is_empty()
-    }
-
     pub fn name(&self, contig: usize) -> &str {
         &self.names[contig]
     }
@@ -71,10 +67,6 @@ impl Interval {
     /// The number of positions, which is zero for an empty interval whose end is just before its start
     pub fn len(&self) -> i64 {
         self.end - self.start + 1
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.end < self.start
     }
 
     pub fn overlaps(&self, other: &Interval) -> bool {

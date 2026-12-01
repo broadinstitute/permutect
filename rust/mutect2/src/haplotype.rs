@@ -71,10 +71,6 @@ impl Haplotype {
         self.bases.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.bases.is_empty()
-    }
-
     /// The part of this haplotype spanning an interval within its location, or `None` if the interval starts or ends in
     /// a deletion or the part would be nothing but an insertion.  Insertions at either end of the part are dropped.
     pub fn trim(&self, interval: &Interval) -> Option<Haplotype> {
