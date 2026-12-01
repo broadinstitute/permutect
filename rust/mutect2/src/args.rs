@@ -6,6 +6,7 @@ use anyhow::{Result, ensure};
 use clap::{Args, Parser};
 
 use crate::genotyping::GenotypingArgs;
+use crate::outputs::OutputArgs;
 
 #[derive(Parser, Debug, Clone)]
 #[command(
@@ -60,6 +61,9 @@ pub struct Mutect2Args {
 
     #[command(flatten)]
     pub genotyping: GenotypingArgs,
+
+    #[command(flatten)]
+    pub outputs: OutputArgs,
 }
 
 /// How loci are found active
@@ -147,6 +151,7 @@ impl Mutect2Args {
         ensure!(self.regions.downsampling_stride > 0, "--downsampling-stride must be positive");
         ensure!(self.regions.max_assembly_region_size > 0, "--max-assembly-region-size must be positive");
         ensure!(self.regions.assembly_region_padding >= 0, "--assembly-region-padding must not be negative");
+        self.outputs.validate()?;
         // the activity profile keeps a fraction of germline-only clusters only when genotyping germline sites
         if !self.activity.genotype_germline_sites {
             self.activity.genotype_germline_sites_fraction = 0.0;
