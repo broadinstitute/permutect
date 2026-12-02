@@ -23,6 +23,8 @@ workflow Permutect {
         # array.  Elements that are "" are ignored, since Terra may turn unset data table values into "" (see below).
         # (Earlier versions took a single, optional file.)
         Array[File] intervals
+        # a file of genomic intervals not to call, such as an .interval_list or .bed file, which SplitIntervals
+        # excludes from Mutect2's scatters with GATK's -XL and Concordance excludes from its evaluation
         File? masks
         # whether the intervals are an exome's targets rather than a whole genome's
         Boolean is_exome = false
