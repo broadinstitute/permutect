@@ -177,8 +177,7 @@ impl Cigar {
                 CigarOp::H if i != 0 && i != n - 1 => return false,
                 CigarOp::S => {
                     let at_end = i == 0 || i == n - 1;
-                    let inside_leading_hard_clip =
-                        i == 1 && (elements[0].op == CigarOp::H || (n == 3 && elements[2].op == CigarOp::H));
+                    let inside_leading_hard_clip = i == 1 && elements[0].op == CigarOp::H;
                     let inside_trailing_hard_clip = i + 2 == n && elements[n - 1].op == CigarOp::H;
                     if !(at_end || inside_leading_hard_clip || inside_trailing_hard_clip) {
                         return false;

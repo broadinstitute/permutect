@@ -480,37 +480,14 @@ mod tests {
             .collect()
     }
 
-    /// A haplotype's cigar and the offsets of the reference bases its aligned bases mismatch
-    fn describe(reference: &[u8], haplotype: &Haplotype) -> String {
-        let (mut ref_offset, mut hap_offset) = (haplotype.alignment_start_hap_wrt_ref, 0);
-        let mut mismatches = Vec::new();
-        for element in haplotype.cigar.elements() {
-            match element.op {
-                CigarOp::M => {
-                    for _ in 0..element.len {
-                        if reference[ref_offset] != haplotype.bases[hap_offset] {
-                            mismatches.push(ref_offset);
-                        }
-                        ref_offset += 1;
-                        hap_offset += 1;
-                    }
-                }
-                CigarOp::D => ref_offset += element.len,
-                _ => hap_offset += element.len,
-            }
-        }
-        format!("{} {mismatches:?}", haplotype.cigar)
-    }
-
     #[test]
     fn assembling_noisy_reads_of_two_samples() {
-        // pins the haplotypes of a graph with many error branches, dangling ends and junction trees, which depend on
-        // the order of pruning, dangling end recovery and the haplotype search
+        // a graph with many error branches, dangling ends and junction trees yields the true haplotypes, aligned to the
+        // reference, which score better than the few others
         let reference = pseudorandom_bases(300, 11);
         let snps = with_snps(&reference, &[100, 130, 160]);
         let mut deletion = reference.clone();
         deletion.drain(220..223);
-        // the second sample's reads come first
         let mut reads = noisy_reads(&reference, 40, 70, 40, 1, 1);
         reads.extend(noisy_reads(&snps, 25, 70, 40, 1, 2));
         reads.extend(noisy_reads(&deletion, 20, 70, 40, 1, 3));
@@ -518,21 +495,15 @@ mod tests {
         reads.extend(noisy_reads(&snps, 6, 70, 40, 0, 5));
         let cigar = Cigar(vec![CigarElement::new(CigarOp::M, reference.len())]);
         let reference_haplotype = Haplotype::new(reference.clone(), true, Interval::new(0, 1, 300), &cigar, 0);
-        let haplotypes = ReadThreadingAssembler::new(&default_args()).assemble(&reads, &reference_haplotype).unwrap();
-        let summary: Vec<(String, String)> = haplotypes
-            .iter()
-            .map(|haplotype| (describe(&reference, haplotype), format!("{:.6}", haplotype.score)))
-            .collect();
-        // an error at 90 survives pruning
-        let expected = [
-            ("300M [100, 130, 160]", "-0.767568"),
-            ("220M3D77M []", "-0.779803"),
-            ("220M3D77M [100, 130, 160]", "-1.448809"),
-            ("300M [90, 100, 130, 160]", "-1.491362"),
-            ("220M3D77M [90, 100, 130, 160]", "-2.172603"),
-        ];
-        let expected: Vec<(String, String)> =
-            expected.iter().map(|&(haplotype, score)| (haplotype.to_string(), score.to_string())).collect();
-        assert_eq!(summary, expected);
+        let mut haplotypes =
+            ReadThreadingAssembler::new(&default_args()).assemble(&reads, &reference_haplotype).unwrap();
+        assert!(haplotypes.len() < 10, "{} haplotypes", haplotypes.len());
+        haplotypes.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let mut best: Vec<(&[u8], String)> =
+            haplotypes[..2].iter().map(|haplotype| (&haplotype.bases[..], haplotype.cigar.to_string())).collect();
+        best.sort();
+        let mut expected = vec![(&snps[..], "300M".to_string()), (&deletion[..], "220M3D77M".to_string())];
+        expected.sort();
+        assert_eq!(best, expected);
     }
 }

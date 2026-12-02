@@ -87,33 +87,24 @@ impl VariantCall {
         &self.alleles[1..]
     }
 
-    /// The call with the bases its alleles share at their ends trimmed, keeping at least one base in each allele and
-    /// keeping the alleles in order.  Calls with an allele of a single base are unchanged.
+    /// The call with the bases that its alleles, other than the spanning deletion, share at their ends trimmed, and
+    /// then those they share at their starts, keeping at least one base in each allele.  For example, CTT -> CT becomes
+    /// CT -> C, and ACGTA -> ACCTA two bases later G -> C.
     pub fn trim_alleles(mut self) -> Self {
-        let trimmable = |allele: &Vec<u8>| allele.as_slice() != SPANNING_DELETION;
-        if self.alleles.len() <= 1 || self.alleles.iter().any(|allele| allele.len() == 1 && trimmable(allele)) {
-            return self;
+        let mut alleles: Vec<&mut Vec<u8>> =
+            self.alleles.iter_mut().filter(|allele| allele.as_slice() != SPANNING_DELETION).collect();
+        let shared = |alleles: &[&mut Vec<u8>], base: fn(&[u8]) -> Option<&u8>| {
+            alleles.iter().all(|allele| allele.len() > 1 && base(allele) == base(alleles[0]))
+        };
+        while shared(&alleles, <[u8]>::last) {
+            alleles.iter_mut().for_each(|allele| allele.truncate(allele.len() - 1));
         }
-        let sequences: Vec<&[u8]> = self.alleles.iter().filter(|a| trimmable(a)).map(Vec::as_slice).collect();
-        let (first, others) = sequences.split_first().expect("a call has a reference allele");
-        let shortest = sequences.iter().map(|sequence| sequence.len()).min().unwrap_or_default();
-        // the shared bases at the ends, and then those at the starts of what remains
-        let end_trim = (1..=shortest)
-            .take_while(|&k| others.iter().all(|other| other[other.len() - k] == first[first.len() - k]))
-            .count();
-        let start_trim =
-            (0..shortest - end_trim).take_while(|&k| others.iter().all(|other| other[k] == first[k])).count();
-        // if trimming would empty an allele, keep one base at the end or, if the start was trimmed, at the start
-        let empties_allele = start_trim + end_trim == shortest;
-        let start_clip = start_trim - usize::from(empties_allele && start_trim > 0);
-        let end_clip = end_trim - usize::from(empties_allele && start_trim == 0);
-        if start_clip == 0 && end_clip == 0 {
-            return self;
+        while shared(&alleles, <[u8]>::first) {
+            for allele in &mut alleles {
+                allele.remove(0);
+            }
+            self.start += 1;
         }
-        for allele in self.alleles.iter_mut().filter(|allele| trimmable(allele)) {
-            *allele = allele[start_clip..allele.len() - end_clip].to_vec();
-        }
-        self.start += start_clip as i64;
         self
     }
 }
@@ -168,9 +159,11 @@ mod tests {
         assert_eq!((trimmed.start, trimmed.alleles), (12, vec![b"G".to_vec(), b"C".to_vec()]));
         // an allele of one base means nothing can be trimmed
         assert_eq!(call(10, &[b"A", b"AT"]).trim_alleles().alleles, vec![b"A".to_vec(), b"AT".to_vec()]);
-        // a multiallelic site trims only what all alleles share
-        let trimmed = call(10, &[b"GAT", b"GT", b"CAT"]).trim_alleles();
-        assert_eq!(trimmed.alleles, vec![b"GA".to_vec(), b"G".to_vec(), b"CA".to_vec()]);
+        // a multiallelic site trims only what all alleles but the spanning deletion share
+        let trimmed = call(10, &[b"GAT", b"GT", b"CAT", b"*"]).trim_alleles();
+        assert_eq!(trimmed.alleles, vec![b"GA".to_vec(), b"G".to_vec(), b"CA".to_vec(), b"*".to_vec()]);
+        // an allele whose bases are all shared at the end keeps its first
+        assert_eq!(call(10, &[b"TCT", b"CT"]).trim_alleles().alleles, vec![b"TC".to_vec(), b"C".to_vec()]);
     }
 
     #[test]

@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use super::table;
-use crate::utils::java_format::java_double;
 
 /// The statistic of the number of callable sites: loci with enough depth, or active
 const CALLABLE_SITES: &str = "callable";
@@ -22,7 +21,7 @@ pub fn stats_path(output_vcf: &Path) -> PathBuf {
 /// Write the stats table, given the number of callable sites
 pub fn write_stats(path: &Path, callable_sites: u64) -> Result<()> {
     let mut writer = table::create(path, None, ["statistic", "value"])?;
-    table::write_row(&mut writer, [CALLABLE_SITES, &java_double(callable_sites as f64)])
+    table::write_row(&mut writer, [CALLABLE_SITES, &callable_sites.to_string()])
         .and_then(|()| writer.flush())
         .with_context(|| format!("can't write stats {}", path.display()))
 }
@@ -36,9 +35,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = stats_path(&dir.path().join("calls.vcf.gz"));
         assert_eq!(path.file_name().unwrap(), "calls.vcf.gz.stats");
-        write_stats(&path, 83_277).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "statistic\tvalue\ncallable\t83277.0\n");
         write_stats(&path, 2_900_000_000).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "statistic\tvalue\ncallable\t2.9E9\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "statistic\tvalue\ncallable\t2900000000\n");
     }
 }

@@ -32,8 +32,8 @@ impl Fragment {
                 .collect();
             if primary.is_empty() { reads[..1].to_vec() } else { primary }
         };
-        // from the first start to the last end, as GATK does.  A read realigned into an insertion covers no reference
-        // bases and ends just before it starts, so a mate's span ends before such a read, but a lone read's includes it.
+        // from the first start to the last end.  A read realigned into an insertion covers no reference bases and ends
+        // just before it starts, so a mate's span ends before such a read, but a lone read's includes it.
         let contig = reads[0].contig;
         let start = reads.iter().map(|read| read.start).min().expect("a read");
         let end = reads.iter().map(|read| read.end()).max().expect("a read");

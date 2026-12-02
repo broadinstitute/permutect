@@ -403,7 +403,6 @@ fn annotate_event_counts(
                 let event = Event::new(call.contig, call.start, call.reference().to_vec(), alt.clone());
                 let best = (0..haplotypes.len())
                     .filter(|&h| haplotypes[h].events().at(call.start) == Some(&event))
-                    .rev()
                     .max_by_key(|&h| support[h])?;
                 Some(haplotypes[best].events().events().filter(|e| somatic_events.contains(e)).count() as i32)
             })

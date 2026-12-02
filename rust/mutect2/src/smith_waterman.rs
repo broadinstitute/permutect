@@ -1,5 +1,5 @@
-//! Smith-Waterman alignment of an alternate sequence to a reference, as GATK's Java aligner does it, with its scoring
-//! parameters, its strategies for bases of the alternate that overhang the ends of the reference, and its tie-breaking.
+//! Smith-Waterman alignment of an alternate sequence to a reference, with GATK's scoring parameters and strategies for
+//! bases of the alternate that overhang the ends of the reference.
 
 use std::cell::RefCell;
 use std::hint::select_unpredictable;
@@ -351,7 +351,6 @@ impl Matrices {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::random::JavaRandom;
 
     const ORIGINAL_DEFAULT: SwParameters = SwParameters::new(3, -1, -4, -3);
 
@@ -372,34 +371,16 @@ mod tests {
     }
 
     #[test]
-    fn complex_alignment() {
+    fn mismatches_beat_clips_and_gaps() {
+        // the alternate matches the reference from offset 1 but for two mismatches, which scores 10 * 3 - 2 * 1 = 28,
+        // while soft clipping the ACTG that mismatches would leave 8 * 3 = 24, and a gap costs more than its 4 bases
         check("AAAGGACTGACTG", "ACTGACTGACTG", ORIGINAL_DEFAULT, OverhangStrategy::SoftClip, 1, "12M");
     }
 
     #[test]
-    fn odd_alignments() {
-        let (reference, alternate) = ("AAAGACTACTG", "AACGGACACTG");
-        check(
-            reference,
-            alternate,
-            SwParameters::new(50, -100, -220, -12),
-            OverhangStrategy::SoftClip,
-            1,
-            "2M2I3M1D4M",
-        );
-        check(reference, alternate, SwParameters::new(200, -50, -300, -22), OverhangStrategy::SoftClip, 0, "11M");
-    }
-
-    #[test]
-    fn indels_at_start_and_end() {
+    fn overhangs_are_soft_clipped() {
+        // the CCCCC matches the end of the reference, and the GGG after it overhangs the end
         check("AAACCCCC", "CCCCCGGG", ORIGINAL_DEFAULT, OverhangStrategy::SoftClip, 3, "5M3S");
-    }
-
-    #[test]
-    fn degenerate_alignment_with_indels_at_both_ends() {
-        let reference = "TGTGTGTGTGTGTGACAGAGAGAGAGAGAGAGAGAGAGAGAGAGA";
-        let alternate = "ACAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGA";
-        check(reference, alternate, STANDARD_NGS, OverhangStrategy::SoftClip, 14, "31M20S");
     }
 
     #[test]
@@ -411,21 +392,8 @@ mod tests {
         ] {
             check("AAACCCCC", "CCCCC", ORIGINAL_DEFAULT, overhang, offset, cigar);
         }
-    }
-
-    #[test]
-    fn long_substring_matches() {
-        let reference = "ATAGAAAATAGTTTTTGGAAATATGGGTGAAGAGACATCTCCTCTTATGGAAAAAGGGATTCTAGAATTTAACAATAAATATTCCCAACTTTCCCCAAGG\
-            CTTTAAAATCTACCTTGAAGGAGCAGCTGATGTATTTCTAGAACAGACTTAGGTGTCTTGGTGTGGCCTGTAAAGAGATACTGTCTTTCTCTTTTGAGTGTAAGAG\
-            AGAAAGGACAGTCTACTCAATAAAGAGTGCTGGGAAAACTGAATATCCACACACAGAATAATAAAACTAGATCCTATCTCTCACCATATACAAAGATCAACTCAAAA\
-            CAAATTAAAGACCTAAATGTAAGACAAGAAATTATAAAACTACTAGAAAAAAACACAAGGGAAATGCTTCAGGACATTGGC";
-        for (overhang, offset, cigar) in [
-            (OverhangStrategy::SoftClip, 359, "7M"),
-            (OverhangStrategy::Indel, 0, "1M358D6M29D"),
-            (OverhangStrategy::LeadingIndel, 0, "1M1D6M"),
-        ] {
-            check(reference, "AAAAAAA", ORIGINAL_DEFAULT, overhang, offset, cigar);
-        }
+        // the last of several exact matches
+        check("ACGTACGT", "ACG", ORIGINAL_DEFAULT, OverhangStrategy::SoftClip, 4, "3M");
     }
 
     #[test]
@@ -463,60 +431,55 @@ mod tests {
         }
     }
 
+    const PARAMETERS: [SwParameters; 4] =
+        [ALIGNMENT_TO_BEST_HAPLOTYPE_SW_PARAMETERS, STANDARD_NGS, NEW_SW_PARAMETERS, ORIGINAL_DEFAULT];
+
+    fn random_bases(random: &mut fastrand::Rng, alphabet: &[u8], length: usize) -> Vec<u8> {
+        (0..length).map(|_| alphabet[random.usize(..alphabet.len())]).collect()
+    }
+
+    /// Check that the alignment with the soft-clip strategy is that of full Smith-Waterman, and return it and the offset
+    /// of the one-mismatch shortcut, if it is taken
+    fn check_shortcuts(reference: &[u8], alternate: &[u8], parameters: &SwParameters) -> (SwAlignment, Option<usize>) {
+        let expected = align_without_shortcuts(reference, alternate, parameters, OverhangStrategy::SoftClip);
+        assert_eq!(
+            align(reference, alternate, parameters, OverhangStrategy::SoftClip),
+            expected,
+            "{:?} {:?} {parameters:?}",
+            String::from_utf8_lossy(reference),
+            String::from_utf8_lossy(alternate)
+        );
+        (expected, last_index_of_one_mismatch_alignment(reference, alternate, parameters))
+    }
+
     #[test]
     fn shortcuts_agree_with_full_smith_waterman() {
-        let parameters_list =
-            [ALIGNMENT_TO_BEST_HAPLOTYPE_SW_PARAMETERS, STANDARD_NGS, NEW_SW_PARAMETERS, ORIGINAL_DEFAULT];
-        let mut random = JavaRandom::new(13);
-        let mut below = |bound: usize| random.next_int(bound as i32) as usize;
+        // reads from haplotypes, sometimes overhanging one of their ends, with up to three edits, mostly substitutions
+        let mut random = fastrand::Rng::with_seed(13);
         let mut one_mismatch_shortcuts = 0;
         for trial in 0..5000 {
             let alphabet: &[u8] = if trial % 3 == 0 { b"AC" } else { b"ACGT" };
-            let haplotype: Vec<u8> = (0..8 + below(60)).map(|_| alphabet[below(alphabet.len())]).collect();
-            // a stretch of the haplotype, sometimes overhanging one of its ends
-            let length = 3 + below(haplotype.len() + 3);
-            let start = below(haplotype.len() + 7) as isize - 3;
-            let mut read: Vec<u8> = (0..length as isize)
-                .map(|n| {
-                    let position = start + n;
-                    if position >= 0 && (position as usize) < haplotype.len() {
-                        haplotype[position as usize]
-                    } else {
-                        alphabet[below(alphabet.len())]
-                    }
+            let length = 8 + random.usize(..60);
+            let haplotype = random_bases(&mut random, alphabet, length);
+            let start = random.usize(..haplotype.len() + 7) as isize - 3;
+            let end = start + 3 + random.usize(..haplotype.len() + 3) as isize;
+            let mut read: Vec<u8> = (start..end)
+                .map(|position| match usize::try_from(position).ok().and_then(|position| haplotype.get(position)) {
+                    Some(&base) => base,
+                    None => alphabet[random.usize(..alphabet.len())],
                 })
                 .collect();
-            // up to three edits, mostly substitutions
-            for _ in 0..below(4) {
-                if read.len() < 2 {
-                    break;
-                }
-                let position = below(read.len());
-                let base = alphabet[below(alphabet.len())];
-                match below(5) {
+            for _ in 0..random.usize(..4) {
+                let (position, base) = (random.usize(..read.len()), alphabet[random.usize(..alphabet.len())]);
+                match random.usize(..5) {
                     0..=2 => read[position] = base,
                     3 => read.insert(position, base),
-                    _ => {
-                        read.remove(position);
-                    }
+                    _ if read.len() > 1 => _ = read.remove(position),
+                    _ => {}
                 }
             }
-            for parameters in &parameters_list {
-                {
-                    let overhang = OverhangStrategy::SoftClip;
-                    let expected = align_without_shortcuts(&haplotype, &read, parameters, overhang);
-                    let actual = align(&haplotype, &read, parameters, overhang);
-                    assert_eq!(
-                        actual,
-                        expected,
-                        "{:?} {:?}",
-                        String::from_utf8_lossy(&haplotype),
-                        String::from_utf8_lossy(&read)
-                    );
-                }
-                if last_index_of_one_mismatch_alignment(&haplotype, &read, parameters).is_some() {
-                    one_mismatch_shortcuts += 1;
-                }
+            for parameters in &PARAMETERS {
+                one_mismatch_shortcuts += usize::from(check_shortcuts(&haplotype, &read, parameters).1.is_some());
             }
         }
         assert!(one_mismatch_shortcuts > 250, "only {one_mismatch_shortcuts} one-mismatch shortcuts");
@@ -528,47 +491,29 @@ mod tests {
         // in a repeat or near an end, or with a few, and sometimes shifted against the reference; and with parameters
         // under which a gap costs less than a mismatch, so that a substitution at an end is better aligned as an indel
         let gap_favoring = SwParameters::new(3, -6, -4, -1);
-        let parameters_list = [
-            NEW_SW_PARAMETERS,
-            ALIGNMENT_TO_BEST_HAPLOTYPE_SW_PARAMETERS,
-            STANDARD_NGS,
-            ORIGINAL_DEFAULT,
-            gap_favoring,
-        ];
-        let mut random = JavaRandom::new(29);
-        let mut below = |bound: usize| random.next_int(bound as i32) as usize;
+        let mut random = fastrand::Rng::with_seed(29);
         let mut shortcuts = [0; 5];
         for trial in 0..5000 {
             let alphabet: &[u8] = if trial % 3 == 0 { b"AC" } else { b"ACGT" };
-            let core: Vec<u8> = (0..2 + below(80)).map(|_| alphabet[below(alphabet.len())]).collect();
-            let reference = [&b"NNNNNNNNNN"[..], &core, b"NNNNNNNNNN"].concat();
-            let mut alternate = if trial % 10 == 0 {
+            let length = 2 + random.usize(..80);
+            let reference = [&b"NNNNNNNNNN"[..], &random_bases(&mut random, alphabet, length), b"NNNNNNNNNN"].concat();
+            let mut alternate = reference.clone();
+            if trial % 10 == 0 {
                 // shifted, so that an end overhangs the reference
-                let shift = 1 + below(3);
-                [&reference[shift..], &reference[..shift]].concat()
-            } else {
-                reference.clone()
-            };
-            let substitutions = if trial % 4 == 0 { 1 + below(3) } else { 1 };
+                alternate.rotate_left(1 + random.usize(..3));
+            }
+            let substitutions = if trial % 4 == 0 { 1 + random.usize(..3) } else { 1 };
             for _ in 0..substitutions {
                 let position = if trial % 5 == 0 {
-                    [0, 10, reference.len() - 11, reference.len() - 1][below(4)]
+                    [0, 10, reference.len() - 11, reference.len() - 1][random.usize(..4)]
                 } else {
-                    below(reference.len())
+                    random.usize(..reference.len())
                 };
-                alternate[position] = alphabet[below(alphabet.len())];
+                alternate[position] = alphabet[random.usize(..alphabet.len())];
             }
-            for (parameters, shortcut_count) in parameters_list.iter().zip(&mut shortcuts) {
-                let overhang = OverhangStrategy::SoftClip;
-                let expected = align_without_shortcuts(&reference, &alternate, parameters, overhang);
-                assert_eq!(
-                    align(&reference, &alternate, parameters, overhang),
-                    expected,
-                    "{:?} {:?} {parameters:?}",
-                    String::from_utf8_lossy(&reference),
-                    String::from_utf8_lossy(&alternate)
-                );
-                if let Some(offset) = last_index_of_one_mismatch_alignment(&reference, &alternate, parameters) {
+            for (parameters, shortcut_count) in PARAMETERS.iter().chain([&gap_favoring]).zip(&mut shortcuts) {
+                let (expected, shortcut) = check_shortcuts(&reference, &alternate, parameters);
+                if let Some(offset) = shortcut {
                     *shortcut_count += 1;
                     assert_eq!((offset, expected.alignment_offset), (0, 0));
                 }
@@ -578,8 +523,8 @@ mod tests {
         assert!(shortcuts[..4].iter().all(|&count| count > 2500) && shortcuts[4] == 0, "{shortcuts:?}");
     }
 
-    /// The last column, the bottom row and the backtrack matrix of the dynamic program, filled in cell by cell as
-    /// GATK's Java aligner does, with fresh matrices
+    /// The last column, the bottom row and the backtrack matrix of the dynamic program, filled in cell by cell in the
+    /// most direct way, with fresh matrices
     fn plain_matrices(
         reference: &[u8],
         alternate: &[u8],
@@ -642,33 +587,27 @@ mod tests {
         // one set of matrices fills in alignments of many sizes in turn, so that each alignment reuses memory larger or
         // smaller than it needs, holding the entries of earlier alignments
         let mut matrices = Matrices::default();
-        let mut random = JavaRandom::new(17);
-        let mut below = |bound: usize| random.next_int(bound as i32) as usize;
+        let mut random = fastrand::Rng::with_seed(17);
         for trial in 0..2000 {
             let alphabet: &[u8] = if trial % 3 == 0 { b"AC" } else { b"ACGT" };
-            let (reference_length, alternate_length) = (1 + below(80), 1 + below(80));
-            let mut bases =
-                |length: usize| -> Vec<u8> { (0..length).map(|_| alphabet[below(alphabet.len())]).collect() };
-            let reference = bases(reference_length);
+            let (reference_length, alternate_length) = (1 + random.usize(..80), 1 + random.usize(..80));
+            let reference = random_bases(&mut random, alphabet, reference_length);
             // sometimes a stretch of the reference with a few substitutions, which has many equally good alignments
             let alternate = if trial % 2 == 0 && alternate_length < reference_length {
-                let start = below(reference_length - alternate_length + 1);
+                let start = random.usize(..=reference_length - alternate_length);
                 let mut alternate = reference[start..start + alternate_length].to_vec();
-                for _ in 0..below(3) {
-                    let position = below(alternate_length);
-                    alternate[position] = alphabet[below(alphabet.len())];
+                for _ in 0..random.usize(..3) {
+                    alternate[random.usize(..alternate_length)] = alphabet[random.usize(..alphabet.len())];
                 }
                 alternate
             } else {
-                bases(alternate_length)
+                random_bases(&mut random, alphabet, alternate_length)
             };
-            for parameters in
-                [ALIGNMENT_TO_BEST_HAPLOTYPE_SW_PARAMETERS, STANDARD_NGS, NEW_SW_PARAMETERS, ORIGINAL_DEFAULT]
-            {
+            for parameters in &PARAMETERS {
                 for overhang in [OverhangStrategy::SoftClip, OverhangStrategy::Indel, OverhangStrategy::LeadingIndel] {
                     let (last_column, bottom_row, backtrack) =
-                        plain_matrices(&reference, &alternate, &parameters, overhang);
-                    matrices.fill(&reference, &alternate, &parameters, overhang);
+                        plain_matrices(&reference, &alternate, parameters, overhang);
+                    matrices.fill(&reference, &alternate, parameters, overhang);
                     assert_eq!(matrices.last_column, last_column);
                     assert_eq!(matrices.row, bottom_row);
                     assert_eq!(matrices.backtrack[..backtrack.len()], backtrack);

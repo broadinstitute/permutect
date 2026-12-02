@@ -148,7 +148,7 @@ mod tests {
         snp[7] = b'A';
         let set = result_set(&[(&snp, "20M")]);
         assert!(set.is_variation_present());
-        assert_eq!(set.reference_haplotype(), &set.haplotypes()[0]);
+        assert!(set.haplotypes()[0].is_reference && set.reference_haplotype().bases == reference);
         let events: Vec<Event> = set.variation_events(1).into_iter().collect();
         assert_eq!(events, vec![Event::new(0, 18, b"T".to_vec(), b"A".to_vec())]);
         assert_eq!(set.padded_span_reference(), reference);

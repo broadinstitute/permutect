@@ -144,11 +144,6 @@ pub(crate) fn read_position(read: &Read, call: &VariantCall) -> Option<i32> {
     if call.start < read.start || read.end() < call.start {
         return None;
     }
-    // a read starting with an insertion right after the variant's end is at position zero
-    let first_unclipped = read.cigar.elements().iter().map(|e| e.op).find(|op| !op.is_clipping());
-    if read.start == call.end() + 1 && first_unclipped == Some(CigarOp::I) {
-        return Some(0);
-    }
     let (offset, _) = read.read_index_at(call.start)?;
     let hard_clip = |element: Option<&crate::read::cigar::CigarElement>| {
         element.filter(|e| e.op == CigarOp::H).map_or(0, |e| e.len)
@@ -158,17 +153,12 @@ pub(crate) fn read_position(read: &Read, call: &VariantCall) -> Option<i32> {
     Some(left.min(right) as i32)
 }
 
-/// The median, rounded half up, of a non-empty list
+/// The median of a list of non-negative values, rounded half up, if the list isn't empty
 fn median(values: &[i32]) -> Option<i32> {
-    if values.is_empty() {
-        return None;
-    }
     let mut sorted = values.to_vec();
     sorted.sort_unstable();
     let n = sorted.len();
-    let middle =
-        if n % 2 == 1 { sorted[n / 2] as f64 } else { (sorted[n / 2 - 1] as f64 + sorted[n / 2] as f64) / 2.0 };
-    Some((middle + 0.5).floor() as i32)
+    (n > 0).then(|| (sorted[(n - 1) / 2] + sorted[n / 2] + 1) / 2)
 }
 
 /// For an indel call, the number of repeats of a repeat unit in each allele followed by the reference after the call,

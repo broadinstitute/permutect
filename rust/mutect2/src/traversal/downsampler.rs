@@ -4,7 +4,6 @@
 use std::iter::Fuse;
 
 use crate::read::Read;
-use crate::utils::random::JavaRandom;
 
 /// Reads with mapping quality at most this are suspicious
 const SUSPICIOUS_MAPPING_QUALITY: u8 = 50;
@@ -21,9 +20,7 @@ pub struct MutectDownsampler {
     suspicious_reads: usize,
     reject_stride: bool,
     pending: Vec<Read>,
-    /// the generator of every contig's downsampling, which continues from one contig to the next as GATK's global
-    /// generator does
-    rng: JavaRandom,
+    rng: fastrand::Rng,
 }
 
 impl MutectDownsampler {
@@ -43,7 +40,7 @@ impl MutectDownsampler {
             suspicious_reads: 0,
             reject_stride: false,
             pending: Vec::new(),
-            rng: JavaRandom::default(),
+            rng: fastrand::Rng::with_seed(0),
         }
     }
 
@@ -81,28 +78,12 @@ impl MutectDownsampler {
         if let Some(max_coverage) = self.max_coverage.filter(|&max_coverage| reads.len() > max_coverage) {
             // keep only well-mapped reads, which may then be too few, but not by much in mappable regions
             let well_mapped = reads.into_iter().filter(|read| read.mapping_quality > SUSPICIOUS_MAPPING_QUALITY);
-            reads = reservoir_sample(well_mapped, max_coverage, &mut self.rng);
+            reads = self.rng.choose_multiple(well_mapped, max_coverage);
         }
-        // the reservoir is out of order, and clipping ITR artifacts can move the starts of reads
+        // the sample is out of order, and clipping ITR artifacts can move the starts of reads
         reads.sort_by_key(|read| read.start);
         reads
     }
-}
-
-/// A uniform random sample of at most `size` items of a stream, by Vitter's Algorithm R, in the order of the reservoir
-fn reservoir_sample<T>(items: impl Iterator<Item = T>, size: usize, rng: &mut JavaRandom) -> Vec<T> {
-    let mut reservoir = Vec::with_capacity(size);
-    for (seen, item) in items.enumerate() {
-        if seen < size {
-            reservoir.push(item);
-        } else {
-            let slot = rng.next_int((seen + 1) as i32) as usize;
-            if slot < size {
-                reservoir[slot] = item;
-            }
-        }
-    }
-    reservoir
 }
 
 /// The reads of an iterator over a contig, downsampled
@@ -191,12 +172,5 @@ mod tests {
         reads.extend(reads_at(&[6, 7], 60));
         let kept = downsample(reads, 50, 3, 1);
         assert_eq!(kept.iter().map(|r| r.start).collect::<Vec<_>>(), vec![6, 7]);
-    }
-
-    #[test]
-    fn reservoir_samples_have_the_requested_size() {
-        let mut rng = JavaRandom::default();
-        assert_eq!(reservoir_sample(0..100, 10, &mut rng).len(), 10);
-        assert_eq!(reservoir_sample(0..5, 10, &mut rng), vec![0, 1, 2, 3, 4]);
     }
 }

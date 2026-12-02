@@ -3,7 +3,7 @@
 //! rate from the graph and keeps the chains that, by their multiplicities relative to the alternatives at their ends,
 //! look like real variation, growing a subgraph of good chains from the most convincing ones.
 
-use std::cmp::{Ordering, Reverse};
+use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
 
 use super::graph::{EdgeId, ReadThreadingGraph, VertexId};
@@ -85,26 +85,14 @@ impl AdaptivePruner {
         if chains.is_empty() {
             return Vec::new();
         }
-        // chains sort by their bases to break ties of log odds
-        let mut by_bases: Vec<(Vec<u8>, usize)> = chains
-            .iter()
-            .enumerate()
-            .map(|(index, chain)| (graph.path_bases(chain.first_vertex(graph), &chain.edges), index))
-            .collect();
-        by_bases.sort();
-        let mut rank = vec![0; chains.len()];
-        for (position, (_, index)) in by_bases.into_iter().enumerate() {
-            rank[index] = position;
-        }
-
-        let probable_errors = self.likely_error_chains(chains, graph, self.initial_error_rate, &rank);
+        let probable_errors = self.likely_error_chains(chains, graph, self.initial_error_rate);
         let error_count: u64 = probable_errors
             .iter()
             .map(|&c| graph.edge(*chains[c].edges.last().expect("a chain has edges")).multiplicity as u64)
             .sum();
         let total_bases: u64 = chains.iter().map(|chain| chain.total_multiplicity(graph)).sum();
         let error_rate = error_count as f64 / total_bases as f64;
-        self.likely_error_chains(chains, graph, error_rate, &rank)
+        self.likely_error_chains(chains, graph, error_rate)
             .into_iter()
             .filter(|&c| !chains[c].has_ref_edge(graph))
             .collect()
@@ -114,13 +102,7 @@ impl AdaptivePruner {
     /// chains with good log odds incident to vertices that have more than two incident chains with very good log odds
     /// on both sides.  The subgraph grows along chains with good log odds at the vertices it reaches, stopping once it
     /// has too many variants, that is, chains that leave a vertex that already has one.
-    fn likely_error_chains(
-        &self,
-        chains: &[Chain],
-        graph: &ReadThreadingGraph,
-        error_rate: f64,
-        rank: &[usize],
-    ) -> Vec<usize> {
+    fn likely_error_chains(&self, chains: &[Chain], graph: &ReadThreadingGraph, error_rate: f64) -> Vec<usize> {
         let (log_odds_threshold, seeding_log_odds_threshold) =
             (self.log_odds_threshold, self.seeding_log_odds_threshold);
         let max_unpruned_variants = self.max_unpruned_variants;
@@ -148,24 +130,17 @@ impl AdaptivePruner {
             }
         }
 
-        // chains to add, the highest log odds first, ties going to the lowest bases; a chain may be queued twice, once
-        // from each end.  Queued chains are equal only if they are the same chain with the same log odds, since ranks are
-        // distinct, so the order in which chains are queued doesn't affect the order in which they come out.
+        // chains to add, the highest log odds first; a chain may be queued twice, once from each end
         let mut chains_to_add = BinaryHeap::new();
         let queue_incident = |vertex: VertexId, queue: &mut BinaryHeap<QueuedChain>| {
             for &c in &good_outgoing[vertex] {
-                queue.push(QueuedChain { log_odds: log_odds[c].0, rank: rank[c], chain: c });
+                queue.push(QueuedChain { log_odds: log_odds[c].0, chain: c });
             }
             for &c in &good_incoming[vertex] {
-                queue.push(QueuedChain { log_odds: log_odds[c].1, rank: rank[c], chain: c });
+                queue.push(QueuedChain { log_odds: log_odds[c].1, chain: c });
             }
         };
-        let max_weight_chain = max_weight_chain(chains, graph);
-        chains_to_add.push(QueuedChain {
-            log_odds: f64::INFINITY,
-            rank: rank[max_weight_chain],
-            chain: max_weight_chain,
-        });
+        chains_to_add.push(QueuedChain { log_odds: f64::INFINITY, chain: max_weight_chain(chains, graph) });
         let mut processed_vertices = vec![false; num_vertices];
         for (vertex, &count) in seedable_chain_counts.iter().enumerate() {
             if count > 2 {
@@ -203,17 +178,16 @@ impl AdaptivePruner {
     }
 }
 
-/// A chain waiting to join the good subgraph, with the log odds of the end from which it was reached
+/// A chain waiting to join the good subgraph, with the log odds of the end from which it was reached.  Ties of log odds
+/// go to the earlier chain.
 struct QueuedChain {
     log_odds: f64,
-    /// the chain's position in the order of the chains' bases
-    rank: usize,
     chain: usize,
 }
 
 impl Ord for QueuedChain {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.log_odds.total_cmp(&other.log_odds).then(other.rank.cmp(&self.rank))
+        self.log_odds.total_cmp(&other.log_odds).then(other.chain.cmp(&self.chain))
     }
 }
 
@@ -268,15 +242,10 @@ fn find_chain(graph: &ReadThreadingGraph, start_edge: EdgeId) -> Chain {
     Chain { edges }
 }
 
-/// The chain whose heaviest edge is heaviest, with ties going to longer chains, then to chains whose first vertex has
-/// the greater k-mer, and then to the earlier chain
+/// The chain whose heaviest edge is heaviest
 fn max_weight_chain(chains: &[Chain], graph: &ReadThreadingGraph) -> usize {
-    let key = |chain: &Chain| {
-        let max_multiplicity = chain.edges.iter().map(|&edge| graph.edge(edge).multiplicity).max().unwrap_or(0);
-        (max_multiplicity, chain.edges.len(), graph.sequence(chain.first_vertex(graph)))
-    };
-    // the minimum of the reversed keys is the first of the greatest keys
-    (0..chains.len()).min_by_key(|&c| Reverse(key(&chains[c]))).expect("there are chains")
+    let max_multiplicity = |chain: &Chain| chain.edges.iter().map(|&edge| graph.edge(edge).multiplicity).max();
+    (0..chains.len()).max_by_key(|&c| max_multiplicity(&chains[c])).expect("there are chains")
 }
 
 /// The log odds that a chain is real variation at its left end, versus the other edges leaving its first vertex, and

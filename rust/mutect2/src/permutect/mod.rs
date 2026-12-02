@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Args;
@@ -28,7 +29,6 @@ use crate::likelihoods::allele_likelihoods::AlleleLikelihoods;
 use crate::read::Read;
 use crate::read::fragment::Fragment;
 use crate::utils::math::log10_to_log;
-use crate::utils::random::JavaRandom;
 use crate::variant::VariantCall;
 use featurize::{CONTEXT_LENGTH, ReadVector, assembly_complexity, downsample, featurize_read, reference_context};
 use labels::{
@@ -253,7 +253,7 @@ impl PermutectFeaturizer {
             }
         }
         // a random generator for each call, so that downsampling doesn't depend on the order in which calls are made
-        let mut random = JavaRandom::new(((call.contig as u64) << 40) ^ call.start as u64);
+        let mut random = fastrand::Rng::with_seed(((call.contig as u64) << 40) ^ call.start as u64);
         reads_of_allele
             .into_iter()
             .zip(limits)
@@ -286,14 +286,15 @@ fn alleles_in_truth(call: &VariantCall, truth: Option<&[Variant]>) -> Vec<Option
 struct HaplotypeSupport<'a> {
     haplotypes: &'a [Haplotype],
     support: Vec<i32>,
-    /// the tumor reads, by name, and the index of the best haplotype of each one's fragment
-    best_haplotypes: HashMap<&'a str, Vec<(&'a Read, usize)>>,
+    /// the index of the best haplotype of each tumor read's fragment, by the address of the read, which the calls'
+    /// likelihoods share with the fragments
+    best_haplotypes: HashMap<*const Read, usize>,
 }
 
 impl<'a> HaplotypeSupport<'a> {
     fn new(fragment_likelihoods: &'a AlleleLikelihoods<Fragment, Haplotype>, is_normal: &[bool]) -> Self {
         let mut support = vec![0; fragment_likelihoods.number_of_alleles()];
-        let mut best_haplotypes: HashMap<&str, Vec<(&Read, usize)>> = HashMap::new();
+        let mut best_haplotypes = HashMap::new();
         for best in fragment_likelihoods.best_alleles() {
             let Some(haplotype) = best.allele else {
                 continue;
@@ -301,7 +302,7 @@ impl<'a> HaplotypeSupport<'a> {
             support[haplotype] += 1;
             if !is_normal[best.sample] {
                 for read in &fragment_likelihoods.evidence(best.sample)[best.evidence].reads {
-                    best_haplotypes.entry(read.name.as_str()).or_default().push((read, haplotype));
+                    best_haplotypes.insert(Arc::as_ptr(read), haplotype);
                 }
             }
         }
@@ -310,8 +311,7 @@ impl<'a> HaplotypeSupport<'a> {
 
     /// The bases of the best haplotype of a tumor read's fragment, if the read is in a fragment
     fn best_haplotype(&self, read: &Read) -> Option<&'a [u8]> {
-        let reads = self.best_haplotypes.get(read.name.as_str())?;
-        let &(_, haplotype) = reads.iter().find(|(other, _)| *other == read)?;
+        let &haplotype = self.best_haplotypes.get(&std::ptr::from_ref(read))?;
         Some(&self.haplotypes[haplotype].bases)
     }
 }
@@ -385,7 +385,7 @@ pub struct PermutectWriter {
 struct TrainingDataset {
     file: BufWriter<File>,
     balance: TrainingBalance,
-    random: JavaRandom,
+    random: fastrand::Rng,
 }
 
 impl PermutectWriter {
@@ -403,7 +403,7 @@ impl PermutectWriter {
             training: training.map(|file| TrainingDataset {
                 file,
                 balance: TrainingBalance::new(args.permutect_non_artifact_ratio),
-                random: JavaRandom::default(),
+                random: fastrand::Rng::with_seed(0),
             }),
             test,
             max_alt_count: args.permutect_alt_downsample,
@@ -482,11 +482,9 @@ mod tests {
 
     #[test]
     fn arguments() {
+        // without datasets there's nothing to featurize
         let defaults = args(&[]).validate().unwrap();
         assert!(PermutectFeaturizer::new(&defaults.permutect, vec![false]).is_none());
-        assert_eq!(defaults.permutect.permutect_ref_downsample, 10);
-        assert_eq!(defaults.permutect.permutect_alt_downsample, 20);
-        assert_eq!(defaults.permutect.permutect_non_artifact_ratio, 1);
         assert!(!defaults.activity.genotype_germline_sites && !defaults.activity.genotype_pon_sites);
 
         // training data implies genotyping germline and panel of normals sites, but test data doesn't
@@ -494,12 +492,10 @@ mod tests {
         let training = training.validate().unwrap();
         assert!(training.activity.genotype_germline_sites && training.activity.genotype_pon_sites);
         assert_eq!(training.activity.genotype_germline_sites_fraction, 1.0);
-        let test = args(&["--permutect-test-dataset", "test.txt", "--permutect-test-truth", "truth.vcf"]);
-        let test = test.validate().unwrap();
+        let test = args(&["--permutect-test-dataset", "test.txt"]).validate().unwrap();
         assert!(!test.activity.genotype_germline_sites && !test.activity.genotype_pon_sites);
-        assert_eq!(test.permutect.permutect_test_truth, Some(PathBuf::from("truth.vcf")));
 
-        // GATK's other dataset modes aren't supported
+        // the only dataset mode is ILLUMINA
         let required = ["mutect2", "-I", "tumor.bam", "-R", "reference.fasta", "-O", "calls.vcf"];
         assert!(Mutect2Args::try_parse_from(required.iter().chain(&["--permutect-dataset-mode", "ULTIMA"])).is_err());
     }

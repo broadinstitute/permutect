@@ -237,12 +237,9 @@ impl ReadThreadingGraph<'_> {
         keep.then_some(path)
     }
 
-    /// The edge with the greatest multiplicity, the first of them if there are ties
+    /// The edge with the greatest multiplicity
     fn heaviest_edge(&self, edges: &[EdgeId]) -> Option<EdgeId> {
-        edges
-            .iter()
-            .copied()
-            .reduce(|best, edge| if self.edge(edge).multiplicity > self.edge(best).multiplicity { edge } else { best })
+        edges.iter().copied().max_by_key(|&edge| self.edge(edge).multiplicity)
     }
 
     /// The path from a vertex along the reference to the reference sink.  If the vertex isn't on the reference path, the

@@ -1,9 +1,8 @@
 # mutect2
 
 A Rust port of GATK Mutect2, as of GATK's `db_6d_replace_locus_iterator` branch, with linked de Bruijn graph assembly as
-its only assembler.  It makes the same calls as GATK Mutect2 and writes the outputs Permutect's pipeline uses: the VCF and
-its stats, F1R2 counts, pileup summaries, and Permutect training and test datasets with their contigs and read-groups
-tables.
+its only assembler.  It makes Mutect2's calls and writes the outputs Permutect's pipeline uses: the VCF and its stats,
+F1R2 counts, pileup summaries, and Permutect training and test datasets with their contigs and read-groups tables.
 
 ## Building and testing
 
@@ -68,6 +67,10 @@ and microbial modes, and Permutect's ULTIMA dataset mode.
 
 ## Differences from GATK
 
-The port doesn't aim to reproduce GATK's output exactly.  Where GATK's results depend on hash iteration order or unseeded
-randomness, the port is deterministic, which can break ties differently.  Permutect datasets number read groups in the
-order of the inputs, where GATK uses the order of htsjdk's merged header.
+The port has GATK Mutect2's model but not its arbitrary choices, so its output differs from GATK's in details.  Random
+choices, such as which reads are downsampled, which reads go into Permutect datasets and which germline regions are
+kept, come from generators with fixed seeds; ties, as between equally good assembly paths, pruning chains or alleles,
+go whichever way is simplest; reads of several files merge by their starts; and numbers are written as Rust writes them.
+The output is deterministic and doesn't depend on the number of threads.  DRAGstr counts the copies of a repeat at the
+start of a read in full, where DRAGEN and GATK count one fewer.  Permutect datasets number read groups in the order of
+the inputs, where GATK uses the order of htsjdk's merged header.

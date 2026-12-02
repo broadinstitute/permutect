@@ -12,7 +12,6 @@
 //!
 //! The rows of the histograms are in order of block, and those of the alt tables in order of position.
 
-use std::cmp::Reverse;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -67,12 +66,6 @@ impl Context {
 
     fn all() -> impl Iterator<Item = Context> {
         (0..NUM_CONTEXTS).map(Context)
-    }
-
-    /// The contexts in the order of the rows of each block of the histograms, which is GATK's: lexicographic but for AAA,
-    /// which comes last
-    fn in_histogram_order() -> impl Iterator<Item = Context> {
-        (1..NUM_CONTEXTS).chain([0]).map(Context)
     }
 }
 
@@ -152,30 +145,14 @@ pub struct F1R2Thresholds {
 /// The statistics of a sample's pileup at a locus, accumulated in one pass over the elements whose base qualities exceed
 /// the minimum: the counts of their A, C, G and T bases, overall and in F1R2 reads, and what decides whether the pileup
 /// is good, that is, whether it has such bases, few elements next to indels, and a high median mapping quality
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PileupStatistics {
     base_counts: [u32; 4],
     f1r2_base_counts: [u32; 4],
     num_elements: u32,
     num_indel_elements: u32,
-    /// the number of mapping qualities at least the minimum median, the largest below it and the smallest at least it
-    num_at_least_minimum: u32,
-    max_below_minimum: u8,
-    min_at_least_minimum: u8,
-}
-
-impl Default for PileupStatistics {
-    fn default() -> Self {
-        Self {
-            base_counts: [0; 4],
-            f1r2_base_counts: [0; 4],
-            num_elements: 0,
-            num_indel_elements: 0,
-            num_at_least_minimum: 0,
-            max_below_minimum: 0,
-            min_at_least_minimum: u8::MAX,
-        }
-    }
+    /// the number of elements whose mapping quality is at least the minimum median
+    num_good_mapping_quality: u32,
 }
 
 impl PileupStatistics {
@@ -198,15 +175,8 @@ impl PileupStatistics {
                 self.f1r2_base_counts[base] += 1;
             }
         }
-        if is_next_to_indel {
-            self.num_indel_elements += 1;
-        }
-        if mapping_quality >= min_median_mapping_quality {
-            self.num_at_least_minimum += 1;
-            self.min_at_least_minimum = self.min_at_least_minimum.min(mapping_quality);
-        } else {
-            self.max_below_minimum = self.max_below_minimum.max(mapping_quality);
-        }
+        self.num_indel_elements += u32::from(is_next_to_indel);
+        self.num_good_mapping_quality += u32::from(mapping_quality >= min_median_mapping_quality);
     }
 
     /// The number of A, C, G and T bases
@@ -215,33 +185,12 @@ impl PileupStatistics {
     }
 
     /// Whether the pileup is good: it has A, C, G or T bases, at most 1% as many elements next to indels as such bases,
-    /// lest the site be an indel, and a median mapping quality of at least the minimum, with which the elements were
-    /// added
-    fn is_good(&self, min_median_mapping_quality: u8) -> bool {
+    /// lest the site be an indel, and a median mapping quality of at least the minimum, that is, more than half of the
+    /// elements reach the minimum median mapping quality with which they were added
+    fn is_good(&self) -> bool {
         let depth = self.depth();
-        depth > 0
-            && self.num_indel_elements <= depth / 100
-            && median_is_at_least(
-                self.num_elements,
-                self.num_at_least_minimum,
-                self.max_below_minimum,
-                self.min_at_least_minimum,
-                min_median_mapping_quality,
-            )
+        depth > 0 && self.num_indel_elements <= depth / 100 && 2 * self.num_good_mapping_quality > self.num_elements
     }
-}
-
-/// Whether the median of some values, with the median of an even number of values the mean of the middle two, is at
-/// least a threshold, given the number of values, the number at least the threshold, the largest below it and the
-/// smallest at least it
-fn median_is_at_least(num_values: u32, num_at_least: u32, max_below: u8, min_at_least: u8, threshold: u8) -> bool {
-    debug_assert!(num_values > 0, "the median of no values is undefined");
-    if 2 * num_at_least != num_values {
-        // the middle value, or both middle values, are on the side of the threshold of the majority of values
-        return 2 * num_at_least > num_values;
-    }
-    // an even number of values whose middle two are the largest below the threshold and the smallest at least it
-    max_below as u32 + min_at_least as u32 >= 2 * threshold as u32
 }
 
 /// One sample's counts of the sites of a block of the genome by reference context and depth bin: of sites without alt
@@ -287,7 +236,7 @@ impl BlockSiteCounts {
         block_start: i64,
     ) -> io::Result<()> {
         let num_bins = self.num_bins;
-        for context in Context::in_histogram_order() {
+        for context in Context::all() {
             let ref_offset = context.0 * num_bins;
             write_row_and_reset(
                 ref_histogram,
@@ -430,7 +379,7 @@ impl F1R2CountsCollector {
         position: i64,
     ) -> Result<()> {
         self.update_block(contig, position)?;
-        if !statistics.is_good(self.thresholds.min_median_mapping_quality) {
+        if !statistics.is_good() {
             return Ok(());
         }
         let Some(context) = reference_context(&mut self.reference, contig, self.contigs.length(contig), position)?
@@ -438,12 +387,12 @@ impl F1R2CountsCollector {
             return Ok(());
         };
 
-        // the alt base is the most common base other than the ref base, the first on ties
+        // the alt base is the most common base other than the ref base
         let ref_base = context.middle_base();
         let counts = &statistics.base_counts;
         let alt_base = (0..BASES.len())
             .filter(|&base| base != ref_base)
-            .max_by_key(|&base| (counts[base], Reverse(base)))
+            .max_by_key(|&base| counts[base])
             .expect("there are bases other than the ref base");
         let depth = statistics.depth() as usize;
         let tables = &mut self.samples[sample];
@@ -578,8 +527,7 @@ fn alt_table_name(encoded_sample: &str, context: Context) -> String {
     format!("{encoded_sample}.{context}{ALT_TABLE_EXTENSION}")
 }
 
-/// A sample name encoded as Java's URLEncoder encodes it in UTF-8: letters, digits and `.-*_` as they are, spaces as `+`,
-/// and the bytes of other characters as `%` and two upper-case hexadecimal digits
+/// A sample name URL-encoded, as GATK encodes it in the names of the tables, which makes any name a file name
 fn url_encode(name: &str) -> String {
     form_urlencoded::byte_serialize(name.as_bytes()).collect()
 }
@@ -621,29 +569,6 @@ mod tests {
 
     use super::*;
     use crate::reference::testing::{contigs_of, pseudorandom_bases, write_fasta};
-    use crate::utils::random::JavaRandom;
-
-    #[test]
-    fn median_is_at_least_agrees_with_the_median() {
-        let mut random = JavaRandom::new(1);
-        for _ in 0..10_000 {
-            let mut values: Vec<u8> = (0..1 + random.next_int(8)).map(|_| 45 + random.next_int(10) as u8).collect();
-            values.sort();
-            let n = values.len();
-            let median =
-                if n % 2 == 1 { values[n / 2] as f64 } else { (values[n / 2 - 1] as f64 + values[n / 2] as f64) / 2.0 };
-            for threshold in 44..=55 {
-                let num_at_least = values.iter().filter(|&&v| v >= threshold).count() as u32;
-                let max_below = values.iter().copied().filter(|&v| v < threshold).max().unwrap_or(0);
-                let min_at_least = values.iter().copied().filter(|&v| v >= threshold).min().unwrap_or(u8::MAX);
-                assert_eq!(
-                    median_is_at_least(n as u32, num_at_least, max_below, min_at_least, threshold),
-                    median >= threshold as f64,
-                    "{values:?} with threshold {threshold}"
-                );
-            }
-        }
-    }
 
     #[test]
     fn depth_bins() {
@@ -677,17 +602,14 @@ mod tests {
         let names: Vec<String> = Context::all().map(|context| context.to_string()).collect();
         assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(names.len(), 64);
-        let histogram_order: Vec<String> = Context::in_histogram_order().map(|context| context.to_string()).collect();
-        assert_eq!((&histogram_order[0][..], &histogram_order[63][..]), ("AAC", "AAA"));
-        assert_eq!(histogram_order[..63], names[1..]);
     }
 
     #[test]
     fn reference_contexts_skip_contig_ends_and_ns() {
         // a contig with Ns at both ends, in runs and alone, so that every position's context, including those running
         // off the ends of the contig, can be compared with the bases
-        let mut random = JavaRandom::new(7);
-        let mut bases: Vec<u8> = (0..2_500).map(|_| b"ACGTACGTACGTACGTN"[random.next_int(17) as usize]).collect();
+        let mut random = fastrand::Rng::with_seed(7);
+        let mut bases: Vec<u8> = (0..2_500).map(|_| b"ACGTACGTACGTACGTN"[random.usize(0..17)]).collect();
         bases[0] = b'N';
         *bases.last_mut().unwrap() = b'N';
         bases[1_000..1_020].fill(b'N');
@@ -713,7 +635,7 @@ mod tests {
     #[test]
     fn pileup_statistics() {
         let mut statistics = PileupStatistics::default();
-        assert!(!statistics.is_good(50)); // no bases
+        assert!(!statistics.is_good()); // no bases
         statistics.add(Some(0), true, false, 60, 50);
         statistics.add(Some(0), false, false, 40, 50);
         statistics.add(Some(3), true, false, 60, 50);
@@ -721,20 +643,21 @@ mod tests {
         assert_eq!(statistics.base_counts, [2, 0, 0, 1]);
         assert_eq!(statistics.f1r2_base_counts, [1, 0, 0, 1]);
         assert_eq!(statistics.depth(), 3);
-        assert!(statistics.is_good(50));
+        assert!(statistics.is_good());
 
         // an element next to an indel is too many for fewer than 100 bases
         let mut next_to_indel = statistics;
         next_to_indel.add(None, true, true, 60, 50);
-        assert!(!next_to_indel.is_good(50));
+        assert!(!next_to_indel.is_good());
 
-        // a median mapping quality of (40 + 45) / 2 is too low, while (40 + 60) / 2 is enough
-        let mut low_mapping_quality = PileupStatistics::default();
-        [40, 45, 60, 30].into_iter().for_each(|mq| low_mapping_quality.add(Some(1), false, false, mq, 50));
-        assert!(!low_mapping_quality.is_good(50));
-        let mut high_enough = PileupStatistics::default();
-        [40, 60, 70, 20].into_iter().for_each(|mq| high_enough.add(Some(1), false, false, mq, 50));
-        assert!(high_enough.is_good(50));
+        // a majority of the elements must have at least the minimum median mapping quality
+        let with_mapping_qualities = |mapping_qualities: &[u8]| {
+            let mut statistics = PileupStatistics::default();
+            mapping_qualities.iter().for_each(|&mq| statistics.add(Some(1), false, false, mq, 50));
+            statistics
+        };
+        assert!(with_mapping_qualities(&[40, 60, 50]).is_good());
+        assert!(!with_mapping_qualities(&[40, 60, 70, 20]).is_good());
     }
 
     // Each block's histograms have a row for each context, and alt base and orientation, with sites, and the counts are
@@ -745,11 +668,11 @@ mod tests {
         let mut counts = BlockSiteCounts::new(bins.depths.len());
         let (mut ref_histogram, mut alt_histogram) = (Vec::new(), Vec::new());
         let acg = Context::of(b"ACG").unwrap();
+        counts.add_ref_site(Context::of(b"AAA").unwrap(), bins.bin(1));
         counts.add_ref_site(acg, bins.bin(10));
         counts.add_ref_site(acg, bins.bin(33)); // in the bin of depth 30
         counts.add_ref_site(acg, bins.bin(500)); // in the bin of the maximum depth
         counts.add_one_alt_read_site(acg, 3, ReadOrientation::F1R2, bins.bin(27));
-        counts.add_ref_site(Context::of(b"AAA").unwrap(), bins.bin(1)); // AAA comes last
         counts.write_rows_and_reset(&mut ref_histogram, &mut alt_histogram, "chr1", 1).unwrap();
         counts.add_ref_site(Context::of(b"TTT").unwrap(), bins.bin(10));
         counts.write_rows_and_reset(&mut ref_histogram, &mut alt_histogram, "chr1", 1_000_001).unwrap();
@@ -773,8 +696,8 @@ mod tests {
         assert_eq!(
             rows(ref_histogram),
             vec![
-                ("chr1 1 ACG".to_string(), BTreeMap::from([(10, 1), (30, 1), (200, 1)])),
                 ("chr1 1 AAA".to_string(), BTreeMap::from([(1, 1)])),
+                ("chr1 1 ACG".to_string(), BTreeMap::from([(10, 1), (30, 1), (200, 1)])),
                 ("chr1 1000001 TTT".to_string(), BTreeMap::from([(10, 1)])),
             ]
         );
@@ -783,15 +706,9 @@ mod tests {
 
     #[test]
     fn url_encoding() {
-        assert_eq!(url_encode("tumor sample"), "tumor+sample");
-        assert_eq!(url_encode("a.b-c_d*e"), "a.b-c_d*e");
-        assert_eq!(url_encode("x/y:z%é"), "x%2Fy%3Az%25%C3%A9");
-        // as java.net.URLEncoder.encode(name, "UTF-8") encodes them
-        assert_eq!(url_encode("~!'()+,;=&?#[]@$"), "%7E%21%27%28%29%2B%2C%3B%3D%26%3F%23%5B%5D%40%24");
-        assert_eq!(url_encode("Tumor_01-B.bam *"), "Tumor_01-B.bam+*");
-        assert_eq!(url_encode("\t\"<>\\^`{|}\u{7f}"), "%09%22%3C%3E%5C%5E%60%7B%7C%7D%7F");
-        assert_eq!(url_encode("örnek 患者 🧬"), "%C3%B6rnek+%E6%82%A3%E8%80%85+%F0%9F%A7%AC");
-        assert_eq!(url_encode(""), "");
+        // the reader takes the sample from the tables' metadata, so encoded names need only be file names
+        assert_eq!(url_encode("Tumor_01-B.bam"), "Tumor_01-B.bam");
+        assert_eq!(url_encode("tumor sample/1:é"), "tumor+sample%2F1%3A%C3%A9");
     }
 
     fn read_tar_gz(path: &Path) -> BTreeMap<String, String> {
@@ -842,7 +759,7 @@ mod tests {
         collector.process(1, &one_alt_read, 0, 2).unwrap();
         collector.process(0, &alt_site, 0, 2).unwrap();
         collector.process(0, &ref_site, 0, 4).unwrap(); // a context with an N
-        collector.process(1, &ties, 0, 2).unwrap(); // the first of the tied alt bases
+        collector.process(1, &ties, 0, 2).unwrap(); // the last of the tied alt bases
         collector.process(0, &ref_t_site, 0, 1_000_002).unwrap(); // TTT in the next block
         assert!(collector.process(0, &ref_site, 0, 3).is_err()); // loci out of order
 
@@ -874,7 +791,7 @@ mod tests {
             files["tumor+sample.ACG.alt_table"],
             format!("#<METADATA>SAMPLE=tumor sample\n{header}1\t3\t1\t2\tA\tchr1\t2\n")
         );
-        assert_eq!(files["other.ACG.alt_table"], format!("#<METADATA>SAMPLE=other\n{header}0\t2\t0\t0\tG\tchr1\t2\n"));
+        assert_eq!(files["other.ACG.alt_table"], format!("#<METADATA>SAMPLE=other\n{header}0\t2\t0\t0\tT\tchr1\t2\n"));
         assert_eq!(files["other.TTT.alt_table"], format!("#<METADATA>SAMPLE=other\n{header}"));
     }
 

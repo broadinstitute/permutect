@@ -193,7 +193,8 @@ fn load_in_memory(path: &Path, contigs: &Contigs) -> Result<Storage> {
 }
 
 /// The double of the shortest decimal that reads as a float.  htslib reads VCF floats as floats, and this recovers the
-/// double of the VCF's text, as GATK reads it, unless the text has more than about seven significant digits.
+/// double of the VCF's text, unless the text has more than about seven significant digits, so that thresholds apply to
+/// the frequencies as written and the pileup summaries repeat them as written.
 fn float_as_its_decimal(value: f32) -> f64 {
     value.to_string().parse().expect("a float's decimal is a double")
 }

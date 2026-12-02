@@ -3,10 +3,9 @@
 //! says reads took, or, if no tree has enough evidence, every edge, scored by the edges' multiplicities.  A path that
 //! reaches the reference sink with no tree saying to go on becomes a haplotype.  Once no paths are left, edges at forks
 //! that no haplotype took are recovered by grafting them onto the best haplotype through their fork.
-//!
-//! The order in which paths of equal score come out of the queue matters, so the queue reproduces GATK's binary heap.
 
 use std::cmp::Ordering;
+use std::collections::{BinaryHeap, VecDeque};
 
 use super::graph::{EdgeId, ReadThreadingGraph, VertexId};
 use super::junction_trees::{JunctionTrees, NodeId};
@@ -137,7 +136,7 @@ impl Path {
 
     /// The paths that continue this one through a chain and then a fork's outgoing edges: those that its trees' reads
     /// took, from the oldest tree on until one has enough evidence, or, if none has, also the other edges, scored by
-    /// their multiplicities.  An edge that only the reference supports is taken only if it is the fork's only option.
+    /// their multiplicities, except those that only the reference supports.
     fn next_paths(
         &mut self,
         graph: &ReadThreadingGraph,
@@ -166,11 +165,8 @@ impl Path {
         let total_multiplicity: u32 = out_edges.iter().map(|&edge| graph.edge(edge).multiplicity).sum();
         for &edge in out_edges {
             let multiplicity = graph.edge(edge).multiplicity;
-            if taken_by_trees.contains(&edge) || total_multiplicity == 0 || multiplicity == 0 {
-                continue;
-            }
             let only_reference_support = graph.edge(edge).is_ref && multiplicity == 1;
-            if only_reference_support && !(taken_by_trees.is_empty() && out_edges.len() < 2) {
+            if taken_by_trees.contains(&edge) || multiplicity == 0 || only_reference_support {
                 continue;
             }
             let evidence =
@@ -187,122 +183,48 @@ impl Path {
     }
 }
 
-/// A priority queue that breaks ties as java.util.PriorityQueue does, which matters because GATK's results depend on the
-/// order in which paths of equal score come out
-struct JavaPriorityQueue<T> {
-    heap: Vec<T>,
-    compare: fn(&T, &T) -> Ordering,
-}
+/// A path in the search queue, which yields the path with the best score first
+struct ByScore(Path);
 
-impl<T> JavaPriorityQueue<T> {
-    fn new(compare: fn(&T, &T) -> Ordering) -> Self {
-        Self { heap: Vec::new(), compare }
-    }
-
-    fn len(&self) -> usize {
-        self.heap.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.heap.is_empty()
-    }
-
-    fn push(&mut self, item: T) {
-        self.heap.push(item);
-        let mut k = self.heap.len() - 1;
-        while k > 0 {
-            let parent = (k - 1) / 2;
-            if (self.compare)(&self.heap[k], &self.heap[parent]) != Ordering::Less {
-                break;
-            }
-            self.heap.swap(k, parent);
-            k = parent;
-        }
-    }
-
-    fn pop(&mut self) -> Option<T> {
-        if self.heap.is_empty() {
-            return None;
-        }
-        let result = self.heap.swap_remove(0);
-        let n = self.heap.len();
-        let mut k = 0;
-        while k < n / 2 {
-            let mut child = 2 * k + 1;
-            let right = child + 1;
-            if right < n && (self.compare)(&self.heap[child], &self.heap[right]) == Ordering::Greater {
-                child = right;
-            }
-            if (self.compare)(&self.heap[k], &self.heap[child]) != Ordering::Greater {
-                break;
-            }
-            self.heap.swap(k, child);
-            k = child;
-        }
-        Some(result)
+impl Ord for ByScore {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.score.total_cmp(&other.0.score)
     }
 }
 
-/// The edges leaving forks, which haplotypes should cover, in the order GATK's search from the reference source finds
-/// them.  That search's queue gives every edge the same priority, so it takes the first queued edge and moves the last
-/// one to the front.  Edges that only the reference supports are left out.
-struct PivotalEdges {
-    edges: Vec<EdgeId>,
-    pending: Vec<bool>,
-    num_pending: usize,
-    next: usize,
+impl PartialOrd for ByScore {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
-impl PivotalEdges {
-    fn new(graph: &ReadThreadingGraph, source: VertexId) -> Self {
-        let mut visited = vec![false; graph.edge_capacity()];
-        let mut pending = vec![false; graph.edge_capacity()];
-        let mut edges = Vec::new();
-        let mut queue: Vec<EdgeId> = graph.out_edges(source).to_vec();
-        while !queue.is_empty() {
-            let edge = queue.swap_remove(0);
-            let out_edges = graph.out_edges(graph.edge(edge).target);
-            if out_edges.len() > 1 {
-                for &out_edge in out_edges {
-                    let only_reference_support = graph.edge(out_edge).is_ref && graph.edge(out_edge).multiplicity == 1;
-                    if !only_reference_support && !visited[out_edge] && !pending[out_edge] {
-                        pending[out_edge] = true;
-                        edges.push(out_edge);
-                    }
-                }
-            }
-            for &out_edge in out_edges {
-                if !visited[out_edge] {
-                    visited[out_edge] = true;
-                    queue.push(out_edge);
+impl PartialEq for ByScore {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for ByScore {}
+
+/// The edges leaving forks, which haplotypes should cover, in breadth-first order from the reference source.  Edges
+/// that only the reference supports are left out.
+fn pivotal_edges(graph: &ReadThreadingGraph, source: VertexId) -> VecDeque<EdgeId> {
+    let mut queued = vec![false; graph.edge_capacity()];
+    let mut queue: VecDeque<EdgeId> = graph.out_edges(source).iter().copied().collect();
+    let mut pivotal_edges = VecDeque::new();
+    while let Some(edge) = queue.pop_front() {
+        let out_edges = graph.out_edges(graph.edge(edge).target);
+        for &out_edge in out_edges {
+            if !std::mem::replace(&mut queued[out_edge], true) {
+                queue.push_back(out_edge);
+                let only_reference_support = graph.edge(out_edge).is_ref && graph.edge(out_edge).multiplicity == 1;
+                if out_edges.len() > 1 && !only_reference_support {
+                    pivotal_edges.push_back(out_edge);
                 }
             }
         }
-        Self { num_pending: edges.len(), edges, pending, next: 0 }
     }
-
-    fn is_empty(&self) -> bool {
-        self.num_pending == 0
-    }
-
-    fn remove(&mut self, edge: EdgeId) {
-        if self.pending[edge] {
-            self.pending[edge] = false;
-            self.num_pending -= 1;
-        }
-    }
-
-    fn pop_first(&mut self) -> Option<EdgeId> {
-        while self.next < self.edges.len() {
-            let edge = self.edges[self.next];
-            self.next += 1;
-            if self.pending[edge] {
-                self.remove(edge);
-                return Some(edge);
-            }
-        }
-        None
-    }
+    pivotal_edges
 }
 
 /// Find up to `max_haplotypes` haplotypes from the reference source to the reference sink, in the order found
@@ -314,20 +236,25 @@ pub fn find_best_haplotypes(
     let (Some(source), Some(sink)) = (graph.reference_source(), graph.reference_sink()) else {
         return Vec::new();
     };
-    let mut unvisited_pivotal_edges = PivotalEdges::new(graph, source);
+    let mut pivotal_edges = pivotal_edges(graph, source);
+    // whether a haplotype has taken each edge, indexed by edge
+    let mut covered = vec![false; graph.edge_capacity()];
     let mut results: Vec<Path> = Vec::new();
-    let mut queue = JavaPriorityQueue::new(|a: &Path, b: &Path| b.score.total_cmp(&a.score));
-    queue.push(Path::new(source));
+    let mut queue = BinaryHeap::from([ByScore(Path::new(source))]);
     // the chain of edges from each vertex to the next fork, junction tree or sink, indexed by vertex, once needed
     let mut chains: Vec<Option<Vec<EdgeId>>> = vec![None; graph.vertex_capacity()];
 
-    while results.len() < max_haplotypes && (!queue.is_empty() || !unvisited_pivotal_edges.is_empty()) {
+    while results.len() < max_haplotypes {
         let max_paths = if results.is_empty() { MAX_PATHS_WITHOUT_RESULT } else { MAX_PATHS };
         if queue.len() > max_paths {
             break;
         }
-        let Some(mut path) = queue.pop() else {
-            enqueue_next_pivotal_edge(graph, trees, &mut unvisited_pivotal_edges, &results, &mut queue);
+        let Some(ByScore(mut path)) = queue.pop() else {
+            // once no paths are left, go on from the next pivotal edge that no haplotype has taken
+            let Some(edge) = std::iter::from_fn(|| pivotal_edges.pop_front()).find(|&edge| !covered[edge]) else {
+                break;
+            };
+            queue.extend(path_through_pivotal_edge(graph, trees, edge, &results).map(ByScore));
             continue;
         };
         if path.decisions_without_junction_tree_evidence > MAX_DECISIONS_WITHOUT_JUNCTION_TREE_EVIDENCE {
@@ -349,7 +276,7 @@ pub fn find_best_haplotypes(
             assert_eq!(haplotype.first_vertex, source, "a haplotype must start at the reference source");
             results.push(haplotype);
             for &edge in &path.edges {
-                unvisited_pivotal_edges.remove(edge);
+                covered[edge] = true;
             }
         }
 
@@ -358,13 +285,13 @@ pub fn find_best_haplotypes(
                 let follows_evidence =
                     next.has_junction_tree_evidence() || next.decisions_without_junction_tree_evidence == 0;
                 if follows_evidence || next.visits(graph, next.last_vertex) <= MAX_REPETITIONS_OF_A_KMER {
-                    queue.push(next);
+                    queue.push(ByScore(next));
                 }
             }
         } else if let &[edge] = out_edges
             && (path.has_junction_tree_evidence() || path.visits(graph, vertex) <= MAX_REPETITIONS_OF_A_KMER)
         {
-            queue.push(path.extend(graph, chain.iter().copied().chain([edge]), 0.0));
+            queue.push(ByScore(path.extend(graph, chain.iter().copied().chain([edge]), 0.0)));
         }
     }
 
@@ -390,29 +317,17 @@ fn chain_from(graph: &ReadThreadingGraph, trees: &JunctionTrees, start: VertexId
     chain
 }
 
-/// Queue a path that covers the next unvisited pivotal edge: the best haplotype through the edge's fork, up to its last
-/// visit to the fork, and then the edge.  The new path has already used the trees along the haplotype.
-fn enqueue_next_pivotal_edge(
+/// A path that covers a pivotal edge: the best haplotype through the edge's fork, up to its last visit to the fork, and
+/// then the edge.  The new path has already used the trees along the haplotype.
+fn path_through_pivotal_edge(
     graph: &ReadThreadingGraph,
     trees: &JunctionTrees,
-    unvisited_pivotal_edges: &mut PivotalEdges,
+    pivotal_edge: EdgeId,
     results: &[Path],
-    queue: &mut JavaPriorityQueue<Path>,
-) {
-    let Some(pivotal_edge) = unvisited_pivotal_edges.pop_first() else {
-        return;
-    };
+) -> Option<Path> {
     let fork = graph.edge(pivotal_edge).source;
-    let Some(best) = results
-        .iter()
-        .filter(|path| path.visits(graph, fork) > 0)
-        .reduce(|best, path| if path.score > best.score { path } else { best })
-    else {
-        return;
-    };
-    let Some(last_visit) = best.edges.iter().rposition(|&edge| graph.edge(edge).target == fork) else {
-        return;
-    };
+    let best = results.iter().filter(|path| path.visits(graph, fork) > 0).max_by(|a, b| a.score.total_cmp(&b.score))?;
+    let last_visit = best.edges.iter().rposition(|&edge| graph.edge(edge).target == fork)?;
     let mut edges = best.edges[..=last_visit].to_vec();
     edges.push(pivotal_edge);
     let mut path = Path::new(best.first_vertex).extend(graph, edges.iter().copied(), best.score);
@@ -423,7 +338,7 @@ fn enqueue_next_pivotal_edge(
             path.visited_trees.push(root);
         }
     }
-    queue.push(path);
+    Some(path)
 }
 
 #[cfg(test)]
@@ -486,22 +401,5 @@ mod tests {
         sorted.sort();
         sorted.dedup();
         assert_eq!(sorted.len(), 4);
-    }
-
-    #[test]
-    fn java_priority_queue_order() {
-        // with every priority equal, polling takes the root and moves the last element to the front
-        let mut queue = JavaPriorityQueue::new(|_: &u32, _: &u32| Ordering::Equal);
-        for item in [1, 2, 3, 4] {
-            queue.push(item);
-        }
-        let order: Vec<u32> = std::iter::from_fn(|| queue.pop()).collect();
-        assert_eq!(order, vec![1, 4, 3, 2]);
-        let mut queue = JavaPriorityQueue::new(|a: &u32, b: &u32| a.cmp(b));
-        for item in [5, 3, 8, 1, 9, 2] {
-            queue.push(item);
-        }
-        let order: Vec<u32> = std::iter::from_fn(|| queue.pop()).collect();
-        assert_eq!(order, vec![1, 2, 3, 5, 8, 9]);
     }
 }

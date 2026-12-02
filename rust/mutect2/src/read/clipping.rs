@@ -1,6 +1,6 @@
-//! Clipping reads, as GATK's ReadClipper does it.  Each function takes a read and returns the clipped read, or `None` if
-//! no bases remain.  Hard clipping removes bases and replaces their CIGAR elements with hard clips, so that the unclipped
-//! start and end of the read are unchanged.
+//! Clipping reads.  Each function takes a read and returns the clipped read, or `None` if no bases remain.  Hard
+//! clipping removes bases and replaces their CIGAR elements with hard clips, so that the unclipped start and end of the
+//! read are unchanged.
 
 use super::Read;
 use super::cigar::{Cigar, CigarBuilder, CigarOp};
@@ -86,8 +86,7 @@ pub fn hard_clip_to_region(read: Read, start: i64, end: i64) -> Option<Read> {
 
 /// Turn a read's soft clips into aligned bases.  Bases that would then precede the start of the contig are hard clipped.
 pub fn revert_soft_clipped_bases(mut read: Read) -> Option<Read> {
-    let clipped_at_an_end = matches!((read.cigar.first(), read.cigar.last()), (Some(first), Some(last)) if first.op.is_clipping() || last.op.is_clipping());
-    if !clipped_at_an_end {
+    if !read.cigar.contains(CigarOp::S) {
         return Some(read);
     }
     let soft_start = read.soft_start();
@@ -136,9 +135,6 @@ pub fn hard_clip_read_bases(read: Read, start: usize, stop: usize) -> Option<Rea
 
 /// Hard clip the bases of a read aligned at or before `left` and at or after `right`
 fn hard_clip_both_tails(read: Read, left: i64, right: i64) -> Option<Read> {
-    if left == right {
-        return None;
-    }
     let right_clipped = hard_clip_right_tail(read, right)?;
     // clipping the right tail may also have removed deletions next to it, so that left is no longer in the read
     if left > right_clipped.end() {

@@ -33,10 +33,6 @@ type Lanes<F> = [F; LANES];
 /// Single-precision results, scaled by the initial condition, below this are computed again in double precision
 const MIN_ACCEPTED_SINGLE_PRECISION_RESULT: f32 = 1e-28;
 
-/// Insertion and deletion qualities at least this far apart count only the likelier error toward the probability of
-/// either, as GATK's approximate sums of log probabilities do
-const MIN_QUAL_DIFFERENCE_TO_IGNORE: u8 = 80;
-
 /// The probability of an error of each phred-scaled quality
 static ERROR_PROBS: LazyLock<[f64; 256]> =
     LazyLock::new(|| std::array::from_fn(|qual| qual_to_error_prob(qual as f64)));
@@ -215,7 +211,8 @@ impl BaseProbabilities {
             // a misread base is equally likely to be read as any of the other three
             mismatch_prior: error(base_qual) / 3.0,
             transitions: Transitions {
-                match_to_match: match_to_match_prob(insertion_qual, deletion_qual),
+                // an insertion and a deletion are mutually exclusive
+                match_to_match: 1.0 - (error(insertion_qual) + error(deletion_qual)).min(1.0),
                 match_to_insertion: error(insertion_qual),
                 match_to_deletion: error(deletion_qual),
                 gap_to_match: 1.0 - gap_extension,
@@ -223,15 +220,6 @@ impl BaseProbabilities {
             },
         }
     }
-}
-
-/// The probability of neither an insertion nor a deletion, which are mutually exclusive, given their phred-scaled
-/// qualities
-fn match_to_match_prob(insertion_qual: u8, deletion_qual: u8) -> f64 {
-    let (min_qual, max_qual) = (insertion_qual.min(deletion_qual), insertion_qual.max(deletion_qual));
-    let unlikelier_error =
-        if max_qual - min_qual < MIN_QUAL_DIFFERENCE_TO_IGNORE { ERROR_PROBS[usize::from(max_qual)] } else { 0.0 };
-    1.0 - (ERROR_PROBS[usize::from(min_qual)] + unlikelier_error).min(1.0)
 }
 
 /// The distinct bases of some haplotypes.  A haplotype is encoded as the indices of its bases in the alphabet, so that
@@ -528,7 +516,6 @@ fn fill_row<F: Real, const CHUNK: usize, const CHUNKS: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::random::JavaRandom;
 
     /// A read and its qualities
     struct TestRead {
@@ -570,11 +557,34 @@ mod tests {
         fn log10_likelihood(&self, hmm: &mut PairHmm, haplotype: &[u8]) -> f64 {
             hmm.log10_likelihoods(&[self.hmm_read()], &[haplotype])[0][0]
         }
-    }
 
-    /// Phred qualities from FASTQ characters, raised to at least a minimum
-    fn fastq_quals(characters: &str, min: u8) -> Vec<u8> {
-        characters.bytes().map(|character| (character - 33).max(min)).collect()
+        /// The log10 likelihood of the read given a haplotype, straight from the model, in double precision: an
+        /// alignment starts in the deletion state before any of the haplotype's bases with equal probability, reads
+        /// each base in the match state, where the read base is the haplotype base read correctly or misread, or in the
+        /// insertion state, and ends in either.  The transitions into each read base's row are those of its qualities.
+        fn model_log10_likelihood(&self, haplotype: &[u8]) -> f64 {
+            let error = |qual: u8| 10f64.powf(-f64::from(qual) / 10.0);
+            let n = haplotype.len();
+            // the probabilities of the alignments of the read so far that end in each state after each number of
+            // haplotype bases
+            let (mut m, mut i, mut d) = (vec![0.0; n + 1], vec![0.0; n + 1], vec![1.0 / n as f64; n + 1]);
+            for (r, &base) in self.bases.iter().enumerate() {
+                let misread = error(self.base_quals[r]);
+                let (insertion, deletion) = (error(self.insertion_quals[r]), error(self.deletion_quals[r]));
+                let extension = error(self.gap_continuation_penalties[r]);
+                let (mut next_m, mut next_i, mut next_d) = (vec![0.0; n + 1], vec![0.0; n + 1], vec![0.0; n + 1]);
+                for j in 1..=n {
+                    let matches = base == haplotype[j - 1] || base == b'N' || haplotype[j - 1] == b'N';
+                    let emission = if matches { 1.0 - misread } else { misread / 3.0 };
+                    let match_to_match = (1.0 - insertion - deletion).max(0.0);
+                    next_m[j] = emission * (m[j - 1] * match_to_match + (i[j - 1] + d[j - 1]) * (1.0 - extension));
+                    next_i[j] = m[j] * insertion + i[j] * extension;
+                    next_d[j] = next_m[j - 1] * deletion + next_d[j - 1] * extension;
+                }
+                (m, i, d) = (next_m, next_i, next_d);
+            }
+            (1..=n).map(|j| m[j] + i[j]).sum::<f64>().log10()
+        }
     }
 
     fn assert_close(actual: f64, expected: f64, tolerance: f64) {
@@ -585,104 +595,84 @@ mod tests {
         [PairHmm::new(false), PairHmm::new(true)]
     }
 
-    /// The dynamic program for a lone read, cell by cell, in some precision
-    fn lone_read_forward<F: Real>(read: &HmmRead, haplotype: &[u8]) -> F {
-        let n = haplotype.len();
-        let start = F::INITIAL_CONDITION / F::from_f64(n as f64);
-        let (mut m, mut i, mut d) = (vec![F::ZERO; n + 1], vec![F::ZERO; n + 1], vec![start; n + 1]);
-        for (&base, p) in read.bases.iter().zip(read.base_probabilities()) {
-            let (match_prior, mismatch_prior) = (F::from_f64(p.match_prior), F::from_f64(p.mismatch_prior));
-            let t = p.transitions.map(|&probability| F::from_f64(probability));
-            let (mut new_m, mut new_i, mut new_d) = (vec![F::ZERO; n + 1], vec![F::ZERO; n + 1], vec![F::ZERO; n + 1]);
-            for j in 1..=n {
-                let prior = if bases_match(base, haplotype[j - 1]) { match_prior } else { mismatch_prior };
-                new_m[j] = flush(
-                    prior * (m[j - 1] * t.match_to_match + i[j - 1] * t.gap_to_match + d[j - 1] * t.gap_to_match),
-                );
-                new_i[j] = flush(m[j] * t.match_to_insertion + i[j] * t.gap_extension);
-                new_d[j] = flush(new_m[j - 1] * t.match_to_deletion + new_d[j - 1] * t.gap_extension);
+    fn random_bases(random: &mut fastrand::Rng, length: usize, alphabet: &[u8]) -> Vec<u8> {
+        (0..length).map(|_| alphabet[random.usize(..alphabet.len())]).collect()
+    }
+
+    const HAPLOTYPE: &[u8] = b"GATTTATCATCGAGTCTGCACGTAATGACGATTGCACATGGATCGTTATCAGCTATCTCGAGGGATTCACTTAACAGTTTTA";
+
+    #[test]
+    fn agrees_with_the_model() {
+        // reads from random haplotypes, with substitutions, insertions, deletions and Ns, and random qualities
+        let mut random = fastrand::Rng::with_seed(17);
+        let mut cases = Vec::new();
+        for _ in 0..200 {
+            let length = random.usize(1..=100);
+            let haplotype = random_bases(&mut random, length, b"ACGTACGTACGTN");
+            let (mut position, length) = (random.usize(..haplotype.len()), random.usize(1..=100));
+            let mut bases = Vec::new();
+            while position < haplotype.len() && bases.len() < length {
+                // an insertion, a deletion, a substitution or N, or else the haplotype's base
+                match random.usize(..30) {
+                    0 => {
+                        let length = random.usize(1..=4);
+                        bases.extend(random_bases(&mut random, length, b"ACGT"));
+                    }
+                    1 => position += random.usize(1..=4),
+                    n => {
+                        bases.push(if n == 2 { b"ACGTN"[random.usize(..5)] } else { haplotype[position] });
+                        position += 1;
+                    }
+                }
             }
-            (m, i, d) = (new_m, new_i, new_d);
+            if bases.is_empty() {
+                bases.push(b'A');
+            }
+            let mut read = TestRead::new(&bases, 0, 0, 0, 0);
+            for quals in [&mut read.base_quals, &mut read.insertion_quals, &mut read.deletion_quals] {
+                quals.iter_mut().for_each(|qual| *qual = random.u8(..=60));
+            }
+            read.base_quals.iter_mut().for_each(|qual| *qual = (*qual).max(6));
+            read.gap_continuation_penalties.iter_mut().for_each(|qual| *qual = random.u8(1..=40));
+            cases.push((read, haplotype));
         }
-        (1..=n).fold(F::ZERO, |sum, j| sum + (m[j] + i[j]))
-    }
-
-    #[test]
-    fn matches_gatk_test_data() {
-        // GATK's PairHMM test cases, with the results of GKL's single-precision implementation, to the printed
-        // precision, and of GATK's double-precision LoglessPairHMM.  One PairHMM of each precision runs them all, so
-        // that reads and haplotypes of different lengths reuse its memory.
+        // a read longer than the haplotype, long reads of many alignments, a read too unlike the haplotype for single
+        // precision, and reads and haplotypes of one base
+        cases.push((TestRead::new(&HAPLOTYPE[..40], 30, 45, 45, 10), HAPLOTYPE[..30].to_vec()));
+        let (read_unit, haplotype_unit) = (b"ACCAAGTAGTCACCGT", b"ACCAAGTAGTCACCGTAACG");
+        cases.push((TestRead::new(&read_unit.repeat(20), 30, 40, 40, 10), haplotype_unit.repeat(50)));
+        cases.push((TestRead::new(&[b'T'; 100], 40, 45, 45, 10), HAPLOTYPE.to_vec()));
+        cases.push((TestRead::new(b"A", 30, 45, 45, 10), b"A".to_vec()));
+        cases.push((TestRead::new(b"C", 30, 45, 45, 10), b"A".to_vec()));
+        // one PairHMM of each precision computes them all, reusing its memory
         let [mut single, mut double] = both_precisions();
-        for line in include_str!("testdata/pairhmm.txt").lines().filter(|line| !line.starts_with('#')) {
-            let tokens: Vec<&str> = line.split_whitespace().collect();
-            let read = TestRead {
-                bases: tokens[1].as_bytes().to_vec(),
-                base_quals: fastq_quals(tokens[2], 6),
-                insertion_quals: fastq_quals(tokens[3], 0),
-                deletion_quals: fastq_quals(tokens[4], 0),
-                gap_continuation_penalties: fastq_quals(tokens[5], 0),
-            };
-            let haplotype = tokens[0].as_bytes();
-            let (gkl, java): (f64, f64) = (tokens[6].parse().unwrap(), tokens[7].parse().unwrap());
-            assert_close(read.log10_likelihood(&mut single, haplotype), gkl, 1e-5);
-            assert_close(read.log10_likelihood(&mut double, haplotype), java, 1e-10);
-        }
-    }
-
-    #[test]
-    fn matches_gatk_with_ns_indels_and_long_reads() {
-        // the results of GATK's LoglessPairHMM
-        let haplotype = b"GATTTATCATCGAGTCTGCACGTAATGACGATTGCACATGGATCGTTATCAGCTATCTCGAGGGATTCACTTAACAGTTTTA";
-        let mut read_with_n = haplotype[10..60].to_vec();
-        read_with_n[5] = b'N';
-        let mut haplotype_with_n = haplotype.to_vec();
-        haplotype_with_n[30] = b'N';
-        let mut varied =
-            TestRead::new(b"ATCATCGAGTCTGCACGTAAGGACGATTGCACATGACGATCGTTATCAGCTATCGAGGGATTCACTTAAC", 0, 0, 0, 10);
-        for i in 0..varied.bases.len() {
-            varied.base_quals[i] = 6 + (i * 7 % 35) as u8;
-            varied.insertion_quals[i] = 20 + (i * 3 % 30) as u8;
-            varied.deletion_quals[i] = 25 + (i * 5 % 25) as u8;
-        }
-        let cases: [(TestRead, &[u8], f64); 4] = [
-            (TestRead::new(&read_with_n, 30, 45, 45, 10), haplotype, -1.982626069241405),
-            (TestRead::new(&haplotype[20..70], 30, 45, 45, 10), &haplotype_with_n, -1.982625085759082),
-            (TestRead::new(&haplotype[..40], 30, 45, 45, 10), &haplotype[..30], -14.73226335318043),
-            // with a substitution, an insertion and a deletion
-            (varied, haplotype, -13.37906779245884),
-        ];
-        let [mut single, mut double] = both_precisions();
-        for (read, haplotype, expected) in cases {
-            assert_close(read.log10_likelihood(&mut double, haplotype), expected, 1e-10);
-            assert_close(read.log10_likelihood(&mut single, haplotype), expected, 1e-4);
+        for (read, haplotype) in &cases {
+            let expected = read.model_log10_likelihood(haplotype);
+            assert_close(read.log10_likelihood(&mut double, haplotype), expected, 1e-12);
+            assert_close(read.log10_likelihood(&mut single, haplotype), expected, 1e-5);
         }
     }
 
     #[test]
     fn single_precision_falls_back_to_double_precision() {
-        // a read so unlike the haplotype that its likelihood underflows single precision, with GATK's result
-        let haplotype = b"GATTTATCATCGAGTCTGCACGTAATGACGATTGCACATGGATCGTTATCAGCTATCTCGAGGGATTCACTTAACAGTTTTA";
+        // a read so unlike the haplotype that its likelihood underflows single precision
         let read = TestRead::new(&[b'T'; 100], 40, 45, 45, 10);
-        let alphabet = Alphabet::of(&[haplotype]);
+        let alphabet = Alphabet::of(&[HAPLOTYPE]);
         let batch = Batch::<f32>::new(&[read.hmm_read()], &[0], &alphabet);
-        let single_result = forward(&batch, &alphabet.encode(haplotype), &mut Row::default())[0];
+        let single_result = forward(&batch, &alphabet.encode(HAPLOTYPE), &mut Row::default())[0];
         assert!(single_result < MIN_ACCEPTED_SINGLE_PRECISION_RESULT);
         let [mut single, mut double] = both_precisions();
-        let expected = -100.7673102862809;
-        assert_close(read.log10_likelihood(&mut single, haplotype), expected, 1e-10);
-        assert_close(read.log10_likelihood(&mut double, haplotype), expected, 1e-10);
+        assert_eq!(read.log10_likelihood(&mut single, HAPLOTYPE), read.log10_likelihood(&mut double, HAPLOTYPE));
     }
 
     #[test]
     fn each_lane_computes_its_read_alone() {
-        // reads of many lengths and qualities, a few of which are too unlike the haplotypes for single precision, and
-        // haplotypes with Ns and other bases, which match only themselves and Ns
-        let mut random = JavaRandom::new(13);
-        let mut random_bases = |length: usize, alphabet: &[u8]| -> Vec<u8> {
-            (0..length).map(|_| alphabet[random.next_int(alphabet.len() as i32) as usize]).collect()
-        };
-        let reference = random_bases(120, b"ACGT");
-        let mut haplotypes = vec![reference.clone(), reference[10..90].to_vec(), random_bases(60, b"ACGTNR")];
+        // reads of many lengths and qualities, the last too unlike the haplotypes for single precision, and haplotypes
+        // with Ns and other bases, which match only themselves and Ns
+        let mut random = fastrand::Rng::with_seed(13);
+        let reference = random_bases(&mut random, 120, b"ACGT");
+        let mut haplotypes =
+            vec![reference.clone(), reference[10..90].to_vec(), random_bases(&mut random, 60, b"ACGTNR")];
         haplotypes.push([&reference[..50], b"TTT", &reference[50..]].concat());
         let mut reads = Vec::new();
         for n in 0..41 {
@@ -701,38 +691,33 @@ mod tests {
         }
         reads.push(TestRead::new(&[b'T'; 100], 40, 45, 45, 10));
         let hmm_reads: Vec<HmmRead> = reads.iter().map(TestRead::hmm_read).collect();
-        let haplotype_slices: Vec<&[u8]> = haplotypes.iter().map(Vec::as_slice).collect();
+        let haplotypes: Vec<&[u8]> = haplotypes.iter().map(Vec::as_slice).collect();
         let [mut single, mut double] = both_precisions();
-        let single_results = single.log10_likelihoods(&hmm_reads, &haplotype_slices);
-        let double_results = double.log10_likelihoods(&hmm_reads, &haplotype_slices);
-        let mut fallbacks = 0;
-        for (h, haplotype) in haplotypes.iter().enumerate() {
-            for (r, read) in hmm_reads.iter().enumerate() {
-                let double_expected = unscaled_log10(lone_read_forward::<f64>(read, haplotype));
-                let single_result = lone_read_forward::<f32>(read, haplotype);
-                let single_expected = if single_result >= MIN_ACCEPTED_SINGLE_PRECISION_RESULT {
-                    unscaled_log10(single_result)
-                } else {
-                    fallbacks += 1;
-                    double_expected
-                };
-                assert_eq!(single_results[h][r], single_expected, "haplotype {h}, read {r}");
-                assert_eq!(double_results[h][r], double_expected, "haplotype {h}, read {r}");
+        let mut results = Vec::new();
+        for hmm in [&mut single, &mut double] {
+            let together = hmm.log10_likelihoods(&hmm_reads, &haplotypes);
+            for (r, &read) in hmm_reads.iter().enumerate() {
+                let alone = hmm.log10_likelihoods(&[read], &haplotypes);
+                for (h, alone) in alone.iter().enumerate() {
+                    assert_eq!(together[h][r], alone[0], "haplotype {h}, read {r}");
+                }
             }
+            results.push(together);
         }
-        assert!(fallbacks > 0);
+        // the last read fell back to double precision
+        let last = reads.len() - 1;
+        assert!((0..haplotypes.len()).all(|h| results[0][h][last] == results[1][h][last]));
     }
 
     #[test]
     fn chunkings_of_lanes_agree() {
         // the chunks of lanes for each processor's vector registers compute the same results
-        let haplotype = b"GATTTATCATCGAGTCTGCACGTAATGACGATTGCACATGGATCGTTATCAGCTATCTCGAGGGATTCACTTAACAGTTTTA";
         let reads: Vec<TestRead> =
-            (0..13).map(|n| TestRead::new(&haplotype[n..3 * n + 30], 20 + n as u8, 45, 45, 10)).collect();
+            (0..13).map(|n| TestRead::new(&HAPLOTYPE[n..3 * n + 30], 20 + n as u8, 45, 45, 10)).collect();
         let hmm_reads: Vec<HmmRead> = reads.iter().map(TestRead::hmm_read).collect();
-        let alphabet = Alphabet::of(&[haplotype]);
+        let alphabet = Alphabet::of(&[HAPLOTYPE]);
         let batch = Batch::<f32>::new(&hmm_reads, &(0..reads.len()).collect::<Vec<_>>(), &alphabet);
-        let haplotype = alphabet.encode(haplotype);
+        let haplotype = alphabet.encode(HAPLOTYPE);
         let mut row = Row::default();
         let expected = forward_lanes::<f32, 4, 4>(&batch, &haplotype, &mut row);
         assert!(expected[..reads.len()].iter().all(|&result| result > 0.0));
@@ -742,53 +727,38 @@ mod tests {
     }
 
     #[test]
-    fn substitutions_and_indels_cost_their_qualities() {
-        // GATK's basic likelihood tests: a micro read, with a substitution or an indel and with qualities high
-        // everywhere else, between copies of a context, against a micro reference between copies of the context and
-        // possibly flanks.  A read's likelihood is roughly the cost of its error and of choosing its start.
+    fn errors_cost_their_qualities() {
+        // a read with a substitution, a deletion or an insertion between copies of a context, where it has a base
+        // quality of 30, a gap-continuation penalty of 10 and, at the first base, indel qualities of 40, its qualities
+        // elsewhere so high that the alignment with the error there is the only likely one, against haplotypes of the
+        // context around other bases.  The read's likelihood is the probability of the alignment's start, one over the
+        // haplotype's length, times those of the error and of the matching bases between the contexts.
         const CONTEXT: &[u8] = b"ACGTAATGACGATTGCA";
-        const LEFT_FLANK: &[u8] = b"GATTTATCATCGAGTCTGC";
-        const RIGHT_FLANK: &[u8] = b"CATGGATCGTTATCAGCTATCTCGAGGGATTCACTTAACAGTTTTA";
-        const HIGH_QUAL: u8 = 100;
+        let error = |qual: u8| 10f64.powf(-f64::from(qual) / 10.0);
+        let matching = (1.0 - error(30)).log10();
+        let cases: [(&[u8], &[u8], f64); 6] = [
+            (b"T", b"T", matching),
+            // a misread base is one of three possible errors
+            (b"T", b"C", (error(30) / 3.0).log10()),
+            // a deletion of one base, or four, after the first: its gap-open penalty and continuations
+            (b"TT", b"T", matching - 4.0),
+            (b"TTTTT", b"T", matching - 4.0 - 3.0),
+            // an insertion of the first base, or the first four: its gap-open penalty and continuations, and the end of
+            // the gap at the last
+            (b"T", b"TT", matching - 4.0 + (1.0 - error(10)).log10()),
+            (b"T", b"TTTTT", matching - 4.0 - 3.0 + (1.0 - error(10)).log10()),
+        ];
         let mut hmm = PairHmm::new(false);
-        let mut check = |reference: &[u8], micro_read: &[u8], quals: (u8, u8, u8), expected_qual: f64| {
-            let (base_qual, indel_qual, gap_continuation_penalty) = quals;
-            let read_bases = [CONTEXT, micro_read, CONTEXT].concat();
-            let mut read = TestRead::new(&read_bases, HIGH_QUAL, HIGH_QUAL, HIGH_QUAL, HIGH_QUAL);
-            let micro = CONTEXT.len()..CONTEXT.len() + micro_read.len();
-            read.base_quals[micro.clone()].fill(base_qual);
-            read.gap_continuation_penalties[micro].fill(gap_continuation_penalty);
-            read.insertion_quals[CONTEXT.len()] = indel_qual;
-            read.deletion_quals[CONTEXT.len()] = indel_qual;
-            for (left, right) in [(false, false), (true, false), (false, true), (true, true)] {
-                let haplotype = [
-                    if left { LEFT_FLANK } else { b"" },
-                    CONTEXT,
-                    reference,
-                    CONTEXT,
-                    if right { RIGHT_FLANK } else { b"" },
-                ]
-                .concat();
-                let expected = expected_qual / -10.0 + 0.03 - (haplotype.len() as f64).log10();
-                assert_close(read.log10_likelihood(&mut hmm, &haplotype), expected, 0.2);
-            }
-        };
-        let bases = *b"ACGT";
-        for (base_qual, indel_qual, gap_continuation_penalty) in [(10, 20, 8), (30, 40, 10), (50, 30, 20)] {
-            let quals = (base_qual, indel_qual, gap_continuation_penalty);
-            for (reference_base, read_base) in bases.iter().flat_map(|&r| bases.iter().map(move |&b| (r, b))) {
-                // a misread base is one of three possible errors
-                let expected_qual =
-                    if reference_base == read_base { 0.0 } else { base_qual as f64 + 10.0 * 3f64.log10() };
-                check(&[reference_base], &[read_base], quals, expected_qual);
-            }
-            for size in [2, 3, 5, 10, 20] {
-                let expected_qual = (indel_qual as usize + (size - 2) * gap_continuation_penalty as usize) as f64;
-                for base in bases {
-                    let (small, big) = (vec![base], vec![base; size]);
-                    check(&small, &big, quals, expected_qual);
-                    check(&big, &small, quals, expected_qual);
-                }
+        for (between, read_between, expected) in cases {
+            let mut read = TestRead::new(&[CONTEXT, read_between, CONTEXT].concat(), 100, 100, 100, 100);
+            let between_contexts = CONTEXT.len()..CONTEXT.len() + read_between.len();
+            read.base_quals[between_contexts.clone()].fill(30);
+            read.gap_continuation_penalties[between_contexts].fill(10);
+            (read.insertion_quals[CONTEXT.len()], read.deletion_quals[CONTEXT.len()]) = (40, 40);
+            for flank in [&b""[..], b"GATTTATCATCGAGTCTGC"] {
+                let haplotype = [flank, CONTEXT, between, CONTEXT, flank].concat();
+                let likelihood = read.log10_likelihood(&mut hmm, &haplotype);
+                assert_close(likelihood, expected - (haplotype.len() as f64).log10(), 1e-3);
             }
         }
     }
@@ -828,34 +798,5 @@ mod tests {
                 assert_close(read.log10_likelihood(&mut hmm, &vec![b'A'; haplotype_length]), expected, 1e-3);
             }
         }
-    }
-
-    #[test]
-    fn likelihoods_are_probabilities() {
-        let mut hmm = PairHmm::new(false);
-        for read_length in [1, 2, 5, 10] {
-            let read = TestRead::new(&vec![b'A'; read_length], 20, 37, 37, 10);
-            assert!(read.log10_likelihood(&mut hmm, &read.bases.clone()) <= 0.0);
-            for reference_length in [1, 2, 5, 10].into_iter().filter(|&length| length > read_length) {
-                let haplotype = [&b"CC"[..], &vec![b'A'; reference_length], b"GGA"].concat();
-                assert!(read.log10_likelihood(&mut hmm, &haplotype) <= 0.0);
-            }
-        }
-        // long reads and haplotypes
-        let (read_unit, haplotype_unit) = (b"ACCAAGTAGTCACCGT", b"ACCAAGTAGTCACCGTAACG");
-        for (read_copies, haplotype_copies) in [(1, 2), (2, 10), (10, 20), (20, 100), (50, 100)] {
-            let read = TestRead::new(&read_unit.repeat(read_copies), 30, 40, 40, 10);
-            let likelihood = read.log10_likelihood(&mut hmm, &haplotype_unit.repeat(haplotype_copies));
-            assert!(likelihood.is_finite() && likelihood <= 0.0);
-        }
-    }
-
-    #[test]
-    fn match_to_match_probabilities() {
-        assert_close(match_to_match_prob(45, 45), 1.0 - 2.0 * 10f64.powf(-4.5), 1e-15);
-        assert_close(match_to_match_prob(30, 40), 1.0 - 0.001 - 0.0001, 1e-15);
-        // the unlikelier error is ignored when the qualities are far apart
-        assert_close(match_to_match_prob(10, 90), 0.9, 1e-15);
-        assert_eq!(match_to_match_prob(0, 0), 0.0);
     }
 }

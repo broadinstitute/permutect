@@ -19,7 +19,7 @@ use crate::read::Read;
 use crate::read::cigar::CigarOp;
 use crate::smith_waterman::OverhangStrategy;
 
-/// When graphs have cycles GATK tries k-mer sizes beyond the largest requested, this much larger each time...
+/// When graphs have cycles the assembler tries k-mer sizes beyond the largest requested, this much larger each time...
 const KMER_SIZE_ITERATION_INCREASE: usize = 10;
 /// ...up to this many times
 const MAX_KMER_ITERATIONS_TO_ATTEMPT: usize = 6;
@@ -158,7 +158,6 @@ impl<'a> ReadThreadingAssembler<'a> {
                 reference_haplotype.alignment_start_hap_wrt_ref,
             );
             haplotype.score = found.score;
-            haplotype.kmer_size = graph.kmer_size();
             seen.insert(found.bases);
             haplotypes.push(haplotype);
         }

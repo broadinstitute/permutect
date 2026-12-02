@@ -242,51 +242,14 @@ struct FileCursor<'a> {
     previous_end: i64,
     /// how many records the current query has read
     read_in_query: usize,
-    /// the record last read, which is the peeked read's while there is one, so that its merge key orders the peeked
-    /// read among the files' reads
+    /// the record last read
     record: bam::Record,
-    peeked: Option<Peeked>,
-}
-
-/// A file's next read, whether or not it passes the filters, since filtered reads take part in merging files
-struct Peeked {
-    /// the read, if it passes the filters
-    read: Option<Read>,
-}
-
-/// The order in which htsjdk merges coordinate-sorted files, and hence the order in which GATK sees reads with the same
-/// start in different files: forward strand first, then by name, flags, mapping quality, mate contig, mate start and
-/// insert size.  Which reads the downsampler keeps depends on this order.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct MergeKey<'a> {
-    start: i64,
-    reverse: bool,
-    name: &'a [u8],
-    flags: u16,
-    mapping_quality: u8,
-    mate_contig: i32,
-    mate_start: i64,
-    insert_size: i64,
-}
-
-impl<'a> MergeKey<'a> {
-    /// The merge key of a record, which borrows its name rather than copy it, since every record read gets one
-    fn of(record: &'a bam::Record) -> Self {
-        Self {
-            start: record.pos() + 1,
-            reverse: record.is_reverse(),
-            name: record.qname(),
-            flags: record.flags(),
-            mapping_quality: record.mapq(),
-            mate_contig: record.mtid(),
-            mate_start: record.mpos() + 1,
-            insert_size: record.insert_size(),
-        }
-    }
+    /// the file's next read that passes the filters
+    peeked: Option<Read>,
 }
 
 impl FileCursor<'_> {
-    /// Read the next read into `peeked`, or leave it empty at the end of the intervals
+    /// Read the next read that passes the filters into `peeked`, or leave it empty at the end of the intervals
     fn advance(&mut self) -> Result<()> {
         self.peeked = None;
         loop {
@@ -299,9 +262,10 @@ impl FileCursor<'_> {
                     if !overlaps_any(&self.intervals[self.current.clone()], start, alignment_end(&self.record)) {
                         continue; // the read lies between the query's intervals
                     }
-                    let read = self.convert_if_it_passes_filters()?;
-                    self.peeked = Some(Peeked { read });
-                    return Ok(());
+                    self.peeked = self.convert_if_it_passes_filters()?;
+                    if self.peeked.is_some() {
+                        return Ok(());
+                    }
                 }
                 false => {
                     let Some((span, members)) = self.queries.get(self.next_query).cloned() else {
@@ -413,8 +377,7 @@ impl FileCursor<'_> {
     }
 }
 
-/// The reads of several files, merged as htsjdk merges them, with complete ties going to the earlier file, and then
-/// filtered
+/// The filtered reads of several files, merged by start, with ties going to the earlier file
 pub struct MergedReads<'a> {
     cursors: Vec<FileCursor<'a>>,
 }
@@ -423,19 +386,15 @@ impl Iterator for MergedReads<'_> {
     type Item = Result<Read>;
 
     fn next(&mut self) -> Option<Result<Read>> {
-        loop {
-            let next = self
-                .cursors
-                .iter_mut()
-                .filter(|cursor| cursor.peeked.is_some())
-                .min_by(|a, b| MergeKey::of(&a.record).cmp(&MergeKey::of(&b.record)))?;
-            let peeked = next.peeked.take();
-            if let Err(error) = next.advance() {
-                return Some(Err(error));
-            }
-            if let Some(read) = peeked.and_then(|peeked| peeked.read) {
-                return Some(Ok(read));
-            }
+        let next = self
+            .cursors
+            .iter_mut()
+            .filter(|cursor| cursor.peeked.is_some())
+            .min_by_key(|cursor| cursor.peeked.as_ref().map(|read| read.start))?;
+        let read = next.peeked.take();
+        match next.advance() {
+            Ok(()) => read.map(Ok),
+            Err(error) => Some(Err(error)),
         }
     }
 }
@@ -525,25 +484,6 @@ mod tests {
                 ReadGroup { id: "rg2".to_string(), sample: "normal".to_string() },
             ]
         );
-    }
-
-    #[test]
-    fn files_merge_in_the_order_of_htsjdk() {
-        let record = |start: i64, reverse: bool, name: &str| {
-            let mut record = bam::Record::new();
-            record.set(name.as_bytes(), None, b"ACGT", &[30; 4]);
-            record.set_pos(start - 1);
-            if reverse {
-                record.set_reverse();
-            }
-            record
-        };
-        let precedes = |a: &bam::Record, b: &bam::Record| MergeKey::of(a) < MergeKey::of(b);
-        // by start, then forward strand first, then by name
-        assert!(precedes(&record(10, true, "b"), &record(11, false, "a")));
-        assert!(precedes(&record(10, false, "b"), &record(10, true, "a")));
-        assert!(precedes(&record(10, true, "a"), &record(10, true, "b")));
-        assert!(precedes(&record(10, true, "a"), &record(10, true, "ab")));
     }
 
     #[test]
@@ -705,6 +645,19 @@ mod tests {
         ];
         let names: Vec<String> = inputs.query(&intervals).unwrap().map(|read| read.unwrap().name).collect();
         assert_eq!(names, ["both", "second", "far"]);
+    }
+
+    #[test]
+    fn files_merge_by_start_with_ties_to_the_earlier_file() {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let paths = [
+            write_bam(dirs[0].path(), &[("a1", 1_000, 50), ("a2", 1_010, 50), ("a3", 1_030, 50)]),
+            write_bam(dirs[1].path(), &[("b1", 1_005, 50), ("b2", 1_010, 50), ("b3", 1_010, 50)]),
+        ];
+        let mut inputs = ReadsInputs::open(&paths, &[], Path::new("unused.fasta")).unwrap();
+        let names: Vec<String> =
+            inputs.query(&[Interval::new(0, 1, 2_000)]).unwrap().map(|read| read.unwrap().name).collect();
+        assert_eq!(names, ["a1", "b1", "a2", "b2", "b3", "a3"]);
     }
 
     #[test]

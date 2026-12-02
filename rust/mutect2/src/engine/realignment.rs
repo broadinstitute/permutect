@@ -1,6 +1,7 @@
 //! Realigning reads to the reference through their best haplotypes, so that annotations and Permutect see alignments
 //! consistent with the assembly rather than the aligner's.
 
+use std::cmp::Reverse;
 use std::sync::Arc;
 
 use crate::alignment::{
@@ -26,9 +27,7 @@ pub fn realign_reads_to_best_haplotypes(
     reference_start: i64,
     parameters: &SwParameters,
 ) {
-    let priority = |haplotype: &Haplotype| {
-        f64::from(u8::from(haplotype.is_reference)) + 1.0 - haplotype.cigar.elements().len() as f64
-    };
+    let priority = |haplotype: &Haplotype| (haplotype.is_reference, Reverse(haplotype.cigar.elements().len()));
     // each haplotype's padded alignment to the reference, made when a read first needs it
     let mut padded_haplotype_cigars: Vec<Option<Cigar>> = vec![None; likelihoods.number_of_alleles()];
     for best in likelihoods.best_alleles_breaking_ties(priority) {

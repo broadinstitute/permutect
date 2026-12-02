@@ -180,32 +180,9 @@ impl Read {
 /// The base insertion and deletion quality of reads without BI and BD tags
 pub const DEFAULT_INDEL_QUAL: u8 = 45;
 
-/// The order of reads by coordinate, as GATK's ReadCoordinateComparator sorts them: by contig and start, then forward
-/// strand before reverse, then by name, flags and mapping quality, then by the mate's contig and start if both are
-/// paired, and finally by fragment length
+/// The order of reads by contig and start.  Stable sorts leave reads with the same start in the order they came in.
 pub fn compare_coordinates(first: &Read, second: &Read) -> Ordering {
-    let mate_position = |read: &Read| {
-        if read.mate_is_unmapped() {
-            (-1, 0)
-        } else {
-            (read.mate_contig.map_or(-1, |contig| contig as i64), read.mate_start)
-        }
-    };
-    let mates = || {
-        if first.is_paired() && second.is_paired() {
-            mate_position(first).cmp(&mate_position(second))
-        } else {
-            Ordering::Equal
-        }
-    };
-    (first.contig, first.start)
-        .cmp(&(second.contig, second.start))
-        .then(first.is_reverse_strand().cmp(&second.is_reverse_strand()))
-        .then_with(|| first.name.cmp(&second.name))
-        .then(first.flags.cmp(&second.flags))
-        .then(first.mapping_quality.cmp(&second.mapping_quality))
-        .then_with(mates)
-        .then(first.fragment_length.cmp(&second.fragment_length))
+    (first.contig, first.start).cmp(&(second.contig, second.start))
 }
 
 /// The index of the read base at a reference position, given where the alignment starts, counting soft-clipped bases

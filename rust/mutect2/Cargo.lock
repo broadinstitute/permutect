@@ -697,6 +697,7 @@ dependencies = [
  "anyhow",
  "clap",
  "env_logger",
+ "fastrand",
  "flate2",
  "libm",
  "log",

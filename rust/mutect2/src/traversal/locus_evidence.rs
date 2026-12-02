@@ -5,9 +5,8 @@
 //! summaries are collected, the elements of their tables' pileups at their sites are counted too.
 //!
 //! The elements are those of GATK's pileups with deletions: one for each aligned base and each deleted reference base,
-//! except inside the adaptor.  Reads must be added in order of their starts, as they are to pileups, so the alt
-//! qualities of each sample's pileup come in the pileup's order.  Once every read starting at or before a locus has
-//! been added, the locus's evidence is complete.
+//! except inside the adaptor.  Reads must be added in order of their starts, so that once every read starting at or
+//! before a locus has been added, the locus's evidence is complete.
 
 use std::borrow::Cow;
 
@@ -89,14 +88,9 @@ impl AltQuals {
 
     /// The kind of alt allele with the greatest sum of qualities, the first on ties, and its qualities
     pub fn likeliest(&self) -> (usize, &[u8]) {
-        let mut best = (0, 0);
-        for index in 0..self.buffers.len() {
-            let sum = self.qual_sum(index);
-            if sum > best.1 {
-                best = (index, sum);
-            }
-        }
-        (best.0, &self.buffers[best.0])
+        // max_by_key returns the last of equal maxima
+        let best = (0..self.buffers.len()).rev().max_by_key(|&index| self.qual_sum(index)).unwrap_or_default();
+        (best, &self.buffers[best])
     }
 
     /// The base of a kind of alt allele that is a substitution to A, C, G or T

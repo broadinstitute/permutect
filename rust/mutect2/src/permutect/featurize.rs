@@ -8,7 +8,6 @@ use crate::haplotype::{EventMap, Haplotype};
 use crate::read::Read;
 use crate::read::cigar::{CigarOp, indel_after};
 use crate::smith_waterman::{self, ALIGNMENT_TO_BEST_HAPLOTYPE_SW_PARAMETERS, OverhangStrategy};
-use crate::utils::random::JavaRandom;
 use crate::variant::VariantCall;
 
 /// The reference context has this many bases on either side of the call's start
@@ -75,10 +74,9 @@ pub fn assembly_complexity(call: &VariantCall, haplotypes: &[Haplotype], support
     let mut equivalence_counts: Vec<i32> = group_support.into_values().collect();
     equivalence_counts.sort_unstable_by(|a, b| b.cmp(a));
 
-    // haplotypes from most to least supported, with ties broken by their bases
+    // haplotypes from most to least supported
     let mut by_support: Vec<usize> = (0..haplotypes.len()).collect();
-    by_support
-        .sort_by(|&a, &b| support[b].cmp(&support[a]).then_with(|| haplotypes[a].bases.cmp(&haplotypes[b].bases)));
+    by_support.sort_by_key(|&h| std::cmp::Reverse(support[h]));
     let mut germline = vec![by_support[0]];
     if by_support.len() > 1 && support[by_support[1]] >= support[by_support[0]] / 2 {
         germline.push(by_support[1]);
@@ -115,12 +113,11 @@ pub fn assembly_complexity(call: &VariantCall, haplotypes: &[Haplotype], support
     AssemblyComplexity { equivalence_counts, haplotype_complexities, haplotype_dominances }
 }
 
-/// Does a haplotype have an alt allele of a call?  Its event starting at the call's start must be the allele, whose
-/// reference allele may be longer than the event's, since the call's alleles merge those of several haplotypes: for
-/// example, CAC -> C is CACAC -> CAC at a site that also has CACAC -> C.
+/// Does a haplotype have an alt allele of a call?  Its event at the call's start must be the allele, whose reference
+/// allele may be longer than the event's, since the call's alleles merge those of several haplotypes: for example,
+/// CAC -> C is CACAC -> CAC at a site that also has CACAC -> C.
 fn contains_alt_allele(events: &EventMap, call: &VariantCall, alt: &[u8]) -> bool {
-    // GATK checks only the first event overlapping the call's start
-    let Some(event) = events.first_overlapping_event(call.start).filter(|event| event.start == call.start) else {
+    let Some(event) = events.at(call.start) else {
         return false;
     };
     let excess = call.reference().len() as i64 - event.ref_allele.len() as i64;
@@ -142,12 +139,9 @@ fn edit_distance(a: &Haplotype, b: &Haplotype, excluded_position: i64) -> i32 {
 }
 
 /// Keep a uniformly random choice of `limit` items, in random order, if there are more
-pub fn downsample<T>(items: &mut Vec<T>, limit: usize, random: &mut JavaRandom) {
+pub fn downsample<T>(items: &mut Vec<T>, limit: usize, random: &mut fastrand::Rng) {
     if items.len() > limit {
-        // a Fisher-Yates shuffle, as Java's Collections.shuffle does it
-        for i in (1..items.len()).rev() {
-            items.swap(i, random.next_int(i as i32 + 1) as usize);
-        }
+        random.shuffle(items);
         items.truncate(limit);
     }
 }
@@ -159,7 +153,8 @@ pub fn downsample<T>(items: &mut Vec<T>, limit: usize, random: &mut JavaRandom) 
 /// the ends of the fragment; and, for each range of distances from the call, the inserted bases, deleted bases,
 /// mismatches, very bad quality bases and bad quality bases of its alignment to its best haplotype.
 pub fn featurize_read(read: &Read, call: &VariantCall, best_haplotype: Option<&[u8]>) -> ReadVector {
-    // GATK's distance from the nearer end of the read, which the ranged features take as the call's offset in the read
+    // the call's distance from the nearer end of the read, which the ranged features take as the call's offset in the
+    // read even when the call is nearer the read's end, as in the data on which Permutect's models were trained
     let position = read_position(read, call).unwrap_or(0);
     let hard_clips: usize = read.cigar.elements().iter().filter(|e| e.op == CigarOp::H).map(|e| e.len).sum();
     let fragment_length = read.fragment_length.abs();
@@ -334,158 +329,52 @@ mod tests {
 
     #[test]
     fn downsampling_keeps_a_random_subset() {
-        let mut random = JavaRandom::new(3);
+        let mut random = fastrand::Rng::with_seed(3);
         let mut items: Vec<usize> = (0..10).collect();
         downsample(&mut items, 20, &mut random);
         assert_eq!(items, (0..10).collect::<Vec<_>>());
         downsample(&mut items, 4, &mut random);
-        assert_eq!(items.len(), 4);
         items.sort_unstable();
         items.dedup();
         assert_eq!(items.len(), 4);
     }
 
-    /// A read of contig 0 whose mate is on contig 0
-    #[allow(clippy::too_many_arguments)]
-    fn read(
-        start: i64,
-        cigar: &str,
-        bases: &[u8],
-        quals: Vec<u8>,
-        flags: u16,
-        mapping_quality: u8,
-        mate_start: i64,
-        fragment_length: i64,
-        read_group: usize,
-    ) -> Read {
-        Read {
-            name: format!("read{start}"),
-            contig: 0,
-            start,
-            cigar: cigar.parse().unwrap(),
-            bases: bases.to_vec(),
-            quals,
-            indel_quals: None,
-            flags,
-            mapping_quality,
-            mate_contig: Some(0),
-            mate_start,
-            fragment_length,
-            sample: 0,
-            read_group,
-        }
-    }
-
-    /// Qualities of a read of some length, all the same except at some offsets
-    fn quals(length: usize, qual: u8, exceptions: &[(usize, u8)]) -> Vec<u8> {
-        let mut quals = vec![qual; length];
-        exceptions.iter().for_each(|&(offset, qual)| quals[offset] = qual);
-        quals
-    }
-
-    /// Reads featurized by GATK's FeaturizedReadSets.featurize
+    /// Features derived by hand from reads of a haplotype and an SNV at their offset 15
     #[test]
-    fn featurizing_reads_as_gatk_does() {
-        use crate::read::flags::*;
-        const SECOND_OF_PAIR: u16 = 0x80;
-        let haplotype: &[u8] = b"TTTCCTCATGCAATTCAAAACCATGTCCGTAATGTAGGCGAAATAGTAAACCATTTTACGGAGGATACCAAATTCCTCCT";
-        let cases = [
-            // forward first of pair, with a mismatch near the call and low quality bases in each range
-            (
-                read(
-                    1000,
-                    "40M",
-                    b"CAATTCAAAACCATGTCCGTAATATAGGCGAAATAGTAAA",
-                    quals(40, 30, &[(5, 12), (18, 5), (22, 15), (30, 8), (39, 3)]),
-                    PAIRED | PROPER_PAIR | MATE_REVERSE | FIRST_OF_PAIR,
-                    60,
-                    1100,
-                    150,
-                    1,
-                ),
-                call(1020, &[b"A", b"T"]),
-                Some(haplotype),
-                [1, 60, 30, 1, 0, 19, 21, 150, 20, 130, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1],
-            ),
-            // reverse second of pair, hard clipped, missing a haplotype base, the call nearer its right end
-            (
-                read(
-                    1015,
-                    "5H34M",
-                    b"TCCGTAATGTAGGCGAATAGTAAACCATTTTACG",
-                    quals(34, 32, &[(16, 9)]),
-                    PAIRED | PROPER_PAIR | REVERSE | SECOND_OF_PAIR,
-                    45,
-                    900,
-                    -200,
-                    0,
-                ),
-                call(1030, &[b"A", b"C"]),
-                Some(haplotype),
-                [0, 45, 32, 0, 1, 18, 21, 200, 130, 70, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            ),
-            // soft clipped, with three bases inserted relative to the haplotype, and an unmapped mate
-            (
-                read(
-                    1005,
-                    "3S37M",
-                    b"TCCTCATGCAATTCAAAAGTACCATGTCCGTAATGTAGGC",
-                    quals(40, 25, &[(19, 11)]),
-                    PAIRED | MATE_UNMAPPED,
-                    50,
-                    1005,
-                    0,
-                    2,
-                ),
-                call(1012, &[b"AT", b"A"]),
-                Some(haplotype),
-                [2, 50, 25, 0, 0, 10, 30, 0, 1012, -1013, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            ),
-            // the call in a deletion of the read's alignment, and no best haplotype
-            (
-                read(
-                    1000,
-                    "10M2D20M",
-                    &haplotype[..30],
-                    quals(30, 20, &[]),
-                    PAIRED | PROPER_PAIR | MATE_REVERSE | FIRST_OF_PAIR,
-                    60,
-                    1200,
-                    260,
-                    1,
-                ),
-                call(1010, &[b"C", b"G"]),
-                None,
-                [1, 60, 25, 1, 0, 10, 20, 260, 10, 250, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            ),
-            // an insertion call, with mismatches within and beyond the ranges
-            (
-                read(
-                    2000,
-                    "70M",
-                    b"TTACCTCATGCAATTCAAAACCATGTCCGTAATGTAGGCGAAATGGTAAACCATTTTACGGAGGATACAA",
-                    quals(70, 35, &[]),
-                    PAIRED | PROPER_PAIR | MATE_REVERSE | SECOND_OF_PAIR,
-                    60,
-                    2050,
-                    120,
-                    0,
-                ),
-                call(2035, &[b"A", b"ATT"]),
-                Some(haplotype),
-                [0, 60, 35, 0, 0, 34, 36, 120, 35, 85, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
-            ),
-        ];
-        for (read, call, best_haplotype, expected) in cases {
-            assert_eq!(featurize_read(&read, &call, best_haplotype), expected, "{read:?}");
-        }
-    }
+    fn featurizing_reads() {
+        let haplotype = b"ACGTTGCAAGGCTTACCGATAGCTTGACCAGTCAGGTACCATGGCATTCAGGTCTAGCAA";
+        let snv = call(1015, &[b"G", b"T"]);
+        // a forward read at 1000 of the haplotype's bases from 10, whose mate starts at 1100
+        let read_of = |bases: &[u8]| paired_read("r", 1000, "40M", bases, false, 1100, 150);
 
-    #[test]
-    fn reads_without_best_haplotypes_have_no_ranged_features() {
-        let read = paired_read("r", 100, "30M", &[b'A'; 30], false, 150, 80);
-        let features = featurize_read(&read, &call(110, &[b"A", b"C"]), None);
-        assert_eq!(features[..10], [0, 60, 30, 1, 0, 10, 20, 80, 10, 70]);
+        // with a mismatch 2 bases after the call, and low qualities 12 bases before it and 7 and 23 after it
+        let mut read = read_of(&[&haplotype[10..27], b"A", &haplotype[28..50]].concat());
+        read.read_group = 1;
+        [(3, 5), (22, 15), (38, 5)].into_iter().for_each(|(offset, qual)| read.quals[offset] = qual);
+        let features = featurize_read(&read, &snv, Some(haplotype));
+        // its read group, mapping quality, base quality at the call, first of pair, forward, the call 15 and 40 - 15
+        // bases from its ends, its fragment length, and the call 1015 - 1000 and 1000 + 150 - 1015 bases from the ends
+        // of the fragment
+        assert_eq!(features[..10], [1, 60, 30, 1, 0, 15, 25, 150, 15, 135]);
+        // inserted bases, deleted bases, mismatches, very bad and bad quality bases within 5, 10 and 20 bases of the
+        // call: the mismatch, the base of quality 15, and the first base of quality 5, the other being too far
+        assert_eq!(features[10..], [0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0]);
+
+        // with two bases inserted after its offset 17, 2 bases after the call, and two haplotype bases deleted after
+        // its offset 24, 9 bases after the call
+        let read = read_of(&[&haplotype[10..28], b"TT", &haplotype[28..33], &haplotype[35..50]].concat());
+        let features = featurize_read(&read, &snv, Some(haplotype));
+        assert_eq!(features[10..], [2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+        // a reverse read, second of its pair, with five bases hard clipped and the call in a deletion, 9 bases from
+        // its end, whose fragment starts at its mate's start, 900, and without a best haplotype
+        let mut read = paired_read("r", 1000, "5H20M2D10M", &[b'A'; 30], true, 900, -200);
+        read.flags &= !crate::read::flags::FIRST_OF_PAIR;
+        read.mapping_quality = 45;
+        let features = featurize_read(&read, &call(1020, &[b"C", b"G"]), None);
+        // the default base quality, the call 9 and 30 + 5 - 9 bases from the read's ends, and 1020 - 900 and
+        // 900 + 200 - 1020 bases from the fragment's
+        assert_eq!(features[..10], [0, 45, DEFAULT_BASE_QUALITY, 0, 1, 9, 26, 200, 120, 80]);
         assert!(features[10..].iter().all(|&feature| feature == 0));
     }
 }

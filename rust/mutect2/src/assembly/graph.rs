@@ -6,6 +6,8 @@
 //! added.  Removed vertices and edges stay in the arenas, marked as removed.  Each vertex keeps its incoming and outgoing
 //! edges in the order they were added, so that every traversal of the graph is deterministic.
 
+use std::collections::BTreeMap;
+
 use rustc_hash::FxHashMap;
 
 use crate::read::Read;
@@ -91,8 +93,8 @@ pub struct ReadThreadingGraph<'a> {
     kmer_to_vertex: FxHashMap<&'a [u8], VertexId>,
     /// the vertices of the reference, in order, which may repeat if the reference has repeated k-mers
     reference_path: Vec<VertexId>,
-    /// the runs of read bases to thread, by sample, the samples in the order of their first runs
-    read_runs: Vec<(usize, Vec<&'a [u8]>)>,
+    /// the runs of read bases to thread, by sample
+    read_runs: BTreeMap<usize, Vec<&'a [u8]>>,
 }
 
 impl<'a> ReadThreadingGraph<'a> {
@@ -110,7 +112,7 @@ impl<'a> ReadThreadingGraph<'a> {
             num_vertices: 0,
             kmer_to_vertex: FxHashMap::default(),
             reference_path: Vec::new(),
-            read_runs: Vec::new(),
+            read_runs: BTreeMap::new(),
         };
         // the reference's multiplicities count as a sample's
         graph.thread_sequence(reference, true);
@@ -140,12 +142,8 @@ impl<'a> ReadThreadingGraph<'a> {
 
     /// Queue a run of bases of a sample's read for threading, unless it is shorter than a k-mer
     pub fn add_sequence(&mut self, sample: usize, bases: &'a [u8]) {
-        if bases.len() < self.kmer_size {
-            return;
-        }
-        match self.read_runs.iter_mut().find(|(run_sample, _)| *run_sample == sample) {
-            Some((_, runs)) => runs.push(bases),
-            None => self.read_runs.push((sample, vec![bases])),
+        if bases.len() >= self.kmer_size {
+            self.read_runs.entry(sample).or_default().push(bases);
         }
     }
 
@@ -171,7 +169,7 @@ impl<'a> ReadThreadingGraph<'a> {
     pub fn thread_reads(&mut self) {
         let read_runs = std::mem::take(&mut self.read_runs);
         let k = self.kmer_size;
-        for (_, runs) in &read_runs {
+        for runs in read_runs.values() {
             // runs are threaded only if they have more than one k-mer
             for &run in runs.iter().filter(|run| run.len() > k) {
                 self.thread_sequence(run, false);
@@ -183,7 +181,7 @@ impl<'a> ReadThreadingGraph<'a> {
 
     /// The runs of read bases queued for threading, in the order they are threaded
     pub fn read_runs(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
-        self.read_runs.iter().flat_map(|(_, runs)| runs.iter().copied())
+        self.read_runs.values().flatten().copied()
     }
 
     fn thread_sequence(&mut self, bases: &'a [u8], is_ref: bool) {
@@ -550,14 +548,15 @@ mod tests {
     }
 
     #[test]
-    fn sequences_are_grouped_by_sample_in_order_of_first_appearance() {
+    fn sequences_are_grouped_by_sample() {
         let bases = b"ACGTACGTAC";
         let mut graph = ReadThreadingGraph::new(3, 1, 0, bases);
-        for (sample, length) in [(2, 5), (0, 6), (2, 7), (1, 8), (0, 9)] {
+        for (sample, length) in [(2, 5), (0, 6), (2, 7), (1, 8), (0, 9), (1, 2)] {
             graph.add_sequence(sample, &bases[..length]);
         }
+        // the run shorter than a k-mer is left out
         let lengths: Vec<usize> = graph.read_runs().map(<[u8]>::len).collect();
-        assert_eq!(lengths, vec![5, 7, 6, 9, 8]);
+        assert_eq!(lengths, vec![6, 9, 8, 5, 7]);
     }
 
     #[test]

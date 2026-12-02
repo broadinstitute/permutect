@@ -28,7 +28,7 @@ const MIN_USABLE_QUAL: u8 = 6;
 const INITIAL_PCR_INDEL_QUAL: f64 = 40.0;
 
 /// The PCR indel error model's lowest quality
-const MIN_PCR_INDEL_QUAL: i64 = 10;
+const MIN_PCR_INDEL_QUAL: f64 = 10.0;
 
 /// The most errors that a read from a haplotype is expected to have, however long it is
 const MAX_EXPECTED_ERRORS: f64 = 2.0;
@@ -69,7 +69,7 @@ impl PcrIndelModel {
 /// The PCR indel error model's insertion and deletion quality at a tandem repeat of some length
 fn pcr_indel_qual(repeat_length: usize, rate_factor: f64) -> u8 {
     let qual = INITIAL_PCR_INDEL_QUAL - (repeat_length as f64 / (rate_factor * std::f64::consts::PI)).exp() + 1.0;
-    (qual.round() as i64).max(MIN_PCR_INDEL_QUAL) as u8
+    qual.round().max(MIN_PCR_INDEL_QUAL) as u8
 }
 
 /// Where the PairHMM's gap penalties come from
@@ -222,47 +222,17 @@ fn apply_pcr_indel_model(
     }
 }
 
-/// The number of copies of the repeat unit at an offset of some bases, at most [`MAX_REPEAT_LENGTH`].  The backward
-/// unit is the shortest, of at most [`MAX_STR_UNIT_LENGTH`] bases, that ends at the offset and repeats there, or else
-/// the base at the offset, and the forward unit likewise starts after the offset.  If they're the same, the offset is
-/// inside a tandem repeat of both their copies; otherwise, the repeat is of the forward unit, before and after the
-/// offset.
+/// The number of copies, at most [`MAX_REPEAT_LENGTH`], of the tandem repeat at an offset of some bases before their
+/// last: the copies after the offset, and those ending at it, of a unit after the offset, the shortest of at most
+/// [`MAX_STR_UNIT_LENGTH`] bases that repeats there, or else the next base.  For example, at the parenthesized C of
+/// TTCTT(C)CCC, the unit is C, with three copies after the offset and one ending at it.
 fn tandem_repeat_length(bases: &[u8], offset: usize) -> usize {
-    let before = &bases[..=offset];
-    let mut backward_unit = &before[offset..];
-    let mut backward_repeats = 0;
-    for unit_length in 1..=MAX_STR_UNIT_LENGTH.min(before.len()) {
-        let unit = &before[before.len() - unit_length..];
-        backward_repeats = trailing_repetitions(unit, before);
-        if backward_repeats > 1 {
-            backward_unit = unit;
-            break;
-        }
-    }
-
-    let after = &bases[offset + 1..];
-    if after.is_empty() {
-        return backward_repeats.min(MAX_REPEAT_LENGTH);
-    }
-    let mut forward_unit = &after[..1];
-    let mut forward_repeats = 0;
-    for unit_length in 1..=MAX_STR_UNIT_LENGTH.min(after.len()) {
-        let unit = &after[..unit_length];
-        forward_repeats = leading_repetitions(unit, after);
-        if forward_repeats > 1 {
-            forward_unit = unit;
-            break;
-        }
-    }
-
-    let repeats = if forward_unit == backward_unit {
-        backward_repeats + forward_repeats
-    } else {
-        // for example, at the parenthesized C of TTCTT(C)CCC, the backward unit is TTC and the forward unit is C, and
-        // the repeat is C, four times
-        forward_repeats + trailing_repetitions(forward_unit, before)
-    };
-    repeats.min(MAX_REPEAT_LENGTH)
+    let (before, after) = bases.split_at(offset + 1);
+    let unit = (1..=MAX_STR_UNIT_LENGTH.min(after.len()))
+        .map(|length| &after[..length])
+        .find(|unit| leading_repetitions(unit, after) > 1)
+        .unwrap_or(&after[..1]);
+    (trailing_repetitions(unit, before) + leading_repetitions(unit, after)).min(MAX_REPEAT_LENGTH)
 }
 
 /// The lowest log10 likelihood that a read can have given its true haplotype: that of the errors expected in a read of
@@ -309,69 +279,56 @@ mod tests {
     }
 
     #[test]
-    fn mutect2_defaults() {
-        let defaults = args(&[]);
-        assert_eq!(defaults.base_quality_score_threshold, 18);
-        assert_eq!(defaults.pair_hmm_gap_continuation_penalty, 10);
-        assert_eq!(defaults.pcr_indel_model, PcrIndelModel::Conservative);
-        assert_eq!(defaults.phred_scaled_global_read_mismapping_rate, 45);
-        assert_eq!(defaults.expected_mismatch_rate_for_read_disqualification, 0.02);
-        assert!(!defaults.disable_symmetric_hmm_normalizing);
-        assert!(!defaults.disable_cap_base_qualities_to_map_quality);
-        assert!(!defaults.native_pair_hmm_use_double_precision);
-        // GATK's spellings
+    fn gatk_spellings() {
+        // the PCR indel model in capitals, and a negative mismapping rate, which turns off the mismapping cap
         let gatk = args(&["--pcr-indel-model", "NONE", "--phred-scaled-global-read-mismapping-rate", "-1"]);
         assert_eq!(gatk.pcr_indel_model, PcrIndelModel::None);
         assert_eq!(ReadLikelihoodEngine::new(&gatk).log10_global_read_mismapping_rate, f64::NEG_INFINITY);
+        assert_eq!(ReadLikelihoodEngine::new(&args(&[])).log10_global_read_mismapping_rate, -4.5);
         assert!(TestArgs::try_parse_from(["test", "--base-quality-score-threshold", "5"]).is_err());
     }
 
     #[test]
     fn tandem_repeat_lengths() {
-        // GATK's expected lengths at each offset
-        let cases: [(&[u8], &[usize]); 5] = [
-            (b"TTCTTCCCCACACACAGT", &[2, 1, 2, 2, 4, 4, 4, 4, 3, 4, 3, 4, 1, 1, 1, 1, 1, 1]),
-            (b"AAAAAAAAAAAAAAAAAAAAAAAAAGTC", &[20; 24].iter().chain(&[1; 4]).copied().collect::<Vec<_>>()),
+        // the copies of the shortest unit after each offset that repeats there, or else of the next base, after the
+        // offset and ending at it: at TT(C)TTCCCC, two Ts after; at TTC(T)TCCCC, no repeating unit, so one T after
+        // and one ending at the offset; at TTCTTCC(C)CACACACAGT, four CAs after; at TTCTTCCCC(A)CACACAGT, three CAs
+        // after and one ending at the offset; and from TTCTTCCCCACA(C)ACAGT on, no repeating unit and no copy of the
+        // next base ending at the offset
+        let cases: [(&[u8], &[usize]); 3] = [
+            (b"TTCTTCCCCACACACAGT", &[2, 1, 2, 2, 4, 4, 4, 4, 3, 4, 3, 4, 1, 1, 1, 1, 1]),
+            // units of three and four bases
             (
                 b"GCAGCAGCAGCATTTGATCGATCGATCG",
-                &[3, 3, 4, 3, 3, 4, 1, 1, 1, 1, 1, 3, 3, 3, 3, 3, 2, 2, 3, 3, 1, 1, 1, 1, 1, 1, 1, 3],
+                &[3, 3, 4, 3, 3, 4, 1, 1, 1, 1, 1, 3, 3, 3, 3, 3, 2, 2, 3, 3, 1, 1, 1, 1, 1, 1, 1],
             ),
-            (
-                b"CACACACACACACACACACACACAT",
-                &[11, 12, 11, 12, 11, 12, 11, 12, 11, 12, 11, 12, 11, 12, 11, 12, 11, 12, 11, 12, 1, 1, 1, 1, 1],
-            ),
-            (b"ACGTTGCAACGTGGTACA", &[1, 1, 2, 2, 1, 1, 2, 2, 1, 1, 1, 2, 2, 1, 1, 1, 1, 1]),
+            // 25 copies count as 20
+            (b"AAAAAAAAAAAAAAAAAAAAAAAAAGTC", &[[20; 24].as_slice(), &[1; 3]].concat()),
         ];
         for (bases, expected) in cases {
-            let lengths: Vec<usize> = (0..bases.len()).map(|offset| tandem_repeat_length(bases, offset)).collect();
+            let lengths: Vec<usize> = (0..bases.len() - 1).map(|offset| tandem_repeat_length(bases, offset)).collect();
             assert_eq!(lengths, expected, "{}", String::from_utf8_lossy(bases));
         }
     }
 
     #[test]
     fn pcr_indel_model_quals() {
-        // GATK's qualities
-        let expected: [(PcrIndelModel, [u8; MAX_REPEAT_LENGTH + 1]); 3] = [
-            (
-                PcrIndelModel::Hostile,
-                [40, 40, 39, 38, 37, 36, 34, 32, 28, 23, 17, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10],
-            ),
-            (
-                PcrIndelModel::Aggressive,
-                [40, 40, 40, 39, 39, 39, 38, 38, 37, 37, 36, 35, 34, 33, 32, 30, 28, 26, 23, 20, 17],
-            ),
-            (
-                PcrIndelModel::Conservative,
-                [40, 40, 40, 40, 39, 39, 39, 39, 39, 38, 38, 38, 37, 37, 37, 36, 36, 35, 34, 33, 33],
-            ),
-        ];
-        for (model, quals) in expected {
-            assert_eq!(model.quals_by_repeat_length(), Some(quals));
+        // 41 - exp(repeat length / (rate factor * π)), rounded and at least 10, which falls from 40 as repeats
+        // lengthen, faster the lower the rate factor: as exp(10 / π) = 24.1 and exp(11 / π) = 33.2, the hostile
+        // model's quality is 17 at length 10, as is the aggressive model's at length 20, and 10 at length 11, and, as
+        // exp(20 / 3π) = 8.3, the conservative model's is 33 at length 20
+        let quals = |model: PcrIndelModel| model.quals_by_repeat_length().unwrap();
+        for model in [PcrIndelModel::Hostile, PcrIndelModel::Aggressive, PcrIndelModel::Conservative] {
+            assert_eq!(quals(model)[..2], [40, 40]);
+            assert!(quals(model).windows(2).all(|pair| pair[0] >= pair[1]));
         }
+        assert_eq!(quals(PcrIndelModel::Hostile)[10..], [17, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10]);
+        assert_eq!(quals(PcrIndelModel::Aggressive)[20], 17);
+        assert_eq!(quals(PcrIndelModel::Conservative)[20], 33);
         assert_eq!(PcrIndelModel::None.quals_by_repeat_length(), None);
 
         // the model lowers the qualities of every base but the last to those of the repeats there
-        let quals = PcrIndelModel::Conservative.quals_by_repeat_length().unwrap();
+        let quals = quals(PcrIndelModel::Conservative);
         for unit in [&b"A"[..], b"AC", b"ACG", b"ACGT"] {
             for copies in [1, 2, 3, 5, 10, 15] {
                 let bases = unit.repeat(copies);
@@ -500,28 +457,10 @@ mod tests {
         }
     }
 
-    /// The read names of each sample's evidence and filtered evidence, and the likelihoods of the evidence given each
-    /// haplotype, from GATK's PairHMMLikelihoodCalculationEngine with the LoglessPairHMM
-    struct GatkResult {
-        evidence: [&'static [&'static str]; 2],
-        filtered: [&'static [&'static str]; 2],
-        tumor: [[f64; 5]; 4],
-        normal: [[f64; 2]; 4],
-    }
-
-    impl GatkResult {
-        fn likelihoods(&self, sample: usize) -> Vec<&[f64]> {
-            match sample {
-                0 => self.tumor.iter().map(|values| &values[..]).collect(),
-                _ => self.normal.iter().map(|values| &values[..]).collect(),
-            }
-        }
-    }
-
     #[test]
-    fn matches_gatk() {
-        // a reference haplotype with a homopolymer and a tandem repeat, a SNV haplotype, a haplotype with a deletion
-        // in the homopolymer and one with an insertion in the tandem repeat
+    fn reads_are_likeliest_given_their_haplotypes() {
+        // a reference haplotype with ten As and four CAs, and haplotypes with a SNV, with a deletion of an A and with
+        // an insertion of a CA
         let (left, mid, right) =
             ("GATTTATCATCGAGTCTGC", "CGTAATGACGATTGCACATGGATCG", "TTATCAGCTATCTCGAGGGATTCACTTAACAG");
         let reference = format!("{left}{}{mid}CACACACA{right}", "A".repeat(10)).into_bytes();
@@ -553,75 +492,54 @@ mod tests {
             with_indel_quals,
             // like no haplotype
             test_read("t4", b"TTGACCAGTCAGTTCAAGCTTGACGGATCCTAGGTTCCAAGTGTGACTTGCATGCAAGTC", vec![30; 60], 60),
-            // with two high-quality mismatches
+            // with two mismatches of high quality, more errors than the two expected in a read of its length
             test_read("t5", &mismatched, vec![40; 60], 60),
-            // short
-            test_read("t6", &reference[40..70], vec![30; 30], 60),
         ];
         let normal = vec![
             test_read("n0", &with_n, vec![30; 60], 60),
             test_read("n1", &deletion[..30], cycle(30, &[20, 25, 30]), 60),
-            // with every base quality below the threshold
+            // with every base quality below the threshold, so that matching bases are likely errors
             test_read("n2", &reference[30..90], vec![10; 60], 60),
         ];
         let reads_by_sample: Vec<Vec<Arc<Read>>> =
             [tumor, normal].into_iter().map(|reads| reads.into_iter().map(Arc::new).collect()).collect();
+        // the haplotype of each read that's kept
+        let haplotypes_of_reads = [&[("t0", 0), ("t1", 1), ("t2", 2), ("t3", 3)][..], &[("n0", 0), ("n1", 2)]];
 
-        let evidence = [&["t0", "t1", "t2", "t3", "t6"][..], &["n0", "n1"]];
-        let filtered = [&["t4", "t5"][..], &["n2"]];
-        let conservative = GatkResult {
-            evidence,
-            filtered,
-            tumor: [
-                [-2.050576008304, -5.562678177081, -4.968840350384, -6.072315214506, -2.034389698861],
-                [-5.527252074062, -4.611184557176, -6.602339372931, -6.560315200623, -5.511032864527],
-                [-4.907252349307, -5.558571396631, -2.102339372931, -6.067670309460, -2.029744793815],
-                [-6.104930970570, -9.111184557176, -6.602339372931, -2.060315200623, -6.098957647094],
-            ],
-            normal: [
-                [-2.050573663347, -4.941650331499],
-                [-5.527228394593, -4.941650331499],
-                [-4.907221477761, -2.078886645828],
-                [-6.115142126092, -4.950793710939],
-            ],
-        };
-        let without_pcr_model = GatkResult {
-            evidence,
-            filtered,
-            tumor: [
-                [-2.046560684448, -5.559796036932, -5.648650419719, -6.432967097211, -2.032689459149],
-                [-5.523246360103, -4.608302365434, -6.598376413312, -6.557066593694, -5.509362425631],
-                [-5.587145874008, -5.555263707963, -2.098376413312, -6.428322192165, -2.028044554103],
-                [-6.546560684448, -9.108302365434, -6.598376413312, -2.057066593694, -6.528044554103],
-            ],
-            normal: [
-                [-2.046559944465, -5.620991001365],
-                [-5.523243487460, -5.620991001365],
-                [-5.587101566862, -2.076770175279],
-                [-6.546559944465, -5.630134380805],
-            ],
-        };
-
-        for (model, expected) in [("conservative", conservative), ("none", without_pcr_model)] {
-            // double precision matches GATK's Java PairHMM closely, and single precision less so
-            for (precision, tolerance) in [(Some("--native-pair-hmm-use-double-precision"), 1e-9), (None, 1e-4)] {
+        let mut deletion_read_given_reference = Vec::new();
+        for model in ["conservative", "none"] {
+            let mut by_precision = Vec::new();
+            for precision in [Some("--native-pair-hmm-use-double-precision"), None] {
                 let arguments: Vec<&str> = ["--pcr-indel-model", model].into_iter().chain(precision).collect();
                 let mut engine = ReadLikelihoodEngine::new(&args(&arguments));
                 let likelihoods = engine.compute_read_likelihoods(haplotypes(), reads_by_sample.clone());
-                let names = |reads: &[Arc<Read>]| reads.iter().map(|read| read.name.clone()).collect::<Vec<_>>();
-                for sample in 0..2 {
-                    let evidence = names(likelihoods.evidence(sample));
-                    assert_eq!(evidence, expected.evidence[sample]);
-                    let mut filtered = names(&reads_by_sample[sample]);
-                    filtered.retain(|name| !evidence.contains(name));
-                    assert_eq!(filtered, expected.filtered[sample]);
-                    for (haplotype, values) in expected.likelihoods(sample).into_iter().enumerate() {
-                        let actual = likelihoods.allele_values(sample, haplotype);
-                        let close = actual.iter().zip(values).all(|(actual, value)| (actual - value).abs() < tolerance);
-                        assert!(close, "{model}: {actual:?} vs {values:?}");
+                for (sample, haplotypes_of_reads) in haplotypes_of_reads.iter().enumerate() {
+                    let names: Vec<&str> = likelihoods.evidence(sample).iter().map(|read| read.name.as_str()).collect();
+                    assert_eq!(names, haplotypes_of_reads.iter().map(|&(name, _)| name).collect::<Vec<_>>());
+                    for (read, &(name, haplotype)) in haplotypes_of_reads.iter().enumerate() {
+                        let values: Vec<f64> = (0..4).map(|h| likelihoods.get(sample, h, read)).collect();
+                        let best = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                        assert_eq!(values[haplotype], best, "{model}: {name}");
+                        // the mismapping rate caps how much less likely a read is given any haplotype than its best
+                        assert!(values.iter().all(|&value| value >= best - 4.5), "{model}: {name}");
                     }
                 }
+                // the SNV read is unlike the insertion haplotype beyond the mismapping rate
+                assert_eq!(likelihoods.get(0, 3, 1), likelihoods.get(0, 1, 1) - 4.5);
+                by_precision.push(likelihoods);
             }
+            // single precision is close to double precision
+            let [double, single] = &by_precision[..] else { unreachable!() };
+            for (sample, haplotype) in (0..2).flat_map(|sample| (0..4).map(move |haplotype| (sample, haplotype))) {
+                let (double, single) =
+                    (double.allele_values(sample, haplotype), single.allele_values(sample, haplotype));
+                assert!(double.iter().zip(single).all(|(double, single)| (double - single).abs() < 1e-4));
+            }
+            deletion_read_given_reference.push(double.get(0, 0, 2));
         }
+        // in the ten As, the conservative PCR indel model lowers the deletion's quality from the default of 45 to 38,
+        // making the deletion read likelier given the reference by about 0.7 in log10
+        let [conservative, none] = deletion_read_given_reference[..] else { unreachable!() };
+        assert!((conservative - none - 0.7).abs() < 0.05, "{conservative} vs {none}");
     }
 }

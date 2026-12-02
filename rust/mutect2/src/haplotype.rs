@@ -1,14 +1,12 @@
 //! Haplotypes, their alignments to the reference, and the events (variants) they contain.
 
 use std::collections::BTreeMap;
-use std::hash::{Hash, Hasher};
 
 use crate::alignment::{bases_covering_ref_interval, trim_cigar_by_reference};
 use crate::genome::Interval;
 use crate::read::cigar::{Cigar, CigarBuilder, CigarOp};
 
-/// A candidate sequence of a region and its alignment to the reference.  Two haplotypes are equal if they have the
-/// same bases and are both or neither the reference.
+/// A candidate sequence of a region and its alignment to the reference
 #[derive(Clone, Debug)]
 pub struct Haplotype {
     pub bases: Vec<u8>,
@@ -22,24 +20,8 @@ pub struct Haplotype {
     pub alignment_start_hap_wrt_ref: usize,
     /// the assembly's estimate of the haplotype's support, higher being better
     pub score: f64,
-    /// the k-mer size of the graph the haplotype came from, for debugging
-    pub kmer_size: usize,
     /// the haplotype's events, once computed
     pub event_map: Option<EventMap>,
-}
-
-impl PartialEq for Haplotype {
-    fn eq(&self, other: &Self) -> bool {
-        self.is_reference == other.is_reference && self.bases == other.bases
-    }
-}
-
-impl Eq for Haplotype {}
-
-impl Hash for Haplotype {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.bases.hash(state);
-    }
 }
 
 impl Haplotype {
@@ -55,16 +37,7 @@ impl Haplotype {
         builder.add_all(cigar.elements());
         let cigar = builder.make();
         assert_eq!(cigar.read_length(), bases.len(), "CIGAR {cigar} doesn't match the haplotype's length");
-        Self {
-            bases,
-            is_reference,
-            location,
-            cigar,
-            alignment_start_hap_wrt_ref,
-            score: f64::NAN,
-            kmer_size: 0,
-            event_map: None,
-        }
+        Self { bases, is_reference, location, cigar, alignment_start_hap_wrt_ref, score: f64::NAN, event_map: None }
     }
 
     pub fn len(&self) -> usize {
@@ -102,7 +75,6 @@ impl Haplotype {
             new_start + self.alignment_start_hap_wrt_ref,
         );
         haplotype.score = self.score;
-        haplotype.kmer_size = self.kmer_size;
         Some(haplotype)
     }
 
@@ -283,17 +255,6 @@ impl EventMap {
             overlapping
         }
     }
-
-    /// The first of the events overlapping a position, as [`Self::overlapping_events`] lists them, without listing them
-    pub fn first_overlapping_event(&self, position: i64) -> Option<&Event> {
-        let overlapping =
-            || self.0.range(..=position).map(|(_, event)| event).filter(move |event| event.end() >= position);
-        // a deletion ending at the position is left out only if an insertion overlaps the position
-        let is_left_out = |event: &Event| {
-            event.is_simple_deletion() && event.end() == position && overlapping().any(Event::is_simple_insertion)
-        };
-        overlapping().find(|event| !is_left_out(event))
-    }
 }
 
 /// Two events with the same start applied one after the other, as one event.  One may be a SNP and the other an indel,
@@ -395,25 +356,6 @@ mod tests {
         // at the start of the insertion, the deletion ending there is excluded
         assert_eq!(map.overlapping_events(12), vec![&insertion]);
         assert_eq!((map.at(10), map.at(11), map.at(12)), (Some(&deletion), None, Some(&insertion)));
-
-        // the first overlapping event is the first of those listed
-        let snp = Event::new(0, 20, b"C".to_vec(), b"T".to_vec());
-        let spanning = Event::new(0, 18, b"GACG".to_vec(), b"G".to_vec());
-        let ending = Event::new(0, 30, b"TAC".to_vec(), b"T".to_vec());
-        let maps = [
-            map.clone(),
-            EventMap::new([snp.clone()]),
-            EventMap::new([spanning.clone(), Event::new(0, 25, b"G".to_vec(), b"GA".to_vec())]),
-            EventMap::new([ending.clone()]),
-            EventMap::new([ending, Event::new(0, 32, b"C".to_vec(), b"CA".to_vec())]),
-        ];
-        for map in &maps {
-            for position in 0..40 {
-                let first = map.overlapping_events(position).first().copied();
-                assert_eq!(map.first_overlapping_event(position), first, "{map:?} at {position}");
-            }
-        }
-        assert_eq!(EventMap::new([snp, spanning.clone()]).first_overlapping_event(20), Some(&spanning));
     }
 
     #[test]

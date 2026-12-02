@@ -28,7 +28,6 @@ use crate::io::location::open_vcf;
 use crate::read::Read;
 use crate::read::cigar::CigarOp;
 use crate::utils::bases::base_index;
-use crate::utils::java_format::java_double;
 
 /// Sites are looked up in blocks of this many loci
 const SITE_BLOCK_SIZE: i64 = 10_000;
@@ -192,10 +191,9 @@ impl PileupSummaryCollector {
         let Table { path, writer, .. } = &mut self.tables[table];
         writeln!(
             writer,
-            "{}\t{}\t{ref_count}\t{alt_count}\t{other_alt_count}\t{}",
+            "{}\t{}\t{ref_count}\t{alt_count}\t{other_alt_count}\t{frequency}",
             self.contigs.name(site.contig),
             site.start,
-            java_double(frequency)
         )
         .with_context(|| format!("can't write pileup summaries to {}", path.display()))
     }

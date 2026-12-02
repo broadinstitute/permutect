@@ -154,10 +154,11 @@ impl<E, A: Allele> AlleleLikelihoods<E, A> {
         maxima
     }
 
-    /// The best allele for each unit of evidence of each sample, where ties within the informative threshold of the best
-    /// likelihood go to the allele with the highest priority
-    pub fn best_alleles_breaking_ties(&self, priority: impl Fn(&A) -> f64) -> Vec<BestAllele> {
-        let priorities: Vec<f64> = self.alleles.iter().map(priority).collect();
+    /// The best allele for each unit of evidence of each sample: of the alleles whose likelihoods are within the
+    /// informative threshold of the highest, the one of the highest priority, then of the highest likelihood, and then
+    /// the first
+    pub fn best_alleles_breaking_ties<P: Ord>(&self, priority: impl Fn(&A) -> P) -> Vec<BestAllele> {
+        let priorities: Vec<P> = self.alleles.iter().map(priority).collect();
         (0..self.number_of_samples())
             .flat_map(|sample| (0..self.evidence_count(sample)).map(move |evidence| (sample, evidence)))
             .map(|(sample, evidence)| self.best_allele(sample, evidence, &priorities))
@@ -166,49 +167,30 @@ impl<E, A: Allele> AlleleLikelihoods<E, A> {
 
     /// The best allele for each unit of evidence of each sample, with ties going to the reference
     pub fn best_alleles(&self) -> Vec<BestAllele> {
-        self.best_alleles_breaking_ties(|allele| if allele.is_reference() { 1.0 } else { 0.0 })
+        self.best_alleles_breaking_ties(A::is_reference)
     }
 
-    /// The best allele for a unit of evidence, with ties within the informative threshold broken by priority
-    fn best_allele(&self, sample: usize, evidence: usize, priorities: &[f64]) -> BestAllele {
-        if self.alleles.is_empty() {
-            return BestAllele { sample, evidence, allele: None, confidence: 0.0 };
-        }
+    /// The best allele for a unit of evidence, with ties within the informative threshold broken by priority.  An
+    /// informative unit of evidence has no tie: no likelihood but the highest is within the threshold of it.
+    fn best_allele<P: Ord>(&self, sample: usize, evidence: usize, priorities: &[P]) -> BestAllele {
         let count = self.evidence_count(sample);
         let likelihood = |allele: usize| self.values[sample][allele * count + evidence];
-        let (mut best, mut second_best) = (0, 0);
-        let (mut best_likelihood, mut second_best_likelihood) = (likelihood(0), f64::NEG_INFINITY);
-        for allele in 1..self.alleles.len() {
-            let value = likelihood(allele);
+        let (mut best_likelihood, mut second_best_likelihood) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for value in (0..self.alleles.len()).map(likelihood) {
             if value > best_likelihood {
-                (second_best, second_best_likelihood) = (best, best_likelihood);
-                (best, best_likelihood) = (allele, value);
+                (best_likelihood, second_best_likelihood) = (value, best_likelihood);
             } else if value > second_best_likelihood {
-                (second_best, second_best_likelihood) = (allele, value);
+                second_best_likelihood = value;
             }
         }
-
-        let threshold = self.informative_threshold();
-        if best_likelihood - second_best_likelihood < threshold {
-            let (mut best_priority, mut second_best_priority) = (priorities[best], priorities[second_best]);
-            for (allele, &priority) in priorities.iter().enumerate() {
-                if allele == best || best_likelihood - likelihood(allele) > threshold {
-                    continue;
-                }
-                if priority > best_priority {
-                    (second_best, second_best_priority) = (best, best_priority);
-                    (best, best_priority) = (allele, priority);
-                } else if priority > second_best_priority {
-                    (second_best, second_best_priority) = (allele, priority);
-                }
-            }
-        }
-
-        let best_likelihood = likelihood(best);
-        let second_best_likelihood = if second_best != best { likelihood(second_best) } else { f64::NEG_INFINITY };
+        let tie = best_likelihood - self.informative_threshold();
+        let allele = (0..self.alleles.len())
+            .rev()
+            .filter(|&allele| likelihood(allele) >= tie)
+            .max_by(|&a, &b| priorities[a].cmp(&priorities[b]).then(likelihood(a).total_cmp(&likelihood(b))));
         let confidence =
             if best_likelihood == second_best_likelihood { 0.0 } else { best_likelihood - second_best_likelihood };
-        BestAllele { sample, evidence, allele: Some(best), confidence }
+        BestAllele { sample, evidence, allele, confidence }
     }
 
     /// Keep only the evidence that satisfies a predicate
@@ -280,7 +262,6 @@ impl<E: Clone, A: Allele> AlleleLikelihoods<E, A> {
             for old_alleles in old_alleles_of_each {
                 let start = sample_values.len();
                 sample_values.resize(start + kept.len(), f64::NEG_INFINITY);
-                // folding in the old alleles one at a time takes each unit of evidence's maxima in the old alleles' order
                 for &old in old_alleles {
                     let old_values = self.allele_values(sample, old);
                     for (maximum, &e) in sample_values[start..].iter_mut().zip(&kept) {
@@ -364,8 +345,10 @@ mod tests {
         // r2's reference and alt1 likelihoods differ by less than the threshold, so it's uninformative
         assert!(best[0].is_informative() && !best[2].is_informative());
         // breaking ties in favor of alt1 instead
-        let best = likelihoods().best_alleles_breaking_ties(|allele| if allele.0 == "alt1" { 1.0 } else { 0.0 });
+        let best = likelihoods().best_alleles_breaking_ties(|allele| allele.0 == "alt1");
         assert_eq!(best[2].allele, Some(1));
+        // and in favor of the likelier of alleles of the same priority
+        assert_eq!(likelihoods().best_alleles_breaking_ties(|_| 0)[2].allele, Some(0));
     }
 
     #[test]

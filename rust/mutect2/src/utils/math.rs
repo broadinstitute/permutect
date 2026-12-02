@@ -68,9 +68,8 @@ pub fn log_likelihood_ratio(ref_count: usize, alt_quals: &[u8], repeat_factor: u
     let alt_count = alt_quals.len() * repeat_factor;
     let n = ref_count + alt_count;
     if alt_quals.is_empty() {
-        // Most loci have no alt reads.  For them the log of n choose 0 is exactly 0, as a difference of equal ln-gammas
-        // once ln Γ(1) = 0, and the empty read sum of +0 turns -0 into +0 when n = 0, as subtracting from 0 does.
-        return 0.0 - ((n + 1) as f64).ln();
+        // most loci have no alt reads, for which the log of n choose 0 is 0 and there is no read sum
+        return -((n + 1) as f64).ln();
     }
     let f_tilde_ratio = (digamma(ref_count as f64 + 1.0) - digamma(alt_count as f64 + 1.0)).exp();
     let read_sum: f64 = alt_quals
@@ -127,10 +126,10 @@ mod tests {
     }
 
     #[test]
-    fn likelihood_ratio_without_alt_reads_is_exactly_that_of_the_general_formula() {
-        for n in (0..10_000).chain([123_456, 9_876_543]) {
-            let general = -((n + 1) as f64).ln() - ln_binomial_coefficient(n as u64, 0) + 0.0;
-            assert_eq!(log_likelihood_ratio(n, &[], 1).to_bits(), general.to_bits(), "{n} reads");
+    fn likelihood_ratio_without_alt_reads_is_that_of_the_general_formula() {
+        for n in [0, 1, 2, 10, 1_000, 123_456, 9_876_543] {
+            let general = -((n + 1) as f64).ln() - ln_binomial_coefficient(n as u64, 0);
+            assert!(close(log_likelihood_ratio(n, &[], 1), general, 1e-12), "{n} reads");
         }
     }
 

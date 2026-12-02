@@ -8,7 +8,6 @@ use std::collections::HashSet;
 
 use super::record::Label;
 use crate::features::Variant;
-use crate::utils::random::JavaRandom;
 use crate::variant::{extend_allele, is_base_allele, substitutions};
 
 /// Negative log10 population allele frequencies above this are rare enough for weak labels of artifacts
@@ -118,12 +117,12 @@ pub fn test_label(in_truth: Option<bool>) -> Label {
 pub struct TrainingBalance {
     non_artifacts_per_artifact: usize,
     unmatched_artifacts: [usize; 3],
-    random: JavaRandom,
+    random: fastrand::Rng,
 }
 
 impl TrainingBalance {
     pub fn new(non_artifacts_per_artifact: usize) -> Self {
-        Self { non_artifacts_per_artifact, unmatched_artifacts: [0; 3], random: JavaRandom::new(1) }
+        Self { non_artifacts_per_artifact, unmatched_artifacts: [0; 3], random: fastrand::Rng::with_seed(0) }
     }
 
     /// Settle the label of the next alt allele of training data, which is left out if `None`, and, for a non-artifact,
@@ -144,8 +143,7 @@ impl TrainingBalance {
             PendingLabel::ProbableArtifact { low_allele_fraction: false } => (Some(Label::Unlabeled), None),
             PendingLabel::NonArtifact { .. } if *unmatched > 0 => {
                 *unmatched -= 1;
-                let alt_count = NON_ARTIFACT_ALT_COUNTS.start
-                    + self.random.next_int(NON_ARTIFACT_ALT_COUNTS.end - NON_ARTIFACT_ALT_COUNTS.start);
+                let alt_count = self.random.i32(NON_ARTIFACT_ALT_COUNTS);
                 (Some(Label::Variant), Some(alt_count as usize))
             }
             PendingLabel::NonArtifact { otherwise } => (otherwise, None),
@@ -160,7 +158,7 @@ impl TrainingBalance {
 pub fn alt_alleles_in_truth(start: i64, alleles: &[Vec<u8>], truth: &[&Variant]) -> Vec<bool> {
     let reference = alleles[0].as_slice();
     let at_start: Vec<&Variant> = truth.iter().copied().filter(|variant| variant.start == start).collect();
-    // the longest reference allele, the call's if there's a tie
+    // the longest reference allele, of which the others are prefixes
     let longest = at_start
         .iter()
         .map(|variant| variant.reference_allele())
@@ -218,43 +216,30 @@ mod tests {
         variant
     }
 
-    /// GATK's PermutectDatasetEngineUnitTest.testAltAllelesMatchingTruth
     #[test]
     fn matching_truth() {
-        let mnv = variant(100, "AT", &["GC"]);
-        let first_snv = variant(100, "A", &["G"]);
+        let in_truth = |call: &Variant, truth: &[&Variant]| alt_alleles_in_truth(call.start, &call.alleles, truth);
+        let snv = variant(100, "A", &["G"]);
         let second_snv = variant(101, "T", &["C"]);
-        let multiallelic = variant(100, "AT", &["GC", "GT"]);
-        // a call, the truth records overlapping it, and whether each alt allele of the call is in the truth
-        let cases: Vec<(Variant, Vec<Variant>, Vec<bool>)> = vec![
-            // alleles match the same allele in the truth, after padding to a common ref allele
-            (first_snv.clone(), vec![first_snv.clone()], vec![true]),
-            (first_snv.clone(), vec![variant(100, "A", &["C"])], vec![false]),
-            (first_snv.clone(), vec![variant(100, "AT", &["GT"])], vec![true]),
-            (mnv.clone(), vec![mnv.clone()], vec![true]),
-            (variant(100, "ATC", &["A"]), vec![variant(100, "ATC", &["A"])], vec![true]),
-            // an MNV matches truth that splits it into SNVs, if the truth has each of its substituted bases, unfiltered
-            (mnv.clone(), vec![first_snv.clone(), second_snv.clone()], vec![true]),
-            (mnv.clone(), vec![first_snv.clone()], vec![false]),
-            (mnv.clone(), vec![second_snv.clone()], vec![false]),
-            (mnv.clone(), vec![first_snv.clone(), filtered(second_snv.clone())], vec![false]),
-            (mnv.clone(), vec![first_snv.clone(), variant(101, "T", &["A"])], vec![false]),
-            (variant(100, "ACG", &["TCA"]), vec![variant(100, "A", &["T"]), variant(102, "G", &["A"])], vec![true]),
-            // an SNV matches only the same SNV, not an MNV that contains it or truth starting before it
-            (first_snv.clone(), vec![mnv.clone()], vec![false]),
-            (second_snv.clone(), vec![mnv.clone()], vec![false]),
-            (first_snv.clone(), vec![variant(99, "CA", &["C"])], vec![false]),
-            // at a multiallelic site, an MNV and an SNV padded to the MNV's ref allele each match truth SNVs
-            (multiallelic.clone(), vec![first_snv.clone(), second_snv.clone()], vec![true, true]),
-            (multiallelic.clone(), vec![first_snv.clone()], vec![false, true]),
-            // filtered and symbolic truth alleles don't match
-            (first_snv.clone(), vec![filtered(first_snv.clone())], vec![false]),
-            (variant(100, "A", &["<DEL>"]), vec![variant(100, "A", &["<DEL>"])], vec![false]),
-        ];
-        for (call, truth, expected) in cases {
-            let truth: Vec<&Variant> = truth.iter().collect();
-            assert_eq!(alt_alleles_in_truth(call.start, &call.alleles, &truth), expected, "{call:?} vs {truth:?}");
-        }
+        let mnv = variant(100, "AT", &["GC"]);
+        // an allele matches the same unfiltered allele, after padding to a common ref allele
+        assert_eq!(in_truth(&snv, &[&snv]), [true]);
+        assert_eq!(in_truth(&snv, &[&variant(100, "AT", &["GT"])]), [true]);
+        assert_eq!(in_truth(&snv, &[&variant(100, "A", &["C"])]), [false]);
+        assert_eq!(in_truth(&snv, &[&filtered(snv.clone())]), [false]);
+        assert_eq!(in_truth(&variant(100, "A", &["<DEL>"]), &[&variant(100, "A", &["<DEL>"])]), [false]);
+        // but not an MNV that contains it, or truth starting before it
+        assert_eq!(in_truth(&snv, &[&mnv]), [false]);
+        assert_eq!(in_truth(&snv, &[&variant(99, "CA", &["C"])]), [false]);
+        // an MNV matches truth that has each of its substitutions as unfiltered SNVs
+        assert_eq!(in_truth(&mnv, &[&snv, &second_snv]), [true]);
+        let gapped = variant(100, "ACG", &["TCA"]);
+        assert_eq!(in_truth(&gapped, &[&variant(100, "A", &["T"]), &variant(102, "G", &["A"])]), [true]);
+        assert_eq!(in_truth(&mnv, &[&snv]), [false]);
+        assert_eq!(in_truth(&mnv, &[&snv, &filtered(second_snv)]), [false]);
+        assert_eq!(in_truth(&mnv, &[&snv, &variant(101, "T", &["A"])]), [false]);
+        // the alleles of a multiallelic call are matched separately
+        assert_eq!(in_truth(&variant(100, "AT", &["GC", "GT"]), &[&snv]), [false, true]);
     }
 
     fn evidence(tumor_af: f64, population_af: f64, tumor_log10_odds: f64) -> AlleleEvidence {

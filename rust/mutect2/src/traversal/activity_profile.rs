@@ -13,7 +13,6 @@ use std::ops::RangeInclusive;
 
 use super::activity::ActivityKind;
 use crate::genome::Interval;
-use crate::utils::random::{GATK_SEED, JavaRandom};
 
 /// A region extends this many loci past its last active locus, and inactive regions leave this many loci before the
 /// next active locus to pad its region
@@ -52,13 +51,13 @@ pub struct ActivityProfile {
     states: VecDeque<ActivityState>,
     /// for keeping a fraction of germline-only clusters, with its own generator so that the coin flips don't depend on
     /// how reads are downsampled
-    rng: JavaRandom,
+    rng: fastrand::Rng,
 }
 
 impl ActivityProfile {
     pub fn new(contig: usize, settings: ProfileSettings) -> Self {
         assert!(settings.max_region_size > 0, "the maximum region size must be positive");
-        Self { contig, settings, states: VecDeque::new(), rng: JavaRandom::new(GATK_SEED) }
+        Self { contig, settings, states: VecDeque::new(), rng: fastrand::Rng::with_seed(0) }
     }
 
     /// The last locus of the profile, if it isn't empty
@@ -178,28 +177,20 @@ impl ActivityProfile {
         let has_kind = |kind| self.states.iter().take(size).any(|state| state.kind == kind);
         let is_somatic = has_kind(ActivityKind::Somatic);
         let is_germline = !is_somatic && has_kind(ActivityKind::Germline);
-        let keep_germline = is_germline && self.rng.next_double() < self.settings.germline_fraction;
+        let keep_germline = is_germline && self.rng.f64() < self.settings.germline_fraction;
         (size, is_somatic || keep_germline)
     }
 
     /// Where to split a cluster of active states that extends past the maximum size: after the active state followed by
     /// the longest gap until the next active state, with ties going to later states, which make larger regions
     fn last_active_before_longest_gap(&self, first_active: usize, first_active_past_max_size: usize) -> usize {
-        let mut result = first_active;
-        let mut longest_gap = None;
-        let mut previous_active = first_active;
-        let states = self.states.range(first_active + 1..=first_active_past_max_size);
-        for (n, state) in (first_active + 1..).zip(states) {
-            if state.active {
-                let gap = n - previous_active - 1;
-                if longest_gap.is_none_or(|longest| gap >= longest) {
-                    result = previous_active;
-                    longest_gap = Some(gap);
-                }
-                previous_active = n;
-            }
-        }
-        result
+        let active = (first_active..=first_active_past_max_size).filter(|&n| self.states[n].active);
+        // max_by_key returns the last of equal maxima
+        active
+            .clone()
+            .zip(active.skip(1))
+            .max_by_key(|&(before, after)| after - before)
+            .map_or(first_active, |pair| pair.0)
     }
 }
 

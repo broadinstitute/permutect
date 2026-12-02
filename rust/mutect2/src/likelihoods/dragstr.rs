@@ -1,8 +1,8 @@
 //! DRAGstr gap penalties: the PairHMM's gap-open and gap-continuation penalties at each base of a read, from a model of
 //! the sample's indel errors in short tandem repeats by their period (the length of the repeat unit) and their number of
 //! repeats, as GATK's DragstrPairHMMInputScoreImputator imputes them from a model that CalibrateDragstrModel estimates.
-//! Each base takes the repeat of the period, up to the model's longest, with the most repeats that it's in or that
-//! starts at the next base, as GATK's DragstrReadSTRAnalyzer finds it, which replicates DRAGEN's.
+//! Each base takes the tandem repeat, of a period up to the model's longest, with the most repeats among those that
+//! it's in or that start at the next base, where an indel would follow it, the shorter period winning a tie.
 
 use std::path::Path;
 
@@ -97,163 +97,92 @@ impl DragstrParams {
     /// The gap-open and gap-continuation penalties of each base of a read: those of its most repeated tandem repeat,
     /// with the gap-open penalties capped, but for the last base's
     pub fn gap_penalties(&self, bases: &[u8]) -> (Vec<u8>, Vec<u8>) {
-        let length = bases.len();
-        let (periods, repeats) = most_repeated_periods(bases, self.max_period);
-        let mut gap_open = vec![0; length];
-        let mut gap_continuation = vec![0; length];
-        for position in 0..length.saturating_sub(1) {
-            // periods are at most the model's longest, and repeats at least 1
-            let repeats = (repeats[position] as usize).min(self.max_repeats);
-            (gap_open[position], gap_continuation[position]) =
-                self.penalties[(periods[position] - 1) * self.max_repeats + repeats - 1];
+        let mut penalties: Vec<(u8, u8)> = most_repeated_periods(bases, self.max_period)
+            .into_iter()
+            // every base has at least one repeat, of itself
+            .map(|(period, repeats)| {
+                self.penalties[(period - 1) * self.max_repeats + repeats.min(self.max_repeats) - 1]
+            })
+            .collect();
+        if let Some(last) = penalties.last_mut() {
+            *last = (GAP_OPEN_PENALTY_AT_END_OF_READ, GAP_CONTINUATION_PENALTY_AT_END_OF_READ);
         }
-        if length > 0 {
-            gap_open[length - 1] = GAP_OPEN_PENALTY_AT_END_OF_READ;
-            gap_continuation[length - 1] = GAP_CONTINUATION_PENALTY_AT_END_OF_READ;
-        }
-        (gap_open, gap_continuation)
+        penalties.into_iter().unzip()
     }
 }
 
 /// For each position of a sequence, the period, up to `max_period`, with the most repeats there, preferring the shorter
 /// on a tie, and its number of repeats
-fn most_repeated_periods(bases: &[u8], max_period: usize) -> (Vec<usize>, Vec<u32>) {
-    let mut periods = vec![1; bases.len()];
-    let mut most_repeats = repeats_of_period_one(bases);
-    for period in 2..=max_period {
-        for (position, repeats) in repeats_of_period(bases, period).into_iter().enumerate() {
-            if repeats > most_repeats[position] {
-                most_repeats[position] = repeats;
-                periods[position] = period;
+fn most_repeated_periods(bases: &[u8], max_period: usize) -> Vec<(usize, usize)> {
+    let mut most = vec![(1, 0); bases.len()];
+    for period in 1..=max_period {
+        for (most, repeats) in most.iter_mut().zip(repeats_of_period(bases, period)) {
+            if repeats > most.1 {
+                *most = (period, repeats);
             }
         }
     }
-    (periods, most_repeats)
+    most
 }
 
-/// For each position, the length of the longest homopolymer that contains it or starts at the next position
-fn repeats_of_period_one(bases: &[u8]) -> Vec<u32> {
-    let Some(last_position) = bases.len().checked_sub(1) else { return Vec::new() };
-    let mut repeats = vec![0; bases.len()];
-    // backward: the length of the homopolymer from each position on
-    let mut run = 1;
-    repeats[last_position] = 1;
-    for position in (0..last_position).rev() {
-        run = if bases[position] == bases[position + 1] { run + 1 } else { 1 };
-        repeats[position] = run;
-    }
-    // forward: every position of a homopolymer gets its length, and its last position, the next one's if longer
-    let mut previous_run = repeats[0];
-    for position in 1..=last_position {
-        if bases[position] == bases[position - 1] {
-            repeats[position] = previous_run;
-        } else {
-            let this_run = repeats[position];
-            if previous_run < this_run {
-                repeats[position - 1] = this_run;
-            }
-            previous_run = this_run;
+/// For each position, the most consecutive copies of any unit of `period` bases that contains the position or starts at
+/// the next position, or zero if the sequence is shorter than the period
+fn repeats_of_period(bases: &[u8], period: usize) -> Vec<usize> {
+    // the copies in each unit's run of consecutive copies, by the unit's start: first those up to the unit, and then,
+    // back from the run's last unit, all of them
+    let units = (bases.len() + 1).saturating_sub(period);
+    let unit = |start: usize| &bases[start..start + period];
+    let mut copies = vec![1; units];
+    for start in period..units {
+        if unit(start - period) == unit(start) {
+            copies[start] = copies[start - period] + 1;
         }
     }
-    repeats
-}
-
-/// For each position, the most repeats of any unit of `period` bases that contains it or starts at the next position,
-/// computed as GATK and DRAGEN do, including their counting one repeat fewer of a repeat at the start of the sequence
-fn repeats_of_period(bases: &[u8], period: usize) -> Vec<u32> {
-    let length = bases.len();
-    if length < period {
-        return vec![0; length];
-    }
-    // backward: the number of complete repeats from the unit starting at each position on, but for the last period - 1
-    // positions, which start no complete unit
-    let mut runs = vec![0u32; length + 1];
-    runs[length - period] = 1;
-    let (mut carry, mut matched) = (1, 0);
-    for position in (0..length - period).rev() {
-        if bases[position] == bases[position + period] {
-            matched += 1;
-            if matched == period {
-                carry += 1;
-                matched = 0;
-            }
-        } else {
-            carry = 1;
-            matched = 0;
-        }
-        runs[position] = carry;
-    }
-    // forward: every unit of a run of repeats gets the run's number of repeats
-    for cycle in 0..period {
-        let mut position = cycle;
-        while position < length {
-            let run = runs[position];
-            for _ in 1..run {
-                position += period;
-                runs[position] = run;
-            }
-            position += period;
+    for start in (0..units.saturating_sub(period)).rev() {
+        if unit(start) == unit(start + period) {
+            copies[start] = copies[start + period];
         }
     }
-    if runs[0] > 1 {
-        runs[0] -= 1;
-    }
-    // Each position gets the most repeats of the units starting from period - 1 positions before it through the next
-    // position, the position past the end counting as 1.  GATK keeps the window's values in a heap, which starts with
-    // the first period + 1 positions' (zeros for those past the end) and then slides one position at a time.
-    runs[length] = 1;
-    let mut repeats = vec![0; length];
-    let mut window = vec![0; period + 1];
-    window[0] = runs[0];
-    let mut most = runs[0];
-    let first_slide = period.min(length - 1);
-    for position in 0..first_slide {
-        window[position + 1] = runs[position + 1];
-        most = most.max(runs[position + 1]);
-        repeats[position] = most;
-    }
-    for (leaving, position) in (first_slide + 1..=length).enumerate() {
-        let (out, entering) = (runs[leaving], runs[position]);
-        if entering != out {
-            let slot = window.iter().position(|&value| value == out).expect("the leaving value is in the window");
-            window[slot] = entering;
-            most = *window.iter().max().expect("the window isn't empty");
-        }
-        repeats[position - 1] = most;
-    }
-    repeats
+    (0..bases.len())
+        .map(|position| {
+            let starts = (position + 1).saturating_sub(period)..(position + 2).min(units);
+            copies[starts].iter().copied().max().unwrap_or(0)
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn digits<T: std::fmt::Display>(values: &[T]) -> String {
-        values.iter().map(|value| value.to_string()).collect()
-    }
-
     fn analysis(bases: &str) -> (String, String) {
-        let (periods, repeats) = most_repeated_periods(bases.as_bytes(), 8);
-        (digits(&periods), digits(&repeats))
+        let (periods, repeats): (Vec<usize>, Vec<usize>) =
+            most_repeated_periods(bases.as_bytes(), 8).into_iter().unzip();
+        let digits = |values: Vec<usize>| values.iter().map(usize::to_string).collect();
+        (digits(periods), digits(repeats))
     }
 
     #[test]
-    fn the_examples_of_gatks_documentation() {
-        // the second A is followed by four ATs, and a repeat at the start counts one fewer
+    fn periods_and_repeats() {
+        // the second A is in AAA but followed by four ATs, and the A after the last T ends four TAs
         assert_eq!(analysis("AAATATATATAAA"), ("1222222222211".to_string(), "3444444444433".to_string()));
-        assert_eq!(analysis("ATATATATATATAT"), ("22222222222222".to_string(), "67777777777777".to_string()));
+        // a repeat at the start of the sequence counts all its copies
+        assert_eq!(analysis("ATATATATATATAT"), ("22222222222222".to_string(), "77777777777777".to_string()));
+        // the C before the Gs is in three ACs and followed by only two Gs
+        assert_eq!(analysis("ACACACGGT"), ("222222111".to_string(), "333333221".to_string()));
     }
 
     #[test]
     fn homopolymers_extend_to_the_previous_base() {
-        assert_eq!(repeats_of_period_one(b"ACCCGT"), [3, 3, 3, 3, 1, 1]);
-        assert_eq!(repeats_of_period_one(b"A"), [1]);
-        assert!(repeats_of_period_one(b"").is_empty());
+        assert_eq!(repeats_of_period(b"ACCCGT", 1), [3, 3, 3, 3, 1, 1]);
+        assert_eq!(repeats_of_period(b"A", 1), [1]);
+        assert!(repeats_of_period(b"", 1).is_empty());
     }
 
     #[test]
     fn sequences_shorter_than_the_period_have_no_repeats() {
         assert_eq!(repeats_of_period(b"ACG", 4), [0, 0, 0]);
+        assert_eq!(repeats_of_period(b"ACG", 3), [1, 1, 1]);
     }
 
     const MODEL: &str = "# a comment\n\
@@ -272,7 +201,7 @@ mod tests {
     fn models_parse() {
         let params = DragstrParams::parse(MODEL).unwrap();
         assert_eq!((params.max_period, params.max_repeats), (2, 3));
-        // gap-open penalties are capped at 40, and GCP's 2.5 rounds up as Java's Math.round does
+        // gap-open penalties are capped at 40, and penalties are rounded to the nearest integer, half away from zero
         assert_eq!(params.penalties, [(40, 10), (40, 10), (20, 10), (39, 5), (30, 5), (25, 3)]);
         assert!(DragstrParams::parse(&MODEL.replace("API:", "XYZ:")).is_err());
         assert!(DragstrParams::parse(&MODEL.replace("39.00  30.00  25.00", "39.00  30.00")).is_err());
@@ -286,7 +215,7 @@ mod tests {
         let (gap_open, gap_continuation) = params.gap_penalties(b"CAAAAG");
         assert_eq!(gap_open, [20, 20, 20, 20, 20, 45]);
         assert_eq!(gap_continuation, [10, 10, 10, 10, 10, 10]);
-        // the dinucleotide repeat of period 2, whose GCP of 2.5 rounds up as Java's Math.round does
+        // the dinucleotide repeat of period 2, whose GCP of 2.5 rounds to 3
         let (gap_open, gap_continuation) = params.gap_penalties(b"ACACACAC");
         assert_eq!(gap_open[1..7], [25; 6]);
         assert_eq!(gap_continuation[1..7], [3; 6]);

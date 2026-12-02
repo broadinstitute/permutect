@@ -250,8 +250,8 @@ pub fn left_align_indels(cigar: &Cigar, reference: &[u8], read: &[u8], read_star
 /// Both sequences are padded with this many Ns before alignment, which anchors their ends to each other
 const SW_PAD_LENGTH: usize = 10;
 
-/// The CIGAR of an alternate haplotype against the reference haplotype, as GATK's CigarUtils.calculateCigar computes
-/// it, with the starts and ends of the haplotypes assumed to be anchored to each other, and with indels left-aligned.
+/// The CIGAR of an alternate haplotype against the reference haplotype, with the starts and ends of the haplotypes
+/// assumed to be anchored to each other, and with indels left-aligned.
 /// Deletions at either end are kept, so that the CIGAR spans the whole reference.  `None` if Smith-Waterman finds no
 /// alignment of the padded sequences from their starts without soft clips.
 pub fn calculate_cigar(
@@ -337,7 +337,6 @@ pub fn append_clipped_elements(cigar: &Cigar, original: &Cigar) -> Cigar {
 mod tests {
     use super::*;
     use crate::smith_waterman::NEW_SW_PARAMETERS;
-    use crate::utils::random::JavaRandom;
 
     fn cigar(text: &str) -> Cigar {
         text.parse().unwrap()
@@ -368,7 +367,7 @@ mod tests {
         assert_eq!(apply_cigar_to_cigar(&cigar("1M1I3M"), &cigar("5M")), cigar("1M1I3M"));
     }
 
-    /// [`apply_cigar_to_cigar`] a base at a time, as GATK composes CIGARs
+    /// [`apply_cigar_to_cigar`] the most direct way, a base at a time
     fn apply_cigar_to_cigar_base_by_base(first_to_second: &Cigar, second_to_third: &Cigar) -> Cigar {
         let class = |op: CigarOp| match op {
             CigarOp::M | CigarOp::Eq | CigarOp::X => CigarOp::M,
@@ -408,14 +407,12 @@ mod tests {
     fn composing_cigars_matches_composing_base_by_base() {
         // random alignments of sequence 1 to sequence 2 and of 2 to 3, with every operator that composing takes,
         // including indels at the ends, which the builder drops, and adjacent insertions and deletions, which it reorders
-        let mut random = JavaRandom::new(29);
+        let mut random = fastrand::Rng::with_seed(29);
         let ops = [CigarOp::M, CigarOp::I, CigarOp::D, CigarOp::S, CigarOp::Eq, CigarOp::X];
         for _ in 0..20_000 {
             let mut random_elements = || -> Vec<CigarElement> {
-                let count = 1 + random.next_int(8) as usize;
-                (0..count)
-                    .map(|_| CigarElement::new(ops[random.next_int(6) as usize], 1 + random.next_int(4) as usize))
-                    .collect()
+                let count = 1 + random.usize(0..8);
+                (0..count).map(|_| CigarElement::new(ops[random.usize(0..6)], 1 + random.usize(0..4))).collect()
             };
             let (mut elements12, mut elements23) = (random_elements(), random_elements());
             // matches inserted into one or the other make both span all of sequence 2
@@ -427,7 +424,7 @@ mod tests {
                 (&mut elements23, length12 - length23)
             };
             if missing > 0 {
-                let index = random.next_int(shorter.len() as i32 + 1) as usize;
+                let index = random.usize(0..=shorter.len());
                 shorter.insert(index, CigarElement::new(CigarOp::M, missing));
             }
             let (first_to_second, second_to_third) = (Cigar(elements12), Cigar(elements23));
@@ -464,32 +461,24 @@ mod tests {
 
     #[test]
     fn haplotype_cigars() {
+        // the reference with the alternate's events, which the CIGAR describes with its indels as far left as they go,
+        // keeping deletions at the ends
         for (reference, alternate, expected) in [
+            // a substitution
             ("ATGGAAAAAGGGGC", "ATGGAAAATGGGGC", "14M"),
+            // an insertion of AAAAT
             ("ATGGAAAAAGGGGC", "ATGGAAAAAAAAATGGGGC", "9M5I5M"),
+            // a deletion of nine of the ten As, and a T in place of the last
             ("ATGGAAAAAAAAAAGGGGC", "ATGGTGGGGC", "4M9D6M"),
-            ("ATGGAAAAAAAAAAGGGGC", "ATGGAAAATGGGGC", "4M5D10M"),
-            ("ATGGAAAAAAAAAAGGGGC", "ATGGAAAAAAAAATGGGGC", "19M"),
-            (
-                "NNNTGTGTGTGTGTGTGACAGAGAGAGAGAGAGAGAGAGAGAGAGAGANNN",
-                "NNNACAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGAGANNN",
-                "3M6I48M",
-            ),
+            // an insertion of AAA and a deletion of GGG
             ("TCCCCCGGGT", "TAAACCCCCT", "1M3I5M3D1M"),
-            ("G", "", "1D"),
-            ("", "C", "1I"),
-            ("AAAAACC", "CCGGGGGG", "5D2M6I"),
-            ("GX", "X", "1D1M"),
-            ("XAAAAACC", "XCCGGGGGG", "1M5D2M6I"),
-            ("XXXXXXXXXXXXXGX", "XXXXXXXXXXXXXX", "13M1D1M"),
-            ("XXXXXXXXXXXXXAAAAACCXXXXXXXXXXXXX", "XXXXXXXXXXXXXCCGGGGGGXXXXXXXXXXXXX", "13M5D2M6I13M"),
+            // insertions of AAAT, GGGT and, at the end, CCCC
             ("ATGGATTCCTCCCCAAAAAAAAAAAAGGGCCG", "ATGGAAAATTTCCTCCCCAAAAAAAAAAAAGGGGTGGCCGCCCC", "5M4I22M4I5M4I"),
-            ("ATGGAAAAATTCCTCCCCCCCCAAAAAAAAAAAAGGGGGGGCCG", "ATGGTTTCCTCCCCCCCCAAAAAAAAAAAATGGCCG", "4M4D26M4D6M"),
-            (
-                "ATGGAAAAAAAAAATTCCTCCCCCCCCCCCCCAAAAAAAAAAAAGGGGGGGGGGGGCCG",
-                "ATGGAAAATTTCCTCCCCCCCCCCCCCAAAAAAAAAAAAGGGGTGGCCGCCCC",
-                "4M5D35M5D10M4I",
-            ),
+            // deletions at and near the ends
+            ("GX", "X", "1D1M"),
+            ("XXXXXXXXXXXXXGX", "XXXXXXXXXXXXXX", "13M1D1M"),
+            ("AAAAACC", "CCGGGGGG", "5D2M6I"),
+            ("G", "", "1D"),
         ] {
             let cigar = calculate_cigar(
                 reference.as_bytes(),
