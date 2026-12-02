@@ -323,6 +323,8 @@ def m2_arguments(working_dir, metadata_server_token: str = None, **inputs) -> li
         "blacklist_vcf": [],
         "common_variants_vcf": [],
         "truth_vcf": [],
+        "force_call_vcf": [],
+        "force_call_filtered_alleles": False,
         "reference": ["ref.fasta", "ref.fasta.fai", "ref.dict"],
         "make_training_dataset": False,
         "run_ob_filter": False,
@@ -379,9 +381,11 @@ def test_m2_calls_a_matched_normal_pair(tmp_path):
         "--initial-tumor-lod": ["4.0"],
         "--panel-of-normals": [],
         "--permutect-training-dataset": [],
+        "--alleles": [],
     }
     for flag, values in expected.items():
         assert argument_values(arguments, flag) == values, flag
+    assert "--force-call-filtered-alleles" not in arguments
     assert outputs["unfiltered_vcf_idx"] == outputs["unfiltered_vcf"] + ".tbi"
     assert task_output_globs(PERMUTECT_WDL, "M2") == {
         "tumor_pileups": "tumor-pileups.table",
@@ -412,6 +416,15 @@ def test_m2_makes_a_training_dataset(tmp_path):
     }
     for flag, values in expected.items():
         assert argument_values(arguments, flag) == values, flag
+
+
+@pytest.mark.parametrize("filtered_too", [True, False])
+def test_m2_force_calls_the_given_alleles(tmp_path, filtered_too):
+    arguments = m2_arguments(
+        tmp_path, force_call_vcf=["alleles.vcf.gz", "alleles.vcf.gz.tbi"], force_call_filtered_alleles=filtered_too
+    )
+    assert argument_values(arguments, "--alleles") == ["alleles.vcf.gz"]
+    assert ("--force-call-filtered-alleles" in arguments) == filtered_too
 
 
 def test_m2_gives_read_indices_only_if_every_sample_has_one(tmp_path):

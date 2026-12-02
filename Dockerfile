@@ -73,7 +73,7 @@ ADD --chmod=644 https://storage.googleapis.com/permutect/gatk-builds/gatk-for-v0
 
 # Mutect2, the Rust port in rust/mutect2, built for Linux on x86-64 as its README says, which scripts/permutect.wdl runs
 # unless its mutect2_override input names another binary.  Like the jar, it is checked on every build.
-ADD --chmod=755 https://storage.googleapis.com/permutect/mutect2-builds/mutect2-619b1ea /usr/local/bin/mutect2
+ADD --chmod=755 https://storage.googleapis.com/permutect/mutect2-builds/mutect2-6a89154 /usr/local/bin/mutect2
 # fail the build, not a WDL task, if the binary can't run here
 RUN mutect2 --version
 

@@ -87,6 +87,10 @@ workflow Permutect {
         # a truth VCF, which labels Mutect2's dataset, whether the training dataset or the test dataset, and with which
         # Concordance evaluates Permutect's calls.  It's genuinely optional and may be left unset.
         Array[File]? truth_vcf
+        # alleles that Mutect2 force-calls, as GATK's --alleles does: it calls them whatever their evidence.  Records
+        # with filters other than PASS are force-called only with force_call_filtered_alleles.
+        Array[File] force_call_vcf = []
+        Boolean force_call_filtered_alleles = false
 
         File? dragstr_model
         # Mutect2 collects F1R2 counts, from which learn_read_orientation_model learns the priors of GATK's read
@@ -166,7 +170,7 @@ workflow Permutect {
     # keeps the other elements, and select_all collects them.  Keep given_arrays and the indices into nonblank below in
     # the same order.
     Array[Array[File]] given_arrays = [primary_bam, control_bam, intervals, germline_resource, common_variants_vcf,
-        select_first([truth_vcf, []]), blacklist_vcf]
+        select_first([truth_vcf, []]), blacklist_vcf, force_call_vcf]
     scatter (given_array in given_arrays) {
         scatter (element in given_array) {
             if (element != "") {
@@ -188,7 +192,7 @@ workflow Permutect {
     # Each VCF with its index: [] without the VCF, the array as given if it has the index, and otherwise the VCF and its
     # index's path, the VCF's path plus .tbi if it's bgzipped or .idx if not.  Keep the VCFs' indices into nonblank above
     # and the indices into vcf_with_index below in the same order.
-    scatter (given_vcf in [nonblank[3], nonblank[4], nonblank[5], nonblank[6]]) {
+    scatter (given_vcf in [nonblank[3], nonblank[4], nonblank[5], nonblank[6], nonblank[7]]) {
         String vcf_path = if length(given_vcf) > 0 then "~{given_vcf[0]}" else ""
         Array[File] vcf_with_index = if length(given_vcf) == 1
             then [vcf_path, vcf_path + (if sub(vcf_path, "\\.b?gz$", "") != vcf_path then ".tbi" else ".idx")]
@@ -198,6 +202,7 @@ workflow Permutect {
     Array[File] common_variants_vcf_with_index = vcf_with_index[1]
     Array[File] truth_vcf_with_index = vcf_with_index[2]
     Array[File] blacklist_vcf_with_index = vcf_with_index[3]
+    Array[File] force_call_vcf_with_index = vcf_with_index[4]
     Boolean has_truth_vcf = length(truth_vcf_with_index) > 0
 
     # The reference FASTA and its companion files for this workflow's tasks: the index, the FASTA's path plus .fai; the
@@ -246,6 +251,8 @@ workflow Permutect {
                     blacklist_vcf = blacklist_vcf_with_index,
                     common_variants_vcf = common_variants_vcf_with_index,
                     truth_vcf = truth_vcf_with_index,
+                    force_call_vcf = force_call_vcf_with_index,
+                    force_call_filtered_alleles = force_call_filtered_alleles,
                     make_training_dataset = make_training_dataset,
                     run_ob_filter = run_orientation_bias_mixture_model_filter,
                     dragstr_model = dragstr_model_hack,
@@ -1006,6 +1013,8 @@ task M2 {
         Array[File] blacklist_vcf
         Array[File] common_variants_vcf
         Array[File] truth_vcf
+        Array[File] force_call_vcf = []
+        Boolean force_call_filtered_alleles = false
         # make a training dataset, rather than a test dataset, which truth_vcf labels if there is one
         Boolean make_training_dataset
         Boolean run_ob_filter
@@ -1042,6 +1051,7 @@ task M2 {
         blacklist_vcf: {localization_optional: true}
         common_variants_vcf: {localization_optional: true}
         truth_vcf: {localization_optional: true}
+        force_call_vcf: {localization_optional: true}
     }
 
     command <<<
@@ -1090,6 +1100,7 @@ task M2 {
         blacklist=(~{sep=" " blacklist_vcf})
         common_variants=(~{sep=" " common_variants_vcf})
         truth=(~{sep=" " truth_vcf})
+        force_call=(~{sep=" " force_call_vcf})
 
         # the reads, with their indices if every sample's has one, and the normal's, all of whose samples are normals
         args=(-I "${tumor[0]}")
@@ -1127,6 +1138,9 @@ task M2 {
         if [[ ${#truth[@]} -gt 0 ]]; then
             args+=(~{if make_training_dataset then "--permutect-training-truth" else "--permutect-test-truth"} "${truth[0]}")
         fi
+        if [[ ${#force_call[@]} -gt 0 ]]; then
+            args+=(--alleles "${force_call[0]}")
+        fi
 
         "$mutect2" \
             -R ~{reference[0]} \
@@ -1134,6 +1148,7 @@ task M2 {
             ~{"-L " + intervals} \
             ~{"--dragstr-params-path " + dragstr_model} \
             ~{if run_ob_filter then "--f1r2-tar-gz f1r2.tar.gz" else ""} \
+            ~{if force_call_filtered_alleles then "--force-call-filtered-alleles" else ""} \
             ~{if make_training_dataset then "--permutect-training-dataset dataset.txt" else "--permutect-test-dataset dataset.txt"} \
             -O output.vcf.gz \
             --threads "$(getconf _NPROCESSORS_ONLN)" \
