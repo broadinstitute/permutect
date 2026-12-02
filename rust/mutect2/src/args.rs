@@ -48,6 +48,10 @@ pub struct Mutect2Args {
     #[arg(long = "normal-sample", visible_alias = "normal")]
     pub normal_samples: Vec<String>,
 
+    /// Inputs, each also given exactly as with -I, all of whose samples are normals
+    #[arg(long = "normal-input")]
+    pub normal_inputs: Vec<PathBuf>,
+
     /// VCF of germline variants with their population allele frequencies (AF)
     #[arg(long)]
     pub germline_resource: Option<PathBuf>,

@@ -32,7 +32,8 @@ mutect2 -R ref.fasta -I tumor.bam -I normal.bam --normal-sample NORMAL --germlin
     --f1r2-tar-gz f1r2.tar.gz --permutect-test-dataset test-dataset.txt
 ```
 
-`mutect2 --help` lists them all.  `--linked-de-bruijn-graph` is accepted and does nothing.  Regions are called on
+`mutect2 --help` lists them all.  Instead of naming the normal's samples, `--normal-input normal.bam` makes every sample
+of an input a normal.  `--linked-de-bruijn-graph` is accepted and does nothing.  Regions are called on
 `--threads` threads; the output doesn't depend on their number.
 
 ### Reading from buckets

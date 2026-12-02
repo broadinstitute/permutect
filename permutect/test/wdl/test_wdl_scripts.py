@@ -310,10 +310,11 @@ def test_permutect_filtering_gives_filter_variants_its_models():
         assert tool_words[tool_words.index("--" + name) + 1] == path
 
 
-def m2_arguments(working_dir, **inputs) -> list[str]:
+def m2_arguments(working_dir, metadata_server_token: str = None, **inputs) -> list[str]:
     """
-    The arguments that the M2 task gives Mutect2, given inputs that override these defaults, with fakes of Mutect2, of
-    GATK, which names the normal's sample NORMAL, and of python3, which finds no GCP metadata server
+    The arguments that the M2 task gives Mutect2, given inputs that override these defaults, with fakes of Mutect2,
+    which also writes its environment to environment.txt, and of curl, which gets metadata_server_token from the GCP
+    metadata server or, if it's None, finds no metadata server
     """
     defaults = {
         "tumor_reads": ["tumor.bam"],
@@ -329,10 +330,14 @@ def m2_arguments(working_dir, **inputs) -> list[str]:
         "pileups_max_population_af": 0.99,
     }
     command = fill_placeholders(task_command(PERMUTECT_WDL, "M2"), defaultdict(lambda: None, defaults | inputs))
+    # curl's exit code when it can't resolve the host
+    fake_curl = "#!/bin/bash\nexit 6\n"
+    if metadata_server_token is not None:
+        write_token = f"printf '%s' {shlex.quote(metadata_server_token)} > \"$2\""
+        fake_curl = f'#!/bin/bash\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && {write_token}; shift; done\n'
     fake_tools = {
-        "mutect2": '#!/bin/bash\nprintf "%s\\n" "$@" > arguments.txt\n',
-        "gatk": '#!/bin/bash\nwhile [ $# -gt 0 ]; do [ "$1" = -O ] && printf NORMAL > "$2"; shift; done\n',
-        "python3": "#!/bin/bash\nexit 1\n",
+        "mutect2": '#!/bin/bash\nprintf "%s\\n" "$@" > arguments.txt\nenv > environment.txt\n',
+        "curl": fake_curl,
     }
     result = run_bash(command, working_dir, fake_tools)
     assert result.returncode == 0, result.stderr.decode()
@@ -360,7 +365,7 @@ def test_m2_calls_a_matched_normal_pair(tmp_path):
         "-R": ["ref.fasta"],
         "-I": ["tumor.bam", "normal.bam"],
         "--read-index": ["tumor.bai", "normal.bai"],
-        "--normal-sample": ["NORMAL"],
+        "--normal-input": ["normal.bam"],
         "--germline-resource": ["gnomad.vcf.gz"],
         "--common-variants-for-pileup-summaries": ["common.vcf.gz"],
         "--pileup-summaries-max-population-af": ["0.99"],
@@ -399,7 +404,7 @@ def test_m2_makes_a_training_dataset(tmp_path):
         "--permutect-training-dataset": [task_output_files(PERMUTECT_WDL, "M2")["dataset"]],
         "--permutect-training-truth": ["truth.vcf"],
         "--read-index": [],
-        "--normal-sample": [],
+        "--normal-input": [],
         "--common-variants-for-pileup-summaries": [],
         "--f1r2-tar-gz": [],
         "--permutect-test-dataset": [],
@@ -413,6 +418,17 @@ def test_m2_gives_read_indices_only_if_every_sample_has_one(tmp_path):
     arguments = m2_arguments(tmp_path, tumor_reads=["tumor.bam", "tumor.bai"], normal_reads=["normal.bam"])
     assert argument_values(arguments, "-I") == ["tumor.bam", "normal.bam"]
     assert argument_values(arguments, "--read-index") == []
+
+
+def test_m2_reads_buckets_with_the_metadata_servers_token(tmp_path):
+    token = '{"access_token":"ya29.token","expires_in":3599,"token_type":"Bearer"}'
+    m2_arguments(tmp_path, metadata_server_token=token, gcs_project_for_requester_pays="billing-project")
+    lines = (tmp_path / "environment.txt").read_text().splitlines()
+    environment = dict(line.split("=", 1) for line in lines if "=" in line)
+    assert (tmp_path / "token.json").read_text() == token
+    assert os.path.samefile(environment["HTS_AUTH_LOCATION"], tmp_path / "token.json")
+    assert environment["GCS_OAUTH_TOKEN"] == "ya29.token"
+    assert environment["GCS_REQUESTER_PAYS_PROJECT"] == "billing-project"
 
 
 def compare_command(working_dir) -> str:

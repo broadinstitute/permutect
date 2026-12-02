@@ -132,6 +132,28 @@ impl ReadsInputs {
         &self.samples
     }
 
+    /// Whether each sample is a normal: one of the normal samples, or a sample of one of the normal inputs, each one of
+    /// the inputs' paths exactly as it was given
+    pub fn is_normal(&self, normal_samples: &[String], normal_inputs: &[PathBuf]) -> Result<Vec<bool>> {
+        let mut normals: HashSet<&str> = HashSet::new();
+        for normal in normal_samples {
+            ensure!(
+                self.samples.contains(normal),
+                "normal sample {normal} is not in the reads' headers, whose samples are {:?}",
+                self.samples
+            );
+            normals.insert(normal);
+        }
+        for path in normal_inputs {
+            let file = self.files.iter().find(|file| file.path == *path).ok_or_else(|| {
+                anyhow!("normal input {} is not one of the reads inputs given with -I", path.display())
+            })?;
+            ensure!(!file.read_groups.is_empty(), "normal input {} has no read groups", path.display());
+            normals.extend(file.read_groups.values().map(|&read_group| self.read_groups[read_group].sample.as_str()));
+        }
+        Ok(self.samples.iter().map(|sample| normals.contains(sample.as_str())).collect())
+    }
+
     pub fn read_groups(&self) -> &[ReadGroup] {
         &self.read_groups
     }
@@ -548,14 +570,20 @@ mod tests {
         }
     }
 
-    /// A coordinate-sorted, indexed BAM on contig "1" of reads with names, starts and lengths of matching bases
+    /// A coordinate-sorted, indexed BAM on contig "1" of the sample "tumor"'s reads with names, starts and lengths of
+    /// matching bases
     fn write_bam(dir: &Path, reads: &[(&str, i64, u32)]) -> PathBuf {
+        write_sample_bam(dir, "tumor", reads)
+    }
+
+    /// [`write_bam`] of another sample's reads
+    fn write_sample_bam(dir: &Path, sample: &str, reads: &[(&str, i64, u32)]) -> PathBuf {
         use rust_htslib::bam::header::HeaderRecord;
         use rust_htslib::bam::record::{Cigar as HtsCigar, CigarString};
         let path = dir.join("reads.bam");
         let mut header = bam::Header::new();
         header.push_record(HeaderRecord::new(b"SQ").push_tag(b"SN", "1").push_tag(b"LN", 3_000_000));
-        header.push_record(HeaderRecord::new(b"RG").push_tag(b"ID", "rg").push_tag(b"SM", "tumor"));
+        header.push_record(HeaderRecord::new(b"RG").push_tag(b"ID", "rg").push_tag(b"SM", sample));
         let mut writer = bam::Writer::from_path(&path, &header, bam::Format::Bam).unwrap();
         for &(name, start, length) in reads {
             let mut record = bam::Record::new();
@@ -658,6 +686,20 @@ mod tests {
         let names: Vec<String> =
             inputs.query(&[Interval::new(0, 1, 2_000)]).unwrap().map(|read| read.unwrap().name).collect();
         assert_eq!(names, ["a1", "b1", "a2", "b2", "b3", "a3"]);
+    }
+
+    #[test]
+    fn normals_are_the_normal_samples_and_the_samples_of_the_normal_inputs() {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let tumor = write_sample_bam(dirs[0].path(), "tumor", &[("t", 1_000, 50)]);
+        let normal = write_sample_bam(dirs[1].path(), "normal", &[("n", 1_000, 50)]);
+        let inputs = ReadsInputs::open(&[tumor, normal.clone()], &[], Path::new("unused.fasta")).unwrap();
+        assert_eq!(inputs.samples(), ["normal", "tumor"]);
+        assert_eq!(inputs.is_normal(&["normal".to_string()], &[]).unwrap(), [true, false]);
+        assert_eq!(inputs.is_normal(&[], std::slice::from_ref(&normal)).unwrap(), [true, false]);
+        assert_eq!(inputs.is_normal(&[], &[]).unwrap(), [false, false]);
+        assert!(inputs.is_normal(&["other".to_string()], &[]).is_err());
+        assert!(inputs.is_normal(&[], &[PathBuf::from("other.bam")]).is_err());
     }
 
     #[test]

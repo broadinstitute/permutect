@@ -42,10 +42,12 @@ FROM base
 
 WORKDIR /app
 
-# Java for GATK, and the one library that bcftools links to that the base image lacks
+# Java for GATK, the one library that bcftools links to that the base image lacks, and curl, with which the WDL's M2
+# task gets the access token for reading from buckets
 RUN apt-get update && apt-get install --no-install-recommends -y \
     openjdk-17-jre-headless \
     libcurl3t64-gnutls \
+    curl \
     && rm -rf /var/lib/apt/lists/*
 
 ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
@@ -71,7 +73,7 @@ ADD --chmod=644 https://storage.googleapis.com/permutect/gatk-builds/gatk-for-v0
 
 # Mutect2, the Rust port in rust/mutect2, built for Linux on x86-64 as its README says, which scripts/permutect.wdl runs
 # unless its mutect2_override input names another binary.  Like the jar, it is checked on every build.
-ADD --chmod=755 https://storage.googleapis.com/permutect/mutect2-builds/mutect2-ec4ff42 /usr/local/bin/mutect2
+ADD --chmod=755 https://storage.googleapis.com/permutect/mutect2-builds/mutect2-619b1ea /usr/local/bin/mutect2
 # fail the build, not a WDL task, if the binary can't run here
 RUN mutect2 --version
 

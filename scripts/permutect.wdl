@@ -131,7 +131,7 @@ workflow Permutect {
         String? gcs_project_for_requester_pays
         # Mutect2's binary, built for Linux on x86-64, or by default the mutect2 on the PATH of permutect_docker
         File? mutect2_override
-        # a GATK jar for the GATK tools that split the intervals, name the normal's samples and merge Mutect2's scatters
+        # a GATK jar for the GATK tools that split the intervals and merge Mutect2's scatters
         File? gatk_override
         String permutect_docker
         # Each task has its own preemptible input, the number of preemptible (spot) VMs to try on Google before a
@@ -246,7 +246,6 @@ workflow Permutect {
                     dragstr_model = dragstr_model_hack,
                     m2_extra_args = m2_extra_args,
                     mutect2_override = mutect2_override_hack,
-                    gatk_override = gatk_override_hack,
                     gcs_project_for_requester_pays = gcs_project_for_requester_pays_hack,
                     # the reference, which M2 localizes, and a few small files
                     disk_space = ceil(size(reference, "GB")) + 6,
@@ -1015,7 +1014,6 @@ task M2 {
         Float pileups_max_population_af = 0.99
 
         File? mutect2_override
-        File? gatk_override
         String? gcs_project_for_requester_pays
 
         String permutect_docker
@@ -1044,7 +1042,6 @@ task M2 {
     command <<<
         set -euo pipefail
 
-        export GATK_LOCAL_JAR=~{default="/root/gatk.jar" gatk_override}
         mutect2=mutect2
         mutect2_override="~{mutect2_override}"
         if [[ -n "$mutect2_override" ]]; then
@@ -1061,9 +1058,9 @@ task M2 {
         # rereads from token.json as the token expires, and which this loop refreshes every minute.  Off Google Cloud
         # there's no metadata server, and the inputs are local files.
         fetch_token() {
-            python3 -c "import sys, urllib.request; request = urllib.request.Request(sys.argv[1], headers={'Metadata-Flavor': 'Google'}); sys.stdout.buffer.write(urllib.request.urlopen(request, timeout=10).read())" \
+            curl -sf --max-time 10 -H 'Metadata-Flavor: Google' -o token.json.tmp \
                 http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token \
-                > token.json.tmp 2> /dev/null && mv token.json.tmp token.json
+                && mv token.json.tmp token.json
         }
         if fetch_token; then
             export HTS_AUTH_LOCATION=$PWD/token.json
@@ -1076,7 +1073,8 @@ task M2 {
             # htslib bills the project only given a token in GCS_OAUTH_TOKEN, which it never rereads, so such a scatter
             # must finish within the hour that the token lasts
             export GCS_REQUESTER_PAYS_PROJECT=$requester_pays_project
-            GCS_OAUTH_TOKEN=$(python3 -c "import json; print(json.load(open('token.json'))['access_token'])")
+            # the value of access_token in the JSON that the metadata server returns
+            GCS_OAUTH_TOKEN=$(sed -n 's/.*"access_token" *: *"\([^"]*\)".*/\1/p' token.json)
             export GCS_OAUTH_TOKEN
         fi
 
@@ -1088,19 +1086,12 @@ task M2 {
         common_variants=(~{sep=" " common_variants_vcf})
         truth=(~{sep=" " truth_vcf})
 
-        # the reads, with their indices if every sample's has one, and the normal's samples, whose names GATK reads from
-        # its header
+        # the reads, with their indices if every sample's has one, and the normal's, all of whose samples are normals
         args=(-I "${tumor[0]}")
         indices=("${tumor[1]:-}")
         if [[ ${#normal[@]} -gt 0 ]]; then
-            args+=(-I "${normal[0]}")
+            args+=(-I "${normal[0]}" --normal-input "${normal[0]}")
             indices+=("${normal[1]:-}")
-            gatk --java-options "-Xmx1000m" GetSampleName -R ~{reference[0]} -I "${normal[0]}" \
-                -O normal_names.txt ~{"--gcs-project-for-requester-pays " + gcs_project_for_requester_pays}
-            # one name per line, the last without a newline, which read reports as a failure after reading it
-            while IFS= read -r name || [[ -n "$name" ]]; do
-                args+=(--normal-sample "$name")
-            done < normal_names.txt
         fi
         read_indices=()
         for index in "${indices[@]}"; do

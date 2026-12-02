@@ -10,7 +10,7 @@ pub mod regions;
 
 use std::path::PathBuf;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 
 use crate::args::Mutect2Args;
 use crate::features::VariantSource;
@@ -53,15 +53,7 @@ pub struct Traversal {
 impl Traversal {
     /// A traversal of sorted, disjoint intervals
     pub fn new(inputs: ReadsInputs, intervals: Vec<Interval>, args: &Mutect2Args) -> Result<Self> {
-        let samples = inputs.samples();
-        for normal in &args.normal_samples {
-            if !samples.contains(normal) {
-                return Err(anyhow!(
-                    "normal sample {normal} is not in the reads' headers, whose samples are {samples:?}"
-                ));
-            }
-        }
-        let is_normal: Vec<bool> = samples.iter().map(|sample| args.normal_samples.contains(sample)).collect();
+        let is_normal = inputs.is_normal(&args.normal_samples, &args.normal_inputs)?;
         let contigs = inputs.contigs();
         let open_resource =
             |path: &Option<PathBuf>| path.as_deref().map(|path| VariantSource::open(path, contigs)).transpose();
@@ -83,7 +75,7 @@ impl Traversal {
             max_region_size: args.regions.max_assembly_region_size,
             germline_fraction: args.activity.genotype_germline_sites_fraction,
         };
-        let outputs = TraversalOutputs::new(args, contigs, samples, &is_normal)?;
+        let outputs = TraversalOutputs::new(args, contigs, inputs.samples(), &is_normal)?;
         let open_reference = || -> Result<CachedReference> {
             Ok(CachedReference::new(Reference::open(&args.reference, contigs)?, REFERENCE_BLOCK_SIZE))
         };
