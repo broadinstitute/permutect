@@ -44,6 +44,10 @@ pub struct Mutect2Args {
     #[arg(short = 'L', long = "intervals")]
     pub intervals: Vec<String>,
 
+    /// Intervals not to call, in the same forms as -L, excluded from the intervals to call or the whole genome
+    #[arg(long = "exclude-intervals", visible_alias = "XL")]
+    pub exclude_intervals: Vec<String>,
+
     /// Sample names of the normals.  The other samples are tumors.
     #[arg(long = "normal-sample", visible_alias = "normal")]
     pub normal_samples: Vec<String>,
@@ -247,6 +251,8 @@ mod tests {
             "calls.vcf",
             "-L",
             "chr1",
+            "-XL",
+            "chr1:5-10",
             "-normal",
             "NORMAL",
             "-linked-de-bruijn-graph",
@@ -268,6 +274,7 @@ mod tests {
         assert_eq!(args.assembly.max_mnp_distance, 0);
         assert_eq!(args.genotyping.normal_lod, -1.5);
         assert_eq!(args.intervals, ["chr1"]);
+        assert_eq!(args.exclude_intervals, ["chr1:5-10"]);
     }
 
     #[test]

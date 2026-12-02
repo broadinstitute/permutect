@@ -44,7 +44,8 @@ pub fn run(args: Mutect2Args) -> Result<()> {
     let inputs = ReadsInputs::open(&args.inputs, &args.read_indices, &args.reference)?;
     let contigs = inputs.contigs().clone();
     let reference = Reference::open(&args.reference, &contigs)?;
-    let intervals = load_intervals(&args.intervals, &contigs, |contig| reference.has_contig(contig))?;
+    let intervals =
+        load_intervals(&args.intervals, &args.exclude_intervals, &contigs, |contig| reference.has_contig(contig))?;
     let mut traversal = Traversal::new(inputs, intervals, &args)?;
     let is_normal = traversal.is_normal().to_vec();
     let mut writer = VcfWriter::create(&args.output, &contigs, traversal.samples(), &is_normal)?;

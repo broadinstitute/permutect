@@ -1,5 +1,6 @@
-//! The intervals to call, from `-L` arguments: Picard interval lists, BED files, files of interval strings, any of
-//! them local or URLs and plain or gzipped, or interval strings such as `chr1`, `chr1:100` and `chr1:100-200`.
+//! The intervals to call, from `-L` arguments, less those of `-XL` arguments: Picard interval lists, BED files, files
+//! of interval strings, any of them local or URLs and plain or gzipped, or interval strings such as `chr1`, `chr1:100`
+//! and `chr1:100-200`.
 
 use std::path::Path;
 
@@ -8,28 +9,63 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use crate::genome::{Contigs, Interval};
 use crate::io::location::{is_url, open_text};
 
-/// The union of the intervals that the specs name, sorted and with overlapping or abutting intervals merged, or every
-/// contig of the reads that the reference has, in full, if there are no specs.  Intervals must lie on contigs that the
-/// reference has.
+/// The union of the intervals that the specs name, or every contig of the reads that the reference has, in full, if
+/// there are no specs, less the union of the intervals that the excluded specs name, sorted and with overlapping or
+/// abutting intervals merged.  Intervals to call must lie on contigs that the reference has, and some must be left.
 pub fn load_intervals(
     specs: &[String],
+    excluded_specs: &[String],
     contigs: &Contigs,
     has_contig: impl Fn(usize) -> bool,
 ) -> Result<Vec<Interval>> {
-    if specs.is_empty() {
-        return Ok((0..contigs.len())
-            .filter(|&contig| has_contig(contig))
-            .map(|contig| contigs.whole(contig))
-            .collect());
+    let intervals = if specs.is_empty() {
+        (0..contigs.len()).filter(|&contig| has_contig(contig)).map(|contig| contigs.whole(contig)).collect()
+    } else {
+        let intervals = parse_specs(specs, contigs)?;
+        if let Some(interval) = intervals.iter().find(|interval| !has_contig(interval.contig)) {
+            bail!("contig {} of the intervals is not in the reference", contigs.name(interval.contig));
+        }
+        merge(intervals)
+    };
+    if excluded_specs.is_empty() {
+        return Ok(intervals);
     }
+    let remaining = subtract(intervals, &merge(parse_specs(excluded_specs, contigs)?));
+    ensure!(!remaining.is_empty(), "the excluded intervals leave no intervals to call");
+    Ok(remaining)
+}
+
+fn parse_specs(specs: &[String], contigs: &Contigs) -> Result<Vec<Interval>> {
     let mut intervals = Vec::new();
     for spec in specs {
         intervals.extend(parse_spec(spec, contigs).with_context(|| format!("invalid intervals {spec}"))?);
     }
-    if let Some(interval) = intervals.iter().find(|interval| !has_contig(interval.contig)) {
-        bail!("contig {} of the intervals is not in the reference", contigs.name(interval.contig));
+    Ok(intervals)
+}
+
+/// The parts of sorted, merged intervals outside other sorted, merged intervals
+fn subtract(intervals: Vec<Interval>, excluded: &[Interval]) -> Vec<Interval> {
+    let mut remaining = Vec::with_capacity(intervals.len());
+    // the first excluded interval that doesn't end before the current interval, which is all that later intervals need
+    let mut first = 0;
+    for mut interval in intervals {
+        while first < excluded.len()
+            && (excluded[first].contig, excluded[first].end) < (interval.contig, interval.start)
+        {
+            first += 1;
+        }
+        for cut in excluded[first..].iter().take_while(|cut| cut.contig == interval.contig && cut.start <= interval.end)
+        {
+            if cut.start > interval.start {
+                remaining.push(Interval::new(interval.contig, interval.start, cut.start - 1));
+            }
+            interval.start = interval.start.max(cut.end + 1);
+        }
+        if interval.start <= interval.end {
+            remaining.push(interval);
+        }
     }
-    Ok(merge(intervals))
+    remaining
 }
 
 /// Sort intervals and merge those that overlap or abut
@@ -139,15 +175,41 @@ mod tests {
     fn intervals_lie_on_contigs_of_the_reference() {
         let contigs = contigs();
         let has_first = |contig: usize| contig == 0;
-        assert_eq!(load_intervals(&[], &contigs, has_first).unwrap(), vec![Interval::new(0, 1, 1000)]);
-        assert!(load_intervals(&["HLA-A*01:01:10-20".to_string()], &contigs, has_first).is_err());
+        assert_eq!(load_intervals(&[], &[], &contigs, has_first).unwrap(), vec![Interval::new(0, 1, 1000)]);
+        assert!(load_intervals(&["HLA-A*01:01:10-20".to_string()], &[], &contigs, has_first).is_err());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("intervals.bed.gz");
         let mut writer = rust_htslib::bgzf::Writer::from_path(&path).unwrap();
         std::io::Write::write_all(&mut writer, b"1\t99\t200\n").unwrap();
         drop(writer);
         let spec = path.display().to_string();
-        assert_eq!(load_intervals(&[spec], &contigs, has_first).unwrap(), vec![Interval::new(0, 100, 200)]);
+        assert_eq!(load_intervals(&[spec], &[], &contigs, has_first).unwrap(), vec![Interval::new(0, 100, 200)]);
+    }
+
+    #[test]
+    fn excluded_intervals_are_cut_out() {
+        let contigs = contigs();
+        let specs = |texts: &[&str]| texts.iter().map(|text| text.to_string()).collect::<Vec<_>>();
+        let load = |included: &[&str], excluded: &[&str]| {
+            load_intervals(&specs(included), &specs(excluded), &contigs, |_| true)
+        };
+        // from the whole genome, and from intervals: one in the middle, one at an end, one in full, one not at all
+        assert_eq!(
+            load(&[], &["1:101-200", "HLA-A*01:01"]).unwrap(),
+            vec![Interval::new(0, 1, 100), Interval::new(0, 201, 1000)]
+        );
+        assert_eq!(
+            load(&["1:1-100", "1:201-300", "1:401-500", "HLA-A*01:01:1-50"], &["1:51-60", "1:290-450", "1:480-520"])
+                .unwrap(),
+            vec![
+                Interval::new(0, 1, 50),
+                Interval::new(0, 61, 100),
+                Interval::new(0, 201, 289),
+                Interval::new(0, 451, 479),
+                Interval::new(1, 1, 50)
+            ]
+        );
+        assert!(load(&["1:1-100"], &["1:1-200"]).is_err());
     }
 
     #[test]

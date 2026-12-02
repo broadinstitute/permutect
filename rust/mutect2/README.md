@@ -34,7 +34,8 @@ mutect2 -R ref.fasta -I tumor.bam -I normal.bam --normal-sample NORMAL --germlin
 
 `mutect2 --help` lists them all.  Instead of naming the normal's samples, `--normal-input normal.bam` makes every sample
 of an input a normal.  `--alleles given.vcf` force-calls the alleles of a VCF, and `--force-call-filtered-alleles` those
-of its filtered records too.  `--linked-de-bruijn-graph` is accepted and does nothing.  Regions are called on
+of its filtered records too.  `-XL` excludes intervals, in the same forms as `-L`, from those to call.
+`--linked-de-bruijn-graph` is accepted and does nothing.  Regions are called on
 `--threads` threads; the output doesn't depend on their number.
 
 ### Reading from buckets
