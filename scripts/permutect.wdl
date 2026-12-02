@@ -24,6 +24,8 @@ workflow Permutect {
         # (Earlier versions took a single, optional file.)
         Array[File] intervals
         File? masks
+        # whether the intervals are an exome's targets rather than a whole genome's
+        Boolean is_exome = false
         # The reference FASTA.  Its companion files are not inputs: Mutect2, GATK, bcftools and pysam find them by name
         # in the FASTA's directory, and GATK accepts no other names, so they must exist there under these names:
         # - its index, the FASTA's path plus .fai, eg Homo_sapiens_assembly38.fasta.fai
@@ -34,7 +36,10 @@ workflow Permutect {
         # local Cromwell, put them beside it.  A missing companion file fails the workflow early, with an error naming
         # the file.
         File ref_fasta
-        Int scatter_count
+        # The number of scatters of the intervals that Mutect2 calls, by default 5 for an exome and 20 for a genome.
+        # Starting a scatter's VM, pulling the docker image and copying the reference take a few minutes, more than
+        # calling a twentieth of an exome.
+        Int? scatter_count
         Int? num_spectrum_iterations
         Float? spectrum_learning_rate
         Int? spectrum_batch_size
@@ -223,7 +228,7 @@ workflow Permutect {
                 intervals = given_intervals,
                 masks = masks_hack,
                 reference = reference,
-                scatter_count = scatter_count,
+                scatter_count = select_first([scatter_count, if is_exome then 5 else 20]),
                 split_intervals_extra_args = split_intervals_extra_args,
                 gatk_override = gatk_override_hack,
                 permutect_docker = permutect_docker,
