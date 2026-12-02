@@ -8,6 +8,7 @@ mod engine;
 mod features;
 mod genome;
 mod genotyping;
+mod given_alleles;
 mod haplotype;
 mod intervals;
 mod io;

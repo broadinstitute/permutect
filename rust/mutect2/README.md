@@ -33,7 +33,8 @@ mutect2 -R ref.fasta -I tumor.bam -I normal.bam --normal-sample NORMAL --germlin
 ```
 
 `mutect2 --help` lists them all.  Instead of naming the normal's samples, `--normal-input normal.bam` makes every sample
-of an input a normal.  `--linked-de-bruijn-graph` is accepted and does nothing.  Regions are called on
+of an input a normal.  `--alleles given.vcf` force-calls the alleles of a VCF, and `--force-call-filtered-alleles` those
+of its filtered records too.  `--linked-de-bruijn-graph` is accepted and does nothing.  Regions are called on
 `--threads` threads; the output doesn't depend on their number.
 
 ### Reading from buckets
@@ -62,9 +63,9 @@ dataset.
 
 ## What isn't ported
 
-The plain de Bruijn graph and positional assemblers, pileup calling, force-calling (`--alleles`), GVCF output, bamouts,
-flow mode, DRAGEN mode (but `--dragstr-params-path`, DRAGstr's gap penalties, is ported) and PDHMM, the mitochondria
-and microbial modes, and Permutect's ULTIMA dataset mode.
+The plain de Bruijn graph and positional assemblers, pileup calling, GVCF output, bamouts, flow mode, DRAGEN mode (but
+`--dragstr-params-path`, DRAGstr's gap penalties, is ported) and PDHMM, the mitochondria and microbial modes, and
+Permutect's ULTIMA dataset mode.
 
 ## Differences from GATK
 
@@ -74,4 +75,7 @@ kept, come from generators with fixed seeds; ties, as between equally good assem
 go whichever way is simplest; reads of several files merge by their starts; and numbers are written as Rust writes them.
 The output is deterministic and doesn't depend on the number of threads.  DRAGstr counts the copies of a repeat at the
 start of a read in full, where DRAGEN and GATK count one fewer.  Permutect datasets number read groups in the order of
-the inputs, where GATK uses the order of htsjdk's merged header.
+the inputs, where GATK uses the order of htsjdk's merged header.  In force-calling, an allele is forced only if a given
+allele at the same site is consistent with it, where GATK forces the consistent alleles of every site of the region;
+the loci of given alleles count as callable and have F1R2 counts as other loci do, where GATK leaves them out; and a
+given deletion whose first base is just before a haplotype isn't inserted into it.

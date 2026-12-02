@@ -60,6 +60,14 @@ pub struct Mutect2Args {
     #[arg(long, visible_alias = "pon")]
     pub panel_of_normals: Option<PathBuf>,
 
+    /// VCF of alleles to force-call, which are genotyped and emitted whatever their evidence
+    #[arg(long)]
+    pub alleles: Option<PathBuf>,
+
+    /// Force-call the alleles of records of the --alleles VCF that have filters other than PASS
+    #[arg(long, visible_alias = "genotype-filtered-alleles")]
+    pub force_call_filtered_alleles: bool,
+
     /// Threads for processing assembly regions
     #[arg(long, default_value_t = 1)]
     pub threads: usize,
@@ -247,9 +255,14 @@ mod tests {
             "-max-mnp-distance=0",
             "--normal-lod",
             "-1.5",
+            "-alleles",
+            "given.vcf",
+            "-genotype-filtered-alleles",
         ])
         .unwrap();
         assert_eq!(args.normal_samples, ["NORMAL"]);
+        assert_eq!(args.alleles, Some(PathBuf::from("given.vcf")));
+        assert!(args.force_call_filtered_alleles);
         assert!(args.assembly.linked_de_bruijn_graph);
         assert_eq!(args.regions.downsampling_stride, 20);
         assert_eq!(args.assembly.max_mnp_distance, 0);

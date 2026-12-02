@@ -6,6 +6,7 @@ use anyhow::Result;
 use super::locus_evidence::{AltQuals, LocusEvidence};
 use crate::features::VariantSource;
 use crate::genome::Interval;
+use crate::given_alleles::GivenAlleles;
 use crate::utils::math::log_likelihood_ratio;
 
 /// A site is germline if its alt allele makes up more than this fraction of the normal's reads...
@@ -40,6 +41,7 @@ pub struct LocusEvaluator {
     has_normal: bool,
     germline_resource: Option<VariantSource>,
     panel_of_normals: Option<VariantSource>,
+    given_alleles: Option<GivenAlleles>,
     callable_sites: u64,
 }
 
@@ -49,8 +51,9 @@ impl LocusEvaluator {
         has_normal: bool,
         germline_resource: Option<VariantSource>,
         panel_of_normals: Option<VariantSource>,
+        given_alleles: Option<GivenAlleles>,
     ) -> Self {
-        Self { settings, has_normal, germline_resource, panel_of_normals, callable_sites: 0 }
+        Self { settings, has_normal, germline_resource, panel_of_normals, given_alleles, callable_sites: 0 }
     }
 
     /// The number of loci evaluated so far that are callable: deep enough, or active
@@ -59,8 +62,20 @@ impl LocusEvaluator {
     }
 
     /// Decide a locus, all of whose evidence is in, and collect its outputs: the probability that the locus is active,
-    /// which Mutect2 makes 0 or 1, and what it looks like
+    /// which Mutect2 makes 0 or 1, and what it looks like.  A locus of an allele to force-call is active, as a somatic
+    /// locus, whatever its evidence, which is still counted and collected as at any other locus.
     pub fn evaluate(&mut self, evidence: &mut LocusEvidence, locus: Interval) -> Result<(f64, ActivityKind)> {
+        let decision = self.evaluate_evidence(evidence, locus)?;
+        Ok(if self.first_forced_locus(locus)?.is_some() { (1.0, ActivityKind::Somatic) } else { decision })
+    }
+
+    /// The first locus of an interval that an allele to force-call overlaps, if any
+    pub fn first_forced_locus(&mut self, interval: Interval) -> Result<Option<i64>> {
+        Ok(self.given_alleles.as_mut().map(|given| given.first_locus(&interval)).transpose()?.flatten())
+    }
+
+    /// Decide a locus by its evidence alone, and collect its outputs
+    fn evaluate_evidence(&mut self, evidence: &mut LocusEvidence, locus: Interval) -> Result<(f64, ActivityKind)> {
         let position = locus.start;
 
         // before any early return, so that the pileup summaries include every site

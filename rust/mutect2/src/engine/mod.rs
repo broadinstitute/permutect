@@ -16,6 +16,7 @@ use crate::assembly::trimmer::AssemblyRegionTrimmer;
 use crate::features::VariantSource;
 use crate::genome::{Contigs, Interval};
 use crate::genotyping::{RegionResources, SomaticGenotyper};
+use crate::given_alleles::GivenAlleles;
 use crate::likelihoods::engine::ReadLikelihoodEngine;
 use crate::permutect::{PermutectFeaturizer, RegionRecords};
 use crate::read::fragment::clean_overlapping_read_pairs;
@@ -40,13 +41,14 @@ pub struct RegionResult {
     pub dataset_records: RegionRecords,
 }
 
-/// The germline resource, panel of normals and Permutect truth VCFs, from which the variants overlapping each region
-/// are fetched in the traversal's thread, since their readers can't be shared between threads
+/// The germline resource, panel of normals, Permutect truth and force-calling VCFs, from which the variants
+/// overlapping each region are fetched in the traversal's thread, since their readers can't be shared between threads
 pub struct ResourceSources {
     germline: Option<VariantSource>,
     panel_of_normals: Option<VariantSource>,
     training_truth: Option<VariantSource>,
     test_truth: Option<VariantSource>,
+    given_alleles: Option<GivenAlleles>,
 }
 
 impl ResourceSources {
@@ -59,6 +61,7 @@ impl ResourceSources {
             panel_of_normals: open(&args.panel_of_normals)?,
             training_truth: open(&args.permutect.permutect_training_truth)?,
             test_truth: open(&args.permutect.permutect_test_truth)?,
+            given_alleles: GivenAlleles::open_if_given(args, contigs)?,
         })
     }
 
@@ -71,6 +74,12 @@ impl ResourceSources {
             panel_of_normals: query(&mut self.panel_of_normals)?.unwrap_or_default(),
             training_truth: query(&mut self.training_truth)?,
             test_truth: query(&mut self.test_truth)?,
+            given_alleles: self
+                .given_alleles
+                .as_mut()
+                .map(|given| given.events(interval))
+                .transpose()?
+                .unwrap_or_default(),
         })
     }
 }
@@ -124,13 +133,17 @@ impl<'a> RegionCaller<'a> {
 
         let max_mnp_distance = self.args.assembly.max_mnp_distance;
         let mut untrimmed = assemble_reads(region, &mut self.reference, &self.args.assembly)?;
-        let events = untrimmed.variation_events(max_mnp_distance);
+        // the region is trimmed around the alleles to force-call too
+        let mut events = untrimmed.variation_events(max_mnp_distance);
+        events.extend(resources.given_alleles.iter().cloned());
         let Some(spans) = self.trimmer.trim(untrimmed.region(), &events, untrimmed.padded_span_reference()) else {
             return Ok(RegionResult::default());
         };
         // the untrimmed region's reads aren't needed again, but its padded span is
         let trimmed_region = spans.trimmed_region(untrimmed.region_mut());
         let mut assembly = untrimmed.trim_to(trimmed_region)?;
+        let sw_parameters = self.args.assembly.haplotype_to_reference_sw_parameters();
+        assembly.add_given_alleles(&resources.given_alleles, max_mnp_distance, &sw_parameters);
         if !assembly.is_variation_present() {
             return Ok(RegionResult::default());
         }

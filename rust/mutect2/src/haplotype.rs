@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use crate::alignment::{bases_covering_ref_interval, trim_cigar_by_reference};
 use crate::genome::Interval;
 use crate::read::cigar::{Cigar, CigarBuilder, CigarOp};
+use crate::read::read_index_at;
 
 /// A candidate sequence of a region and its alignment to the reference
 #[derive(Clone, Debug)]
@@ -88,6 +89,16 @@ impl Haplotype {
     /// The haplotype's events, which must have been computed
     pub fn events(&self) -> &EventMap {
         self.event_map.as_ref().expect("the haplotype's events haven't been computed")
+    }
+
+    /// The bases of this haplotype with an event inserted: as many bases as the event's reference allele has, from the
+    /// haplotype's base at the event's start, replaced by its alt allele.  `None` if the event starts outside the
+    /// haplotype or in a deletion of its alignment, or if the haplotype ends before the bases to replace do.
+    pub fn insert_allele(&self, event: &Event) -> Option<Vec<u8>> {
+        let (index, op) = read_index_at(self.location.start, &self.cigar, event.start)?;
+        let end = index + event.ref_allele.len();
+        (op.consumes_read() && end <= self.bases.len())
+            .then(|| [&self.bases[..index], &event.alt_allele, &self.bases[end..]].concat())
     }
 }
 
@@ -368,5 +379,24 @@ mod tests {
         // a trim ending in a deletion fails
         let hap = haplotype(b"ACGTACGT", "4M2D4M", 100);
         assert!(hap.trim(&Interval::new(0, 101, 104)).is_none());
+    }
+
+    #[test]
+    fn inserting_alleles() {
+        // the haplotype spans 100-110, with an insertion of T after 103 and a deletion of 105-106
+        let hap = haplotype(b"ACGTTACGTA", "4M1I1M2D4M", 100);
+        let event = |start, reference: &[u8], alt: &[u8]| Event::new(0, start, reference.to_vec(), alt.to_vec());
+        let insert = |event| hap.insert_allele(&event).map(|bases| String::from_utf8(bases).unwrap());
+        assert_eq!(insert(event(101, b"C", b"G")).as_deref(), Some("AGGTTACGTA"));
+        // after the haplotype's insertion, its bases are one further along
+        assert_eq!(insert(event(104, b"A", b"AGG")).as_deref(), Some("ACGTTAGGCGTA"));
+        assert_eq!(insert(event(107, b"CG", b"C")).as_deref(), Some("ACGTTACTA"));
+        // a deletion ending at the haplotype's end is fine
+        assert_eq!(insert(event(108, b"GTA", b"G")).as_deref(), Some("ACGTTACG"));
+        // a start before or after the haplotype or in its deletion, and a deletion running past its end, fail
+        assert_eq!(insert(event(99, b"A", b"G")), None);
+        assert_eq!(insert(event(111, b"A", b"G")), None);
+        assert_eq!(insert(event(105, b"G", b"C")), None);
+        assert_eq!(insert(event(109, b"TAC", b"T")), None);
     }
 }

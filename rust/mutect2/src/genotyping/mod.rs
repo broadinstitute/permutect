@@ -13,6 +13,7 @@ use clap::{ArgAction, Args};
 
 use crate::features::Variant;
 use crate::genome::Interval;
+use crate::given_alleles::is_consistent;
 use crate::haplotype::{Event, EventMap, Haplotype};
 use crate::likelihoods::allele_likelihoods::{Allele, AlleleLikelihoods, BestAllele};
 use crate::read::Read;
@@ -61,7 +62,8 @@ pub struct GenotypingArgs {
     pub informative_read_overlap_margin: i64,
 }
 
-/// The variants of the germline resource, the panel of normals and the Permutect truth VCFs that overlap a region
+/// The variants of the germline resource, the panel of normals and the Permutect truth VCFs that overlap a region, and
+/// the events of the alleles to force-call there
 #[derive(Clone, Debug, Default)]
 pub struct RegionResources {
     pub germline: Vec<Variant>,
@@ -70,6 +72,7 @@ pub struct RegionResources {
     pub training_truth: Option<Vec<Variant>>,
     /// the variants of the Permutect test truth VCF, if there is one
     pub test_truth: Option<Vec<Variant>>,
+    pub given_alleles: Vec<Event>,
 }
 
 /// A call with the likelihoods of its alleles and its statistics, as annotations and Permutect datasets need them
@@ -234,12 +237,16 @@ impl SomaticGenotyper {
             let normal_log_odds = diploid_alt_log_odds(&normal_matrix);
             let normal_artifact_log_odds = self.somatic_log_odds(&normal_matrix);
 
-            // the site's alts, excluding the spanning deletion, that the tumor supports, and those of them that aren't
-            // germline in the normal
-            let tumor_alts: Vec<usize> =
-                (1..=site.alts.len()).filter(|&a| tumor_log_odds[a] > self.emission_log_odds).collect();
+            // the site's alts, excluding the spanning deletion, that the tumor supports or that are consistent with
+            // alleles to force-call, and those that the tumor supports and that aren't germline in the normal
+            let forced = |a: usize| {
+                let alt = &alleles[a].bases;
+                resources.given_alleles.iter().any(|given| is_consistent(given, site.start, &site.reference, alt))
+            };
+            let supported = |a: usize| tumor_log_odds[a] > self.emission_log_odds;
+            let tumor_alts: Vec<usize> = (1..=site.alts.len()).filter(|&a| forced(a) || supported(a)).collect();
             let not_germline = |a: usize| !self.has_normal || normal_log_odds[a] > self.normal_log_odds;
-            for &a in tumor_alts.iter().filter(|&&a| not_germline(a)) {
+            for a in (1..=site.alts.len()).filter(|&a| supported(a) && not_germline(a)) {
                 potential_somatic_events.insert(Event::new(
                     site.contig,
                     site.start,
@@ -247,8 +254,9 @@ impl SomaticGenotyper {
                     alleles[a].bases.clone(),
                 ));
             }
-            // genotyping germline sites genotypes every germline variant; the activity profile chose which regions to call
-            if !tumor_alts.iter().any(|&a| self.genotype_germline_sites || not_germline(a)) {
+            // genotyping germline sites genotypes every germline variant; the activity profile chose which regions to
+            // call.  Forced alts are genotyped even if germline.
+            if !tumor_alts.iter().any(|&a| forced(a) || self.genotype_germline_sites || not_germline(a)) {
                 continue;
             }
 
@@ -455,6 +463,49 @@ fn diploid_alt_log_odds(matrix: &LikelihoodMatrix) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::read::testing::read;
+    use crate::reference::testing::pseudorandom_bases;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestArgs {
+        #[command(flatten)]
+        genotyping: GenotypingArgs,
+    }
+
+    #[test]
+    fn forced_alleles_are_emitted_whatever_their_evidence() {
+        // the reference haplotype and one with an SNV at 30, and ten tumor reads that all favor the reference
+        let reference = pseudorandom_bases(60, 9);
+        let snv = Event::new(0, 30, vec![reference[29]], vec![if reference[29] == b'A' { b'C' } else { b'A' }]);
+        let mut alt = reference.clone();
+        alt[29] = snv.alt_allele[0];
+        let location = Interval::new(0, 1, 60);
+        let cigar = "60M".parse().unwrap();
+        let haplotypes = vec![
+            Haplotype::new(reference.clone(), true, location, &cigar, 0),
+            Haplotype::new(alt, false, location, &cigar, 0),
+        ];
+        let reads =
+            (0..10).map(|n| Arc::new(read(&format!("read{n}"), 11 + n as i64, "30M", &reference[10 + n..40 + n])));
+        let mut likelihoods = AlleleLikelihoods::new(haplotypes, vec![reads.collect()]);
+        for n in 0..10 {
+            likelihoods.set(0, 0, n, -1.0);
+            likelihoods.set(0, 1, n, -5.0);
+        }
+        likelihoods.switch_to_natural_log();
+
+        let genotyper = SomaticGenotyper::new(&TestArgs::parse_from(["test"]).genotyping, vec![false], false, 1, 45);
+        let calls = |given_alleles: Vec<Event>| {
+            let resources = RegionResources { given_alleles, ..Default::default() };
+            genotyper.call_mutations(likelihoods.clone(), &reference, 1, location, 60, &resources).calls
+        };
+        assert!(calls(Vec::new()).is_empty());
+        let forced = calls(vec![snv.clone()]);
+        assert_eq!(forced.len(), 1);
+        assert_eq!(forced[0].call.alleles, vec![snv.ref_allele, snv.alt_allele]);
+        assert!(forced[0].statistics.tumor_log10_odds[0] < 0.0);
+    }
 
     #[test]
     fn diploid_log_odds_favor_the_reference_without_alt_reads() {

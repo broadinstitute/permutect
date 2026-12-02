@@ -5,9 +5,14 @@ use std::collections::BTreeSet;
 
 use anyhow::{Result, bail};
 
+use crate::alignment::calculate_cigar;
 use crate::genome::Interval;
 use crate::haplotype::{Event, EventMap, Haplotype};
+use crate::smith_waterman::{OverhangStrategy, SwParameters};
 use crate::traversal::regions::AssemblyRegion;
+
+/// Given alleles are inserted into at most this many haplotypes: the reference haplotype and the highest-scoring others
+const HAPLOTYPES_TO_INJECT_GIVEN_ALLELES_INTO: usize = 5;
 
 /// The haplotypes of an assembly region, exactly one of them the reference haplotype, and the reference bases with
 /// padding that their alignments refer to
@@ -120,11 +125,59 @@ impl AssemblyResultSet {
             padded_reference_loc: self.padded_reference_loc,
         })
     }
+
+    /// Add haplotypes with the given events that aren't events of the haplotypes, for force-calling them.  Each is
+    /// inserted into those of the reference haplotype and the highest-scoring others, up to
+    /// [`HAPLOTYPES_TO_INJECT_GIVEN_ALLELES_INTO`] in all, that have no event overlapping it, and each new haplotype
+    /// is aligned to the reference haplotype and added unless a haplotype already has its bases.
+    pub fn add_given_alleles(&mut self, given: &[Event], max_mnp_distance: usize, parameters: &SwParameters) {
+        if given.is_empty() {
+            return;
+        }
+        let assembled = self.variation_events(max_mnp_distance);
+        let mut base_haplotypes: Vec<&Haplotype> = self.haplotypes.iter().collect();
+        base_haplotypes.sort_by(|a, b| b.is_reference.cmp(&a.is_reference).then(b.score.total_cmp(&a.score)));
+        let reference_start = self.padded_reference_loc.start;
+        let base_haplotypes: Vec<(Haplotype, EventMap)> = base_haplotypes
+            .into_iter()
+            .take(HAPLOTYPES_TO_INJECT_GIVEN_ALLELES_INTO)
+            .map(|haplotype| {
+                let events = EventMap::from_haplotype(
+                    haplotype,
+                    &self.full_reference_with_padding,
+                    reference_start,
+                    max_mnp_distance,
+                );
+                (haplotype.clone(), events)
+            })
+            .collect();
+        let reference = self.reference_haplotype().clone();
+        for event in given.iter().filter(|event| !assembled.contains(event)) {
+            for (haplotype, events) in &base_haplotypes {
+                if events.events().any(|other| other.interval().overlaps(&event.interval())) {
+                    continue;
+                }
+                let Some(bases) = haplotype.insert_allele(event) else {
+                    continue;
+                };
+                if self.haplotypes.iter().any(|existing| existing.bases == bases) {
+                    continue;
+                }
+                let Some(cigar) = calculate_cigar(&reference.bases, &bases, parameters, OverhangStrategy::Indel) else {
+                    continue;
+                };
+                let location = reference.location;
+                let alignment_start = reference.alignment_start_hap_wrt_ref;
+                self.haplotypes.push(Haplotype::new(bases, false, location, &cigar, alignment_start));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::smith_waterman::NEW_SW_PARAMETERS;
 
     const FULL_REFERENCE: &[u8] = b"ACGTACGTACCATGGCATTGACCAGTTACGATCGATCGAT";
 
@@ -183,5 +236,46 @@ mod tests {
         assert_eq!(summary, expected);
         assert!(trimmed.is_variation_present());
         assert_eq!(trimmed.reference_haplotype().alignment_start_hap_wrt_ref, 14);
+    }
+
+    #[test]
+    fn adding_given_alleles() {
+        // alt haplotypes with SNVs at 12, 26, 14, 15 and 16, in decreasing order of score
+        let snv_haplotype = |position: usize| {
+            let mut bases = FULL_REFERENCE[10..30].to_vec();
+            bases[position - 11] = if bases[position - 11] == b'A' { b'C' } else { b'A' };
+            bases
+        };
+        let alts: Vec<Vec<u8>> = [12, 26, 14, 15, 16].into_iter().map(snv_haplotype).collect();
+        let mut set = result_set(&alts.iter().map(|bases| (&bases[..], "20M")).collect::<Vec<_>>());
+        for (haplotype, score) in set.haplotypes[1..].iter_mut().zip([5.0, 4.0, 3.0, 2.0, 1.0]) {
+            haplotype.score = score;
+        }
+
+        // the assembled SNV at 12 isn't inserted, the SNV at 22 goes into the reference haplotype and the four best,
+        // and inserting it again adds nothing, the deletion of 26 (as GT -> G at 25) doesn't go into the haplotype
+        // with the SNV at 26, and an event past the haplotypes can't be inserted
+        let event = |start, reference: &[u8], alt: &[u8]| Event::new(0, start, reference.to_vec(), alt.to_vec());
+        let given = [
+            event(12, b"A", b"C"),
+            event(22, b"C", b"G"),
+            event(25, b"GT", b"G"),
+            event(22, b"C", b"G"),
+            event(35, b"A", b"C"),
+        ];
+        set.add_given_alleles(&given, 1, &NEW_SW_PARAMETERS);
+        let mut event_starts: Vec<Vec<i64>> = set
+            .haplotypes()
+            .iter()
+            .map(|haplotype| EventMap::from_haplotype(haplotype, FULL_REFERENCE, 1, 1).starts().collect())
+            .collect();
+        event_starts.sort();
+        let mut expected = vec![vec![], vec![12], vec![26], vec![14], vec![15], vec![16]];
+        expected.extend([vec![22], vec![12, 22], vec![22, 26], vec![14, 22], vec![15, 22]]);
+        expected.extend([vec![25], vec![12, 25], vec![14, 25], vec![15, 25]]);
+        expected.sort();
+        assert_eq!(event_starts, expected);
+        let deletion = set.variation_events(1).into_iter().find(|event| event.start == 25).unwrap();
+        assert_eq!(deletion, given[2]);
     }
 }

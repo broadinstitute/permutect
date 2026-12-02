@@ -15,6 +15,7 @@ use anyhow::Result;
 use crate::args::Mutect2Args;
 use crate::features::VariantSource;
 use crate::genome::Interval;
+use crate::given_alleles::GivenAlleles;
 use crate::intervals::merge;
 use crate::io::reads::ReadsInputs;
 use crate::outputs::TraversalOutputs;
@@ -68,6 +69,7 @@ impl Traversal {
             is_normal.contains(&true),
             open_resource(&args.germline_resource)?,
             open_resource(&args.panel_of_normals)?,
+            GivenAlleles::open_if_given(args, contigs)?,
         );
         let profile_settings = ProfileSettings {
             max_phasing_distance: args.regions.max_prob_propagation_distance,

@@ -151,12 +151,19 @@ impl<'a, R: Iterator<Item = Result<Read>>> RegionIterator<'a, R> {
                 let force = locus.start != end + 1;
                 self.pending.extend(self.profile.pop_ready_regions(force));
             }
-            let last_locus = if locus.start > self.reads_end {
-                // the loci before the next read, which no read covers, are inactive and have no outputs
+            // the loci before the next read, which no read covers, are inactive and have no outputs, up to any locus of
+            // an allele to force-call
+            let last_inactive = if locus.start > self.reads_end {
                 let last = self.last_uncovered_locus(locus.start);
-                self.pending.extend(self.profile.add_inactive_loci(locus.start..=last));
-                self.next_locus = last + 1;
-                last
+                let uncovered = Interval::new(locus.contig, locus.start, last);
+                self.evaluator.first_forced_locus(uncovered)?.map_or(last, |forced| forced - 1)
+            } else {
+                locus.start - 1
+            };
+            let last_locus = if last_inactive >= locus.start {
+                self.pending.extend(self.profile.add_inactive_loci(locus.start..=last_inactive));
+                self.next_locus = last_inactive + 1;
+                last_inactive
             } else {
                 let (probability, kind) = self.evaluator.evaluate(&mut self.evidence, locus)?;
                 self.profile.add(locus.start, probability, kind);
@@ -228,12 +235,36 @@ impl<R: Iterator<Item = Result<Read>>> Iterator for RegionIterator<'_, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::given_alleles::GivenAlleles;
     use crate::outputs::ContigOutputs;
     use crate::read::testing::read;
     use crate::reference::testing::{contigs_of, pseudorandom_bases, write_fasta};
     use crate::reference::{CachedReference, Reference};
     use crate::traversal::activity::ActivitySettings;
     use crate::traversal::activity_profile::ProfileSettings;
+
+    /// A tumor-only evaluator with any alleles to force-call
+    fn evaluator(given_alleles: Option<GivenAlleles>) -> LocusEvaluator {
+        let activity_settings = ActivitySettings {
+            initial_log_odds: 0.0,
+            min_callable_depth: 10,
+            max_population_af: 0.01,
+            genotype_pon_sites: false,
+        };
+        LocusEvaluator::new(activity_settings, false, None, None, given_alleles)
+    }
+
+    fn profile() -> ActivityProfile {
+        ActivityProfile::new(
+            0,
+            ProfileSettings {
+                max_phasing_distance: 50,
+                active_prob_threshold: 0.002,
+                max_region_size: 300,
+                germline_fraction: 0.0,
+            },
+        )
+    }
 
     #[test]
     fn active_regions_have_every_read_overlapping_their_padded_spans() {
@@ -244,29 +275,14 @@ mod tests {
         let mut reference =
             CachedReference::new(Reference::open(&write_fasta(dir.path(), &fasta), &contigs_of(&fasta)).unwrap(), 1000);
         let evidence = LocusEvidence::new(0, 1, &mut reference, vec![false], 40, 5, ContigOutputs::default());
-        let activity_settings = ActivitySettings {
-            initial_log_odds: 0.0,
-            min_callable_depth: 10,
-            max_population_af: 0.01,
-            genotype_pon_sites: false,
-        };
-        let mut evaluator = LocusEvaluator::new(activity_settings, false, None, None);
-        let profile = ActivityProfile::new(
-            0,
-            ProfileSettings {
-                max_phasing_distance: 50,
-                active_prob_threshold: 0.002,
-                max_region_size: 300,
-                germline_fraction: 0.0,
-            },
-        );
+        let mut evaluator = evaluator(None);
         let intervals = [Interval::new(0, 1, contig_length)];
         let mut regions = RegionIterator::new(
             &intervals,
             std::iter::empty(),
             evidence,
             &mut evaluator,
-            profile,
+            profile(),
             padding,
             contig_length,
         );
@@ -295,5 +311,43 @@ mod tests {
             let names: Vec<&str> = region.reads.iter().map(|read| read.name.as_str()).collect();
             assert_eq!(names, expected, "region {span}");
         }
+    }
+
+    #[test]
+    fn loci_of_alleles_to_force_call_are_active_without_reads() {
+        let contig_length = 3_000;
+        let dir = tempfile::tempdir().unwrap();
+        let bases = pseudorandom_bases(contig_length as usize, 6);
+        let fasta = [("1", &bases[..])];
+        let contigs = contigs_of(&fasta);
+        let mut reference =
+            CachedReference::new(Reference::open(&write_fasta(dir.path(), &fasta), &contigs).unwrap(), 1000);
+        let evidence = LocusEvidence::new(0, 1, &mut reference, vec![false], 40, 5, ContigOutputs::default());
+        // an SNV at 1000, a deletion of 2001-2002, and a filtered SNV at 2500, which isn't force-called
+        let vcf = "##fileformat=VCFv4.2\n##FILTER=<ID=LowQual,Description=\"Low quality\">\n\
+            ##contig=<ID=1,length=3000>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+            1\t1000\t.\tA\tC\t.\tPASS\t.\n1\t2000\t.\tACG\tA\t.\t.\t.\n1\t2500\t.\tA\tT\t.\tLowQual\t.\n";
+        let path = dir.path().join("alleles.vcf");
+        std::fs::write(&path, vcf).unwrap();
+        let mut evaluator = evaluator(Some(GivenAlleles::open(&path, &contigs, false).unwrap()));
+        let intervals = [Interval::new(0, 1, contig_length)];
+        let regions = RegionIterator::new(
+            &intervals,
+            std::iter::empty(),
+            evidence,
+            &mut evaluator,
+            profile(),
+            100,
+            contig_length,
+        );
+
+        // the regions of the alleles' loci extend 15 loci on either side
+        let active: Vec<(i64, i64)> = regions
+            .map(Result::unwrap)
+            .filter(|region| region.is_active)
+            .map(|region| (region.span.start, region.span.end))
+            .collect();
+        assert_eq!(active, vec![(985, 1015), (1985, 2017)]);
+        assert_eq!(evaluator.callable_sites(), 0);
     }
 }
