@@ -52,4 +52,4 @@ This is a list of required python packages along with the versions that will wor
 For development, this defines [pixi](https://pixi.sh) environments with locked dependencies and tasks such as "pixi run test-unit", which runs the tests that CI runs.
 
 ## Dockerfile
-This installs bcftools and GATK, then uses pyproject.toml to install Permutect in a Docker image with the correct dependencies.  Pre-built public Docker images are listed under each Permutect release.
+This installs bcftools, GATK and the Linux build of Mutect2's Rust port, then uses pyproject.toml to install Permutect in a Docker image with the correct dependencies.  Rather than compiling the port, which rustc can't do reliably under the x86-64 emulation that building the image on Apple silicon needs, it downloads a binary from gs://permutect/mutect2-builds; to update it, build rust/mutect2 on Linux as its README says, upload the binary there under a new name, and change the Dockerfile to match.  Pre-built public Docker images are listed under each Permutect release.

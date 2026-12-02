@@ -19,6 +19,8 @@ Beyond the environment, building on Linux needs some of the system's tools, whic
 and the C library's headers, for rust-htslib's bindings to htslib, and perl, make and ranlib, for the OpenSSL that its
 libcurl builds.  The conda-forge toolchain names `ar` by its target, so set `AR=x86_64-conda-linux-gnu-ar` unless the
 system has its own, and if cargo can't fetch crates for lack of certificates, point `CARGO_HTTP_CAINFO` at the system's.
+With `LIBZ_SYS_STATIC=1`, zlib is linked statically too, and the binary needs only the C library and libgcc, so that it
+runs outside the pixi environment, as in Permutect's Docker image.
 
 ## Running
 
