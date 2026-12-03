@@ -1,82 +1,106 @@
 version 1.0
 
-# the Mutect2 workflow: snapshots of GATK's scripts/mutect2_wdl/mutect2.wdl in the public Terra method
-# davidben/mutect2-for-permutect, numbered independently of the mutect2-testing versions.  (Terra accepts imports only
-# from some domains, such as api.firecloud.org and raw.githubusercontent.com, not storage.googleapis.com.)
-import "https://api.firecloud.org/ga4gh/v1/tools/davidben:mutect2-for-permutect/versions/2/plain-WDL/descriptor" as m2
+# Permutect's workflow.  propose_variants, the Rust port of GATK Mutect2 in rust/propose_variants, proposes the samples'
+# variants on scatters of the intervals, and then by default Permutect filters them: segment_pileups segments the
+# samples and estimates the tumor's contamination from propose_variants' pileups at common variants,
+# learn_read_orientation_model learns the read orientation model from its F1R2 counts, filter_variants filters its calls
+# with the artifact model, and Concordance evaluates the filtered calls against a truth VCF.  With
+# make_training_dataset, propose_variants instead makes a training dataset, which preprocess_dataset prepares for
+# train_artifact_model.wdl.
 
 workflow Permutect {
     input {
-        File artifact_model
+        # Make a Permutect training dataset of propose_variants' calls rather than filtering them.  A training dataset
+        # is usually made from a single sample, eg a Genome in a Bottle sample with its truth VCF, so control_bam and
+        # common_variants_vcf are [], and the inputs used only for filtering may be left unset.
+        Boolean make_training_dataset = false
+
+        # the artifact model from train_artifact_model.wdl, which filtering needs
+        File? artifact_model
 
         # Files of the genomic intervals to call, such as .interval_list or .bed files, or [] to call the whole genome.
-        # Mutect2's WDL and Concordance give GATK each file with its own -L, and GATK takes the union of their
+        # propose_variants and Concordance take each file with its own -L, and call or evaluate the union of their
         # intervals.  In a Terra configuration, an attribute expression such as workspace.intervals gives a one-element
         # array.  Elements that are "" are ignored, since Terra may turn unset data table values into "" (see below).
         # (Earlier versions took a single, optional file.)
         Array[File] intervals
+        # a file of genomic intervals not to call, such as an .interval_list or .bed file, which propose_variants and
+        # Concordance exclude with -XL
         File? masks
-        # The reference FASTA.  Its companion files are not inputs: Mutect2 (GATK), bcftools and pysam find them by name in
-        # the FASTA's directory, and GATK accepts no other names, so they must exist there under these names:
+        # whether the intervals are an exome's targets rather than a whole genome's
+        Boolean is_exome = false
+        # The reference FASTA.  Its companion files are not inputs: propose_variants, GATK, bcftools and pysam find them
+        # by name in the FASTA's directory, and GATK accepts no other names, so they must exist there under these names:
         # - its index, the FASTA's path plus .fai, eg Homo_sapiens_assembly38.fasta.fai
         # - its sequence dictionary, the FASTA's path with its extension (.fasta, .fa, .fna, .fas or .txt, optionally
         #   followed by .gz) replaced by .dict, eg Homo_sapiens_assembly38.dict
         # - for a bgzipped FASTA (.gz), its block index, the FASTA's path plus .gzi
         # The workflow passes these files to tasks along with the FASTA, so that backends that localize files, such as a
-        # local Cromwell, put them beside it, while on Terra Mutect2 streams them from the bucket.  A missing companion
-        # file fails the workflow early, with an error naming the file.
+        # local Cromwell, put them beside it.  A missing companion file fails the workflow early, with an error naming
+        # the file.
         File ref_fasta
-        Int scatter_count
+        # The number of scatters of the intervals that propose_variants calls, with nearly equal numbers of bases, by
+        # default 5 for an exome and 20 for a genome.  Starting a scatter's VM, pulling the docker image and copying the reference take a few minutes, more than
+        # calling a twentieth of an exome.
+        Int? scatter_count
         Int? num_spectrum_iterations
         Float? spectrum_learning_rate
         Int? spectrum_batch_size
-        # The primary (tumor) sample's reads, which Mutect2's WDL takes as tumor_reads: an array whose first element is a
-        # BAM or CRAM file and whose optional second element is its index.  GATK finds the index only by name in the
-        # reads' directory, so it must be there under one of these names, whether or not the array includes it:
+        # The primary (tumor) sample's reads: an array whose first element is a BAM or CRAM file and whose optional
+        # second element is its index.  Without the index, it must be beside the reads under one of these names, where
+        # propose_variants finds it:
         # - for x.bam: x.bai, x.bam.bai, x.csi or x.bam.csi
         # - for x.cram: x.crai or x.cram.crai
-        # On Terra, Mutect2 streams the reads from the bucket and finds the index there, so the BAM or CRAM alone
-        # suffices: in a configuration, an attribute expression such as this.tumor_bam gives a one-element array, and
-        # [this.tumor_bam, this.tumor_bai] a two-element one.  On a backend that localizes files, such as a local
-        # Cromwell, include the index, so that it is localized beside the reads.  Including it always works.  Elements
-        # that are "" are ignored, since Terra may turn unset data table values into "" (see below).  (Earlier versions
-        # took the index as the separate input primary_bai.)
+        # On Terra, propose_variants streams the reads from the bucket, so the BAM or CRAM alone suffices: in a
+        # configuration, an attribute expression such as this.tumor_bam gives a one-element array, and [this.tumor_bam,
+        # this.tumor_bai] a two-element one.  On a backend that localizes files, such as a local Cromwell, include the
+        # index, so that it is localized beside the reads.  Including it always works.  Elements that are "" are
+        # ignored, since Terra may turn unset data table values into "" (see below).  (Earlier versions took the index
+        # as the separate input primary_bai.)
         Array[File]+ primary_bam
         # The control (normal) sample's reads, likewise, or [] for a tumor-only run.  In a Terra configuration,
         # this.normal_bam or [this.normal_bam, this.normal_bai] gives [] if the attributes are unset.  (Earlier versions
         # took the index as the separate input control_bai, and the reads as an optional input that was left unset for a
         # tumor-only run.)
         Array[File] control_bam
-        # ignore control_bam and run Mutect2 on the primary sample alone, eg to compare a tumor-normal pair's tumor-only
-        # calls with its matched-normal calls.  With control_bam empty, the run is tumor-only regardless.
+        # ignore control_bam and run propose_variants on the primary sample alone, eg to compare a tumor-normal pair's
+        # tumor-only calls with its matched-normal calls.  With control_bam empty, the run is tumor-only regardless.
         Boolean tumor_only = false
-        # VCFs, each an array of the VCF and, optionally, its index: [vcf] or [vcf, idx], or [] for none.  GATK finds a
-        # VCF's index only by name beside the VCF: the VCF's path plus .tbi for a bgzipped VCF (.vcf.gz or .vcf.bgz), or
-        # plus .idx for a plain .vcf.  Given [vcf], the workflow derives that path and passes the index along with the
-        # VCF, so that backends that localize files put it beside the VCF, while on Terra the tasks stream both.  So
-        # [vcf] suffices on every backend, and an index given as the second element must be that same file.  In a Terra
-        # configuration, an attribute expression such as workspace.gnomad gives a one-element array.  Elements that are
-        # "" are ignored, since Terra may turn unset data table values into "" (see below).  (Earlier versions took each
-        # index as a separate input, such as germline_resource_idx.)
+        # VCFs, each an array of the VCF and, optionally, its index: [vcf] or [vcf, idx], or [] for none.  The tools
+        # find a VCF's index only by name beside the VCF: the VCF's path plus .tbi for a bgzipped VCF (.vcf.gz or
+        # .vcf.bgz), or plus .idx for a plain .vcf.  Given [vcf], the workflow derives that path and passes the index
+        # along with the VCF, so that backends that localize files put it beside the VCF, while on Terra
+        # propose_variants streams both.  So [vcf] suffices on every backend, and an index given as the second element
+        # must be that same file.
+        # In a Terra configuration, an attribute expression such as workspace.gnomad gives a one-element array.  Elements
+        # that are "" are ignored, since Terra may turn unset data table values into "" (see below).  (Earlier versions
+        # took each index as a separate input, such as germline_resource_idx.)
         # The germline resource and the common variants are optional but strongly recommended, so each must be given, if
         # only as [] to go without it.
-        # a germline resource with population allele frequencies, eg gnomAD's, with which Mutect2 recognizes germline
-        # variants
+        # a germline resource with population allele frequencies, eg gnomAD's, with which propose_variants recognizes
+        # germline variants
         Array[File] germline_resource
         # common SNPs with population allele frequencies, for segmenting the tumor and normal by minor allele fraction
         # and estimating the tumor's contamination with segment_pileups.  Their allele frequencies must be accurate, eg
-        # from gnomAD.  For genomes these should be common SNPs throughout the genome, not only in exons.
+        # from gnomAD.  For genomes these should be common SNPs throughout the genome, not only in exons.  A training
+        # dataset needs none.
         Array[File] common_variants_vcf
-        # a truth VCF, which labels the test dataset and with which Concordance evaluates Permutect's calls.  It's
-        # genuinely optional and may be left unset.
-        Array[File]? test_dataset_truth_vcf
+        # sites that propose_variants takes as its panel of normals, such as known artifacts to keep out of a training
+        # dataset.
+        # Filtering uses none.
+        Array[File] blacklist_vcf = []
+        # a truth VCF, which labels propose_variants' dataset, whether the training dataset or the test dataset, and
+        # with which Concordance evaluates Permutect's calls.  It's genuinely optional and may be left unset.
+        Array[File]? truth_vcf
+        # alleles that propose_variants force-calls, as GATK's --alleles does: it calls them whatever their evidence.
+        # Records with filters other than PASS are force-called only with force_call_filtered_alleles.
+        Array[File] force_call_vcf = []
+        Boolean force_call_filtered_alleles = false
 
-        File? realignment_index_bundle
         File? dragstr_model
-        String? realignment_extra_args
-        Boolean skip_m2_filtering = true
-        # Mutect2 collects F1R2 counts, from which learn_read_orientation_model learns the priors of GATK's read
-        # orientation artifact model.  With cached Mutect2 outputs, the cache must come from a run with this true.
+        # propose_variants collects F1R2 counts, from which learn_read_orientation_model learns the priors of GATK's
+        # read orientation artifact model.  With cached propose_variants outputs, the cache must come from a run with
+        # this true.
         Boolean run_orientation_bias_mixture_model_filter = false
         # learn_slippage_model.wdl's slippage model of the technology that sequenced the samples, whose slip rates give
         # filter_variants' likelihoods of polymerase slippage.  Its easy STR regions, if any, must be of ref_fasta's
@@ -85,9 +109,9 @@ workflow Permutect {
         # apply pre_permutect_filtering's hairpin filter.  pre_permutect_filtering runs regardless, for its multiallelic
         # indel filter.
         Boolean filter_pcr_errors = false
-        String? m2_extra_args
-        String? split_intervals_extra_args
-        Int batch_size
+        # arguments of propose_variants, which takes GATK Mutect2's, spelled with one dash or two
+        String? propose_variants_extra_args
+        Int batch_size = 2048
         # filter_variants' DataLoader workers, by default 2 if PermutectFiltering has at least 4 CPUs and none otherwise
         Int? num_workers
         Int? gpu_count
@@ -96,32 +120,38 @@ workflow Permutect {
         # MNVs that way.  Concordance then evaluates the split VCF; output_vcf keeps the MNVs.
         Boolean split_mnvs = false
 
-        # Mutect2's outputs from an earlier run, ie the m2_outputs output of that run: an uncompressed tar archive of
-        # the Permutect test dataset, the Mutect2 VCF and its index, the contigs table, the Mutect2 stats, the tumor
-        # and normal pileups at the common variants if Mutect2 made them, and the F1R2 counts of the scatters if
-        # Mutect2 ran with run_orientation_bias_mixture_model_filter.  If this is given, Mutect2 is not run.
+        # propose_variants' outputs from an earlier run, ie the proposals output of that run: an uncompressed tar
+        # archive of the Permutect test dataset, the propose_variants VCF and its index, the contigs table, the
+        # propose_variants stats, the tumor and normal pileups at the common variants if propose_variants made them, and
+        # the F1R2 counts of the scatters if propose_variants ran with run_orientation_bias_mixture_model_filter.  If
+        # this is given, propose_variants is not run.
         # This HACK is required to get around Terra's unreliable call-caching
         # note: defining it as a String instead of a File is essential because otherwise
         # a cached input gs://[some hash]/final-outputs/file.txt is written as
         # gs://[some hash]/final-outputs/[another hash]/final-outputs/file.txt
         # and eventually the file name gets too long and throws an error in Terra/cromwell.
         # if we define it as a String it uses the literal value
-        String? cached_m2_outputs
-        # likewise for tumor-only runs, ie runs with tumor_only true or without control_bam: the tumor_only_m2_outputs
-        # output of an earlier run.  A tumor-only run uses this instead of cached_m2_outputs, which may hold
+        String? cached_proposals
+        # likewise for tumor-only runs, ie runs with tumor_only true or without control_bam: the tumor_only_proposals
+        # output of an earlier run.  A tumor-only run uses this instead of cached_proposals, which may hold
         # matched-normal outputs.
-        String? tumor_only_cached_m2_outputs
+        String? tumor_only_cached_proposals
+        # likewise for make_training_dataset: the plain_text_dataset output of an earlier run, which is preprocessed
+        # instead of running propose_variants
+        String? cached_plain_text_dataset
 
         String? segment_pileups_extra_args
         Int? segment_pileups_mem
         String? permutect_filtering_extra_args
+        # the Google Cloud project to bill for propose_variants' reading of inputs from requester-pays buckets.  htslib
+        # bills it only with a fixed access token, which may expire minutes into a scatter and fail it (see the
+        # ProposeVariants task).
         String? gcs_project_for_requester_pays
-        File? gatk_override
         String permutect_docker
         # Each task has its own preemptible input, the number of preemptible (spot) VMs to try on Google before a
-        # regular one: 3 for tasks that take minutes, 1 for SegmentPileups, which can take hours on genomes, and 0 for
-        # PermutectFiltering, since waiting for scarce preemptible GPUs could cost more time than they save money.
-        # Mutect2's tasks have their own defaults (see Mutect2's WDL).
+        # regular one: 3 for tasks that take minutes, 1 for ProposeVariants and SegmentPileups, which can take hours on
+        # genomes, 2 for Preprocess, and 0 for PermutectFiltering, since waiting for scarce preemptible GPUs could cost
+        # more time than they save money.
         Int? max_retries
     }
 
@@ -145,7 +175,7 @@ workflow Permutect {
     # keeps the other elements, and select_all collects them.  Keep given_arrays and the indices into nonblank below in
     # the same order.
     Array[Array[File]] given_arrays = [primary_bam, control_bam, intervals, germline_resource, common_variants_vcf,
-        select_first([test_dataset_truth_vcf, []])]
+        select_first([truth_vcf, []]), blacklist_vcf, force_call_vcf]
     scatter (given_array in given_arrays) {
         scatter (element in given_array) {
             if (element != "") {
@@ -157,197 +187,252 @@ workflow Permutect {
     Array[File] primary_reads = nonblank[0]
     Array[File] control_reads = nonblank[1]
     Array[File] given_intervals = nonblank[2]
-    Array[File] given_germline_resource = nonblank[3]
-    Array[File] given_common_variants_vcf = nonblank[4]
-    Array[File] given_test_dataset_truth_vcf = nonblank[5]
 
-    File? realignment_index_bundle_hack = if select_first([realignment_index_bundle, ""]) == "" then NONE else realignment_index_bundle
+    File? artifact_model_hack = if select_first([artifact_model, ""]) == "" then NONE else artifact_model
     File? dragstr_model_hack = if select_first([dragstr_model, ""]) == "" then NONE else dragstr_model
     File? slippage_model_hack = if select_first([slippage_model, ""]) == "" then NONE else slippage_model
 
-    # The truth VCF with its index, which Concordance needs here: the array as given if it has the index, and otherwise
-    # the VCF and its index's path, as Mutect2's WDL derives the indices of its VCFs: the VCF's path plus .tbi if it's
-    # bgzipped or .idx if not
-    Boolean has_truth_vcf = length(given_test_dataset_truth_vcf) > 0
-    String truth_vcf_path = if has_truth_vcf then "~{given_test_dataset_truth_vcf[0]}" else ""
-    Array[File] test_dataset_truth_vcf_with_index = if length(given_test_dataset_truth_vcf) == 1
-        then [truth_vcf_path,
-            truth_vcf_path + (if sub(truth_vcf_path, "\\.b?gz$", "") != truth_vcf_path then ".tbi" else ".idx")]
-        else given_test_dataset_truth_vcf
+    # Each VCF with its index: [] without the VCF, the array as given if it has the index, and otherwise the VCF and its
+    # index's path, the VCF's path plus .tbi if it's bgzipped or .idx if not.  Keep the VCFs' indices into nonblank above
+    # and the indices into vcf_with_index below in the same order.
+    scatter (given_vcf in [nonblank[3], nonblank[4], nonblank[5], nonblank[6], nonblank[7]]) {
+        String vcf_path = if length(given_vcf) > 0 then "~{given_vcf[0]}" else ""
+        Array[File] vcf_with_index = if length(given_vcf) == 1
+            then [vcf_path, vcf_path + (if sub(vcf_path, "\\.b?gz$", "") != vcf_path then ".tbi" else ".idx")]
+            else given_vcf
+    }
+    Array[File] germline_resource_with_index = vcf_with_index[0]
+    Array[File] common_variants_vcf_with_index = vcf_with_index[1]
+    Array[File] truth_vcf_with_index = vcf_with_index[2]
+    Array[File] blacklist_vcf_with_index = vcf_with_index[3]
+    Array[File] force_call_vcf_with_index = vcf_with_index[4]
+    Boolean has_truth_vcf = length(truth_vcf_with_index) > 0
 
-    File? gatk_override_hack = if select_first([gatk_override, ""]) == "" then NONE else gatk_override
-
-    # The reference FASTA and its companion files for this workflow's tasks, derived as Mutect2's WDL derives them for
-    # its own: the index, the FASTA's path plus .fai; the dictionary, the FASTA's path with its extension replaced by
-    # .dict; and for a bgzipped FASTA the block index, its path plus .gzi.  Tasks use reference[0] as the FASTA.
+    # The reference FASTA and its companion files for this workflow's tasks: the index, the FASTA's path plus .fai; the
+    # dictionary, the FASTA's path with its extension replaced by .dict; and for a bgzipped FASTA the block index, its
+    # path plus .gzi.  Tasks use reference[0] as the FASTA and reference[2] as the dictionary.
     String ref_fasta_path = "~{ref_fasta}"
     Array[String] ref_gzi = if sub(ref_fasta_path, "\\.gz$", "") != ref_fasta_path then [ref_fasta_path + ".gzi"] else []
     Array[File] reference = flatten([[ref_fasta_path, ref_fasta_path + ".fai",
         sub(ref_fasta_path, "\\.(fasta|fas|fa|fna|txt)(\\.gz)?$", "") + ".dict"], ref_gzi])
 
-    String? cached_m2_outputs_hack = if (select_first([cached_m2_outputs,""]) == "") then NONE else cached_m2_outputs
-    String? tumor_only_cached_m2_outputs_hack = if (select_first([tumor_only_cached_m2_outputs,""]) == "") then NONE else tumor_only_cached_m2_outputs
+    String? cached_proposals_hack = if (select_first([cached_proposals,""]) == "") then NONE else cached_proposals
+    String? tumor_only_cached_proposals_hack = if (select_first([tumor_only_cached_proposals,""]) == "") then NONE else tumor_only_cached_proposals
+    String? cached_plain_text_dataset_hack = if select_first([cached_plain_text_dataset, ""]) == "" then NONE else cached_plain_text_dataset
 
     String? gcs_project_for_requester_pays_hack = if select_first([gcs_project_for_requester_pays, ""]) == "" then NONE else gcs_project_for_requester_pays
 
-    # whether Mutect2 runs without a normal, which decides the cached Mutect2 outputs to use and the outputs to write
+    # whether propose_variants runs without a normal, which decides the cached propose_variants outputs to use and the
+    # outputs to write
     Boolean tumor_only_mode = tumor_only || length(control_reads) == 0
     Array[File] normal_reads = if tumor_only_mode then [] else control_reads
-    String? cached_m2_outputs_to_use = if tumor_only_mode then tumor_only_cached_m2_outputs_hack else cached_m2_outputs_hack
+    # the cache of propose_variants' outputs for this run's mode, if any: the plain text training dataset, or the
+    # archive of the outputs that filtering uses
+    String? cached_proposals_to_use =
+        if tumor_only_mode then tumor_only_cached_proposals_hack else cached_proposals_hack
+    String? cache_to_use = if make_training_dataset then cached_plain_text_dataset_hack else cached_proposals_to_use
 
-    Boolean use_cache = defined(cached_m2_outputs_to_use)
-    if(!use_cache) {
-        call m2.Mutect2 {
+    if (!defined(cache_to_use)) {
+        Int scatters = select_first([scatter_count, if is_exome then 5 else 20])
+        scatter (scatter_index in range(scatters)) {
+            call ProposeVariants {
+                input:
+                    intervals = given_intervals,
+                    masks = masks_hack,
+                    scatter_count = scatters,
+                    scatter_index = scatter_index,
+                    reference = reference,
+                    tumor_reads = primary_reads,
+                    normal_reads = normal_reads,
+                    germline_resource = germline_resource_with_index,
+                    blacklist_vcf = blacklist_vcf_with_index,
+                    common_variants_vcf = common_variants_vcf_with_index,
+                    truth_vcf = truth_vcf_with_index,
+                    force_call_vcf = force_call_vcf_with_index,
+                    force_call_filtered_alleles = force_call_filtered_alleles,
+                    make_training_dataset = make_training_dataset,
+                    run_ob_filter = run_orientation_bias_mixture_model_filter,
+                    dragstr_model = dragstr_model_hack,
+                    propose_variants_extra_args = propose_variants_extra_args,
+                    gcs_project_for_requester_pays = gcs_project_for_requester_pays_hack,
+                    # the reference, which ProposeVariants localizes, and a few small files
+                    disk_space = ceil(size(reference, "GB")) + 6,
+                    permutect_docker = permutect_docker,
+                    max_retries = max_retries
+            }
+        }
+
+        call MergeProposals {
             input:
-                make_permutect_training_dataset = false,
-                make_permutect_test_dataset = true,
-                permutect_test_dataset_truth_vcf = given_test_dataset_truth_vcf,
-                intervals = given_intervals,
-                masked_intervals = masks_hack,
-                ref_fasta = ref_fasta,
-                tumor_reads = primary_reads,
-                normal_reads = normal_reads,
-
-                scatter_count = scatter_count,
-                germline_resource = given_germline_resource,
-                # Permutect uses no panel of normals
-                pon = [],
-                common_variants_vcf = given_common_variants_vcf,
-                skip_filtering = skip_m2_filtering,
-                # segment_pileups estimates the contamination instead
-                skip_calculate_contamination = true,
-                realignment_index_bundle = realignment_index_bundle_hack,
-                realignment_extra_args = realignment_extra_args,
-                dragstr_model = dragstr_model_hack,
-                run_orientation_bias_mixture_model_filter = run_orientation_bias_mixture_model_filter,
-                m2_extra_args = m2_extra_args,
-                split_intervals_extra_args = split_intervals_extra_args,
-                # segment_pileups segments the samples using pileups at common variants with population allele
-                # frequencies up to 0.99, rather than the lower maximum of CalculateContamination
-                pileups_max_population_af = 0.99,
-                make_bamout = false,
-
-                gatk_docker = permutect_docker,
-                gcs_project_for_requester_pays = gcs_project_for_requester_pays_hack,
-                gatk_override = gatk_override_hack,
+                input_vcfs = ProposeVariants.unfiltered_vcf,
+                stats = ProposeVariants.stats,
+                tumor_pileups = flatten(ProposeVariants.tumor_pileups),
+                normal_pileups = flatten(ProposeVariants.normal_pileups),
+                permutect_docker = permutect_docker,
                 max_retries = max_retries
         }
 
-        call ArchiveM2Outputs {
+        call Concatenate as ConcatenateDatasets {
             input:
-                test_dataset = select_first([Mutect2.permutect_test_dataset]),
-                mutect2_vcf = Mutect2.output_vcf,
-                mutect2_vcf_idx = Mutect2.output_vcf_idx,
-                contigs_table = Mutect2.permutect_contigs_table,
-                mutect_stats = Mutect2.mutect_stats,
-                tumor_pileups = Mutect2.tumor_pileups,
-                normal_pileups = Mutect2.normal_pileups,
-                f1r2_counts = Mutect2.f1r2_counts,
+                input_files = ProposeVariants.dataset,
+                permutect_docker = permutect_docker,
+                max_retries = max_retries
+        }
+
+        # each scatter's tables are the same, from the reads' headers
+        File proposed_contigs_table = ProposeVariants.permutect_contigs_table[0]
+        File proposed_read_groups_table = ProposeVariants.permutect_read_groups_table[0]
+        # without the orientation bias filter, ProposeVariants's F1R2 counts are empty placeholder files
+        Array[File] proposed_f1r2_counts =
+            if run_orientation_bias_mixture_model_filter then ProposeVariants.f1r2_counts else []
+
+        if (!make_training_dataset) {
+            call ArchiveProposals {
+                input:
+                    test_dataset = ConcatenateDatasets.concatenated,
+                    proposed_vcf = MergeProposals.merged_vcf,
+                    proposed_vcf_idx = MergeProposals.merged_vcf_idx,
+                    contigs_table = proposed_contigs_table,
+                    proposal_stats = MergeProposals.merged_stats,
+                    tumor_pileups = MergeProposals.merged_tumor_pileups,
+                    normal_pileups = MergeProposals.merged_normal_pileups,
+                    f1r2_counts = proposed_f1r2_counts,
+                    permutect_docker = permutect_docker,
+                    max_retries = max_retries
+            }
+        }
+    }
+
+    if (make_training_dataset) {
+        # propose_variants' plain text training dataset: this run's, or else the given one
+        String training_dataset = select_first([cached_plain_text_dataset_hack, ConcatenateDatasets.concatenated])
+
+        call Preprocess {
+            input:
+                training_dataset = training_dataset,
                 permutect_docker = permutect_docker,
                 max_retries = max_retries
         }
     }
 
-    if (use_cache) {
-        call ExtractM2Outputs {
-            input:
-                cached_m2_outputs = select_first([cached_m2_outputs_to_use]),
-                permutect_docker = permutect_docker,
-                max_retries = max_retries
+    if (!make_training_dataset) {
+        if (defined(cached_proposals_to_use)) {
+            call ExtractProposals {
+                input:
+                    cached_proposals = select_first([cached_proposals_to_use]),
+                    permutect_docker = permutect_docker,
+                    max_retries = max_retries
+            }
         }
-    }
 
-    # Mutect2's outputs for this run's mode: the archive of this run's Mutect2 outputs, or else the given cache
-    String this_run_m2_outputs = select_first([ArchiveM2Outputs.m2_outputs, cached_m2_outputs_to_use])
-
-    call SplitMultiallelics {
-        input:
-            input_vcf = select_first([Mutect2.output_vcf, ExtractM2Outputs.mutect2_vcf]),
-            input_vcf_idx = select_first([Mutect2.output_vcf_idx, ExtractM2Outputs.mutect2_vcf_idx]),
-            reference = reference,
-            gatk_docker = permutect_docker
-    }
-
-    # Mutect2's pileups at the common variants if Mutect2 ran, otherwise the cached pileups.  Unlike select_first, this
-    # allows them to be absent, as they are without common variants.
-    File? tumor_pileups = if defined(Mutect2.tumor_pileups) then Mutect2.tumor_pileups else ExtractM2Outputs.tumor_pileups
-    File? normal_pileups = if defined(Mutect2.normal_pileups) then Mutect2.normal_pileups else ExtractM2Outputs.normal_pileups
-    # likewise the F1R2 counts of Mutect2's scatters, which it makes with run_orientation_bias_mixture_model_filter
-    Array[File] f1r2_counts = select_first([Mutect2.f1r2_counts, ExtractM2Outputs.f1r2_counts])
-
-    # without pileups, filter_variants uses minor allele fractions of 1/2 and default germline likelihoods
-    if (defined(tumor_pileups)) {
-        call SegmentPileups {
+        call SplitMultiallelics {
             input:
-                tumor_pileups = select_first([tumor_pileups]),
-                normal_pileups = normal_pileups,
-                segment_pileups_extra_args = segment_pileups_extra_args,
-                permutect_docker = permutect_docker,
-                mem = segment_pileups_mem,
-                max_retries = max_retries
+                input_vcf = select_first([MergeProposals.merged_vcf, ExtractProposals.proposed_vcf]),
+                reference = reference,
+                gatk_docker = permutect_docker
         }
-    }
 
-    # A cache from a run without run_orientation_bias_mixture_model_filter has no F1R2 counts, and the task's
-    # non-empty array input then fails.  Without pileups, there is no germline model to pass along.
-    if (run_orientation_bias_mixture_model_filter) {
-        call LearnReadOrientationModel {
+        # propose_variants' pileups at the common variants if propose_variants ran, otherwise the cached pileups.
+        # Unlike select_first, this allows them to be absent, as they are without common variants.
+        File? tumor_pileups = if defined(MergeProposals.merged_tumor_pileups) then MergeProposals.merged_tumor_pileups else ExtractProposals.tumor_pileups
+        File? normal_pileups = if defined(MergeProposals.merged_normal_pileups) then MergeProposals.merged_normal_pileups else ExtractProposals.normal_pileups
+        # likewise the F1R2 counts of propose_variants' scatters, which it makes with
+        # run_orientation_bias_mixture_model_filter
+        Array[File] f1r2_counts = select_first([proposed_f1r2_counts, ExtractProposals.f1r2_counts])
+
+        # without pileups, filter_variants uses minor allele fractions of 1/2 and default germline likelihoods
+        if (defined(tumor_pileups)) {
+            call SegmentPileups {
+                input:
+                    tumor_pileups = select_first([tumor_pileups]),
+                    normal_pileups = normal_pileups,
+                    segment_pileups_extra_args = segment_pileups_extra_args,
+                    permutect_docker = permutect_docker,
+                    mem = segment_pileups_mem,
+                    max_retries = max_retries
+            }
+        }
+
+        # A cache from a run without run_orientation_bias_mixture_model_filter has no F1R2 counts, and the task's
+        # non-empty array input then fails.  Without pileups, there is no germline model to pass along.
+        if (run_orientation_bias_mixture_model_filter) {
+            call LearnReadOrientationModel {
+                input:
+                    f1r2_counts = f1r2_counts,
+                    germline_model = SegmentPileups.germline_model,
+                    permutect_docker = permutect_docker,
+                    max_retries = max_retries
+            }
+        }
+
+        call PermutectFiltering {
             input:
-                f1r2_counts = f1r2_counts,
+                proposed_vcf = SplitMultiallelics.output_vcf,
+                reference = reference,
+                hairpin_filter = filter_pcr_errors,
+                artifact_model = select_first([artifact_model_hack]),
+                test_dataset = select_first([ConcatenateDatasets.concatenated, ExtractProposals.test_dataset]),
+                contigs_table = select_first([proposed_contigs_table, ExtractProposals.contigs_table]),
                 germline_model = SegmentPileups.germline_model,
+                read_orientation_model = LearnReadOrientationModel.read_orientation_model,
+                slippage_model = slippage_model_hack,
+                proposal_stats = select_first([MergeProposals.merged_stats, ExtractProposals.proposal_stats]),
+                batch_size = batch_size,
+                num_workers = num_workers,
+                gpu_count = gpu_count,
+                num_spectrum_iterations = num_spectrum_iterations,
+                spectrum_learning_rate = spectrum_learning_rate,
+                spectrum_batch_size = spectrum_batch_size,
+                permutect_filtering_extra_args = permutect_filtering_extra_args,
                 permutect_docker = permutect_docker,
-                max_retries = max_retries
+        }
+
+        if (has_truth_vcf) {
+            call Concordance as PermutectConcordance {
+                input:
+                    intervals = given_intervals,
+                    masks = masks_hack,
+                    truth_vcf = truth_vcf_with_index[0],
+                    truth_vcf_idx = truth_vcf_with_index[1],
+                    eval_vcf = PermutectFiltering.output_vcf,
+                    eval_vcf_idx = PermutectFiltering.output_vcf_idx,
+                    split_mnvs = split_mnvs,
+                    gatk_docker = permutect_docker,
+                    concordance_header = concordance_header,
+            }
         }
     }
 
-    call PermutectFiltering {
-        input:
-            mutect2_vcf = SplitMultiallelics.output_vcf,
-            reference = reference,
-            hairpin_filter = filter_pcr_errors,
-            artifact_model = artifact_model,
-            test_dataset = select_first([Mutect2.permutect_test_dataset, ExtractM2Outputs.test_dataset]),
-            contigs_table = select_first([Mutect2.permutect_contigs_table, ExtractM2Outputs.contigs_table]),
-            germline_model = SegmentPileups.germline_model,
-            read_orientation_model = LearnReadOrientationModel.read_orientation_model,
-            slippage_model = slippage_model_hack,
-            mutect_stats = select_first([Mutect2.mutect_stats, ExtractM2Outputs.mutect_stats]),
-            batch_size = batch_size,
-            num_workers = num_workers,
-            gpu_count = gpu_count,
-            num_spectrum_iterations = num_spectrum_iterations,
-            spectrum_learning_rate = spectrum_learning_rate,
-            spectrum_batch_size = spectrum_batch_size,
-            permutect_filtering_extra_args = permutect_filtering_extra_args,
-            permutect_docker = permutect_docker,
-    }
-
-    if (has_truth_vcf) {
-        call Concordance as PermutectConcordance {
-            input:
-                intervals = given_intervals,
-                masks = masks_hack,
-                truth_vcf = test_dataset_truth_vcf_with_index[0],
-                truth_vcf_idx = test_dataset_truth_vcf_with_index[1],
-                eval_vcf = PermutectFiltering.output_vcf,
-                eval_vcf_idx = PermutectFiltering.output_vcf_idx,
-                split_mnvs = split_mnvs,
-                gatk_docker = permutect_docker,
-                concordance_header = concordance_header,
-        }
-    }
+    # the archive of this run's propose_variants outputs for filtering, or else the given cache, if any
+    String? this_run_proposals =
+        if defined(ArchiveProposals.proposals) then ArchiveProposals.proposals else cached_proposals_to_use
 
     output {
-        # Permutect's calls, in both matched-normal and tumor-only runs
-        File output_vcf = PermutectFiltering.output_vcf
-        File output_vcf_idx = PermutectFiltering.output_vcf_idx
-        File tensorboard_report = PermutectFiltering.tensorboard_report
-        # Mutect2's outputs, for use as cached_m2_outputs in later runs: the archive of this run's Mutect2 outputs, or
-        # else the given cached_m2_outputs, passed through as a String for the reason given where it is declared.
-        # A tumor-only run passes cached_m2_outputs through, so that it doesn't overwrite matched-normal outputs in Terra.
-        String? m2_outputs = if tumor_only_mode then cached_m2_outputs_hack else this_run_m2_outputs
-        # likewise for tumor_only_cached_m2_outputs
-        String? tumor_only_m2_outputs = if tumor_only_mode then this_run_m2_outputs else tumor_only_cached_m2_outputs_hack
+        # Permutect's calls, in both matched-normal and tumor-only runs, unless the run makes a training dataset
+        File? output_vcf = PermutectFiltering.output_vcf
+        File? output_vcf_idx = PermutectFiltering.output_vcf_idx
+        File? tensorboard_report = PermutectFiltering.tensorboard_report
+        # propose_variants' outputs, for use as cached_proposals in later runs: the archive of this run's
+        # propose_variants outputs, or else the given cached_proposals, passed through as a String for the reason given
+        # where it is declared.
+        # A tumor-only run, or one that makes a training dataset, passes cached_proposals through, so that it doesn't
+        # overwrite matched-normal outputs in Terra.
+        String? proposals =
+            if tumor_only_mode || make_training_dataset then cached_proposals_hack else this_run_proposals
+        # likewise for tumor_only_cached_proposals
+        String? tumor_only_proposals = if tumor_only_mode && !make_training_dataset then this_run_proposals else tumor_only_cached_proposals_hack
+
+        # propose_variants' unfiltered calls and its stats and tables, if it ran
+        File? proposed_vcf = MergeProposals.merged_vcf
+        File? proposed_vcf_idx = MergeProposals.merged_vcf_idx
+        File? proposal_stats = MergeProposals.merged_stats
+        File? permutect_contigs_table = proposed_contigs_table
+        File? permutect_read_groups_table = proposed_read_groups_table
+
+        # with make_training_dataset, the plain text training dataset, for use as cached_plain_text_dataset in later
+        # runs, and the training dataset that preprocess_dataset prepares for train_artifact_model.wdl
+        String? plain_text_dataset = training_dataset
+        File? train_tar = Preprocess.train_tar
 
         File? fn = PermutectConcordance.fn
         File? fn_idx = PermutectConcordance.fn_idx
@@ -380,8 +465,9 @@ task PermutectFiltering {
         File artifact_model
         File test_dataset
         File contigs_table
-        # Mutect2's VCF with its multiallelic records split, which pre_permutect_filtering filters for filter_variants
-        File mutect2_vcf
+        # propose_variants' VCF with its multiallelic records split, which pre_permutect_filtering filters for
+        # filter_variants
+        File proposed_vcf
         # the reference FASTA, then its .fai index, its .dict dictionary and, if it's bgzipped, its .gzi block index
         Array[File] reference
         # whether pre_permutect_filtering applies its hairpin filter as well as its multiallelic indel filter
@@ -389,7 +475,7 @@ task PermutectFiltering {
         File? germline_model
         File? read_orientation_model
         File? slippage_model
-        File mutect_stats
+        File proposal_stats
         Int? num_spectrum_iterations
         Float? spectrum_learning_rate
         Int? spectrum_batch_size
@@ -425,13 +511,14 @@ task PermutectFiltering {
     Int machine_mem = if defined(mem) then mem * 1000 else ceil((peak_gb + 1.5) * 1000)
     # the reference, the test dataset and its normalized copy, in temporary memory maps, which is smaller, and the VCF, as
     # given, pre-filtered and filtered
-    Int default_disk_space = ceil(size(reference, "GB") + 2 * size(test_dataset, "GB") + 3 * size(mutect2_vcf, "GB")) + 10
+    Int default_disk_space =
+        ceil(size(reference, "GB") + 2 * size(test_dataset, "GB") + 3 * size(proposed_vcf, "GB")) + 10
 
     command <<<
         set -euo pipefail
-        genomic_span=`grep "callable" ~{mutect_stats} | while read name value; do echo $value; done`
+        genomic_span=`grep "callable" ~{proposal_stats} | while read name value; do echo $value; done`
 
-        pre_permutect_filtering --input ~{mutect2_vcf} --reference ~{reference[0]} --output pre-filtered.vcf \
+        pre_permutect_filtering --input ~{proposed_vcf} --reference ~{reference[0]} --output pre-filtered.vcf \
             ~{if hairpin_filter then "" else "--no_hairpin_filter"}
 
         # one process per CPU reads and normalizes chunks of the test dataset
@@ -480,10 +567,10 @@ task PermutectFiltering {
     }
 }
 
+# split multiallelic records into biallelic ones
 task SplitMultiallelics {
     input {
         File input_vcf
-        File input_vcf_idx
         # the reference FASTA, then its .fai index, its .dict dictionary and, if it's bgzipped, its .gzi block index
         Array[File] reference
         String gatk_docker
@@ -494,22 +581,15 @@ task SplitMultiallelics {
         Int mem = 4
     }
 
-    # Mem is in units of GB but our command and memory runtime values are in MB
+    # Mem is in units of GB but the memory runtime value is in MB
     Int machine_mem = mem * 1000
-    Int command_mem = machine_mem - 500
-    # the reference, and the VCF, its split copy and the output
-    Int default_disk_space = ceil(size(reference, "GB") + 3 * size(input_vcf, "GB")) + 10
+    # the reference, and the VCF and its split copy
+    Int default_disk_space = ceil(size(reference, "GB") + 2 * size(input_vcf, "GB")) + 10
 
     command <<<
         set -euo pipefail
 
-        bcftools norm -m -any -f ~{reference[0]} ~{input_vcf} > split.vcf
-
-        gatk --java-options "-Xmx~{command_mem}m" IndexFeatureFile -I split.vcf
-
-        gatk --java-options "-Xmx~{command_mem}m" SelectVariants -V split.vcf -O output.vcf --lenient \
-            -DGA DP -DGA AF -DGA FAD -DGA SB \
-            -DA AS_FilterStatus -DA AS_SB_TABLE -DA ECNT -DA GERMQ -DA MBQ -DA MFRL -DA MMQ -DA MPOS
+        bcftools norm -m -any -f ~{reference[0]} ~{input_vcf} > output.vcf
     >>>
 
     runtime {
@@ -524,7 +604,6 @@ task SplitMultiallelics {
 
     output {
         File output_vcf = "output.vcf"
-        File output_vcf_idx = "output.vcf.idx"
     }
 }
 
@@ -686,8 +765,8 @@ task SegmentPileups {
     }
 }
 
-# learn the tumor's read orientation artifact model from the F1R2 counts of Mutect2's scatters, given segment_pileups'
-# GermlineModel if there is one
+# learn the tumor's read orientation artifact model from the F1R2 counts of propose_variants' scatters, given
+# segment_pileups' GermlineModel if there is one
 task LearnReadOrientationModel {
     input {
         Array[File]+ f1r2_counts
@@ -739,14 +818,14 @@ task LearnReadOrientationModel {
     }
 }
 
-# bundle Mutect2's outputs into a single uncompressed tar archive, which ExtractM2Outputs unpacks in later runs
-task ArchiveM2Outputs {
+# bundle propose_variants' outputs into a single uncompressed tar archive, which ExtractProposals unpacks in later runs
+task ArchiveProposals {
     input {
         File test_dataset
-        File mutect2_vcf
-        File mutect2_vcf_idx
+        File proposed_vcf
+        File proposed_vcf_idx
         File contigs_table
-        File mutect_stats
+        File proposal_stats
         File? tumor_pileups
         File? normal_pileups
         Array[File] f1r2_counts = []
@@ -756,25 +835,25 @@ task ArchiveM2Outputs {
     }
 
     # room for the inputs and the archive
-    Int disk_space = ceil(2 * (size([test_dataset, mutect2_vcf, mutect2_vcf_idx, contigs_table, mutect_stats], "GB")
+    Int disk_space = ceil(2 * (size([test_dataset, proposed_vcf, proposed_vcf_idx, contigs_table, proposal_stats], "GB")
         + size(tumor_pileups, "GB") + size(normal_pileups, "GB") + size(f1r2_counts, "GB"))) + 10
 
     command <<<
         set -euo pipefail
 
-        # Mutect2 makes an uncompressed VCF with a .idx index unless given compress_vcfs, which this workflow never does
-        case "~{mutect2_vcf}" in
-            *.vcf) ;;
-            *) echo "Expected an uncompressed .vcf from Mutect2, got ~{mutect2_vcf}" >&2; exit 1;;
+        # MergeProposals merges propose_variants' scatters into a bgzipped VCF with a .tbi index
+        case "~{proposed_vcf}" in
+            *.vcf.gz) ;;
+            *) echo "Expected a bgzipped .vcf.gz from propose_variants, got ~{proposed_vcf}" >&2; exit 1;;
         esac
 
-        # links with the fixed names that ExtractM2Outputs expects
+        # links with the fixed names that ExtractProposals expects
         mkdir archive
         ln -s ~{test_dataset} archive/test_dataset.txt
-        ln -s ~{mutect2_vcf} archive/mutect2.vcf
-        ln -s ~{mutect2_vcf_idx} archive/mutect2.vcf.idx
+        ln -s ~{proposed_vcf} archive/proposed.vcf.gz
+        ln -s ~{proposed_vcf_idx} archive/proposed.vcf.gz.tbi
         ln -s ~{contigs_table} archive/contigs.table
-        ln -s ~{mutect_stats} archive/mutect.stats
+        ln -s ~{proposal_stats} archive/proposal.stats
         tumor_pileups="~{default="" tumor_pileups}"
         normal_pileups="~{default="" normal_pileups}"
         if [ -n "$tumor_pileups" ]; then ln -s "$tumor_pileups" archive/tumor-pileups.table; fi
@@ -788,7 +867,7 @@ task ArchiveM2Outputs {
         done
 
         # uncompressed (no -z), and archiving the files that the links point to (-h)
-        tar -chf cached_m2_outputs.tar -C archive .
+        tar -chf cached_proposals.tar -C archive .
     >>>
 
     runtime {
@@ -802,25 +881,25 @@ task ArchiveM2Outputs {
     }
 
     output {
-        File m2_outputs = "cached_m2_outputs.tar"
+        File proposals = "cached_proposals.tar"
     }
 }
 
-# unpack the archive made by ArchiveM2Outputs
-task ExtractM2Outputs {
+# unpack the archive made by ArchiveProposals
+task ExtractProposals {
     input {
-        File cached_m2_outputs
+        File cached_proposals
         String permutect_docker
         Int preemptible = 3
         Int? max_retries
     }
 
     # room for the archive and its contents
-    Int disk_space = ceil(2 * size(cached_m2_outputs, "GB")) + 10
+    Int disk_space = ceil(2 * size(cached_proposals, "GB")) + 10
 
     command <<<
         set -euo pipefail
-        tar -xf ~{cached_m2_outputs}
+        tar -xf ~{cached_proposals}
     >>>
 
     runtime {
@@ -833,17 +912,354 @@ task ExtractM2Outputs {
         cpu: 1
     }
 
-    # the names that ArchiveM2Outputs gives the files
+    # the names that ArchiveProposals gives the files
     output {
         File test_dataset = "test_dataset.txt"
-        File mutect2_vcf = "mutect2.vcf"
-        File mutect2_vcf_idx = "mutect2.vcf.idx"
+        File proposed_vcf = "proposed.vcf.gz"
+        File proposed_vcf_idx = "proposed.vcf.gz.tbi"
         File contigs_table = "contigs.table"
-        File mutect_stats = "mutect.stats"
-        # absent if Mutect2 didn't make them, ie without common variants, and the normal's without a normal
+        File proposal_stats = "proposal.stats"
+        # absent if propose_variants didn't make them, ie without common variants, and the normal's without a normal
         File? tumor_pileups = "tumor-pileups.table"
         File? normal_pileups = "normal-pileups.table"
-        # the F1R2 counts of the scatters, none if Mutect2 ran without run_orientation_bias_mixture_model_filter
+        # the F1R2 counts of the scatters, none if propose_variants ran without
+        # run_orientation_bias_mixture_model_filter
         Array[File] f1r2_counts = glob("f1r2-counts/*.tar.gz")
+    }
+}
+
+# propose_variants on a scatter's intervals: its unfiltered VCF, stats, F1R2 counts, pileup summaries at the common
+# variants, and Permutect dataset, either a training dataset or a test dataset of its calls
+task ProposeVariants {
+    input {
+        # the files of the intervals and of the masks, localized, since propose_variants reads interval files only from
+        # the disk, and which of how many scatters of the intervals to call
+        Array[File] intervals
+        File? masks
+        Int scatter_count
+        Int scatter_index
+        # the reference FASTA, then its .fai index, its .dict dictionary and, if it's bgzipped, its .gzi block index
+        Array[File] reference
+        # each sample's BAM or CRAM, optionally followed by its index, and no normal if normal_reads is empty
+        Array[File]+ tumor_reads
+        Array[File] normal_reads
+        # each VCF with its index, or [] for none.  propose_variants finds the index beside the VCF, so it gets only the
+        # VCF.
+        Array[File] germline_resource
+        Array[File] blacklist_vcf
+        Array[File] common_variants_vcf
+        Array[File] truth_vcf
+        Array[File] force_call_vcf = []
+        Boolean force_call_filtered_alleles = false
+        # make a training dataset, rather than a test dataset, which truth_vcf labels if there is one
+        Boolean make_training_dataset
+        Boolean run_ob_filter
+        # the DRAGstr model of the PairHMM's gap penalties, if any
+        File? dragstr_model
+        String? propose_variants_extra_args
+        # The population allele frequencies of the common variants at which propose_variants tabulates pileup summaries,
+        # up to 0.99 for segment_pileups, which segments the samples with them, rather than the lower maximum of GATK's
+        # CalculateContamination
+        Float pileups_min_population_af = 0.01
+        Float pileups_max_population_af = 0.99
+
+        String? gcs_project_for_requester_pays
+
+        String permutect_docker
+        Int? mem
+        Int preemptible = 1
+        Int? max_retries
+        Int disk_space
+        Int? cpu
+        # Intel Ice Lake gives an N2 machine, with at least 2 CPUs, and the AVX-512 instructions of propose_variants'
+        # PairHMM
+        String cpu_platform = "Intel Ice Lake"
+    }
+
+    # Memory in MB (mem is in GB).  On Terra in November 2026 propose_variants peaked at 0.2 GB on genomes, against 1 to
+    # 2 GB for GATK's Mutect2, and the machine itself uses 0.6 to 0.8 GB.
+    Int machine_mem = if defined(mem) then mem * 1000 else 2000
+
+    parameter_meta{
+        tumor_reads: {localization_optional: true}
+        normal_reads: {localization_optional: true}
+        germline_resource: {localization_optional: true}
+        blacklist_vcf: {localization_optional: true}
+        common_variants_vcf: {localization_optional: true}
+        truth_vcf: {localization_optional: true}
+        force_call_vcf: {localization_optional: true}
+    }
+
+    command <<<
+        set -euo pipefail
+
+        # the outputs, even those that stay empty
+        touch f1r2.tar.gz dataset.txt contigs.table read-groups.table
+
+        # htslib streams the reads and VCFs from the bucket with an access token from the GCP metadata server, which it
+        # rereads from token.json as the token expires, and which this loop refreshes every minute.  Off Google Cloud
+        # there's no metadata server, and the inputs are local files.
+        fetch_token() {
+            curl -sf --max-time 10 -H 'Metadata-Flavor: Google' -o token.json.tmp \
+                http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token \
+                && mv token.json.tmp token.json
+        }
+        if fetch_token; then
+            export HTS_AUTH_LOCATION=$PWD/token.json
+            (while sleep 60; do fetch_token || true; done) &
+            refresher=$!
+            trap 'kill $refresher' EXIT
+        fi
+        requester_pays_project="~{gcs_project_for_requester_pays}"
+        if [[ -n "$requester_pays_project" ]]; then
+            # htslib bills the project only given a token in GCS_OAUTH_TOKEN, which it never rereads, so such a scatter
+            # must finish before that token expires.  The metadata server hands out a cached token until it has 5
+            # minutes left, so that may be anywhere from 5 to 60 minutes from now.
+            export GCS_REQUESTER_PAYS_PROJECT=$requester_pays_project
+            # the value of access_token in the JSON that the metadata server returns
+            GCS_OAUTH_TOKEN=$(sed -n 's/.*"access_token" *: *"\([^"]*\)".*/\1/p' token.json)
+            export GCS_OAUTH_TOKEN
+        fi
+
+        # each sample's reads and VCF, followed by its index if it was given
+        tumor=(~{sep=" " tumor_reads})
+        normal=(~{sep=" " normal_reads})
+        germline_resource=(~{sep=" " germline_resource})
+        blacklist=(~{sep=" " blacklist_vcf})
+        common_variants=(~{sep=" " common_variants_vcf})
+        truth=(~{sep=" " truth_vcf})
+        force_call=(~{sep=" " force_call_vcf})
+
+        # the reads, with their indices if every sample's has one, and the normal's, all of whose samples are normals
+        args=(-I "${tumor[0]}")
+        indices=("${tumor[1]:-}")
+        if [[ ${#normal[@]} -gt 0 ]]; then
+            args+=(-I "${normal[0]}" --normal-input "${normal[0]}")
+            indices+=("${normal[1]:-}")
+        fi
+        read_indices=()
+        for index in "${indices[@]}"; do
+            if [[ -z "$index" ]]; then
+                read_indices=()
+                break
+            fi
+            read_indices+=(--read-index "$index")
+        done
+        args+=(${read_indices[@]+"${read_indices[@]}"})
+
+        if [[ ${#germline_resource[@]} -gt 0 ]]; then
+            args+=(--germline-resource "${germline_resource[0]}")
+        fi
+        if [[ ${#blacklist[@]} -gt 0 ]]; then
+            args+=(--panel-of-normals "${blacklist[0]}")
+        fi
+        # the pileup summaries of the tumor, and of the normal if there is one, at the common variants
+        if [[ ${#common_variants[@]} -gt 0 ]]; then
+            args+=(--common-variants-for-pileup-summaries "${common_variants[0]}"
+                --pileup-summaries-min-population-af ~{pileups_min_population_af}
+                --pileup-summaries-max-population-af ~{pileups_max_population_af}
+                --tumor-pileup-summaries tumor-pileups.table)
+            if [[ ${#normal[@]} -gt 0 ]]; then
+                args+=(--normal-pileup-summaries normal-pileups.table)
+            fi
+        fi
+        if [[ ${#truth[@]} -gt 0 ]]; then
+            args+=(~{if make_training_dataset then "--permutect-training-truth" else "--permutect-test-truth"} "${truth[0]}")
+        fi
+        if [[ ${#force_call[@]} -gt 0 ]]; then
+            args+=(--alleles "${force_call[0]}")
+        fi
+
+        propose_variants \
+            -R ~{reference[0]} \
+            "${args[@]}" \
+            ~{if length(intervals) > 0 then "-L " else ""}~{sep=" -L " intervals} \
+            ~{"-XL " + masks} \
+            --scatter-count ~{scatter_count} --scatter-index ~{scatter_index} \
+            ~{"--dragstr-params-path " + dragstr_model} \
+            ~{if run_ob_filter then "--f1r2-tar-gz f1r2.tar.gz" else ""} \
+            ~{if force_call_filtered_alleles then "--force-call-filtered-alleles" else ""} \
+            ~{if make_training_dataset then "--permutect-training-dataset dataset.txt" else "--permutect-test-dataset dataset.txt"} \
+            -O output.vcf.gz \
+            --threads "$(getconf _NPROCESSORS_ONLN)" \
+            ~{propose_variants_extra_args}
+    >>>
+
+    runtime {
+        docker: permutect_docker
+        bootDiskSizeGb: 4  # Cromwell on GCP Batch adds 30 GB for the OS and the docker image (7.2 GB unpacked)
+        memory: machine_mem + " MB"
+        # an SSD, which localizes the reference (3.2 GB for hg38) in half a minute, against more than a minute and a
+        # half for a standard disk of any size
+        disks: "local-disk " + disk_space + " SSD"
+        preemptible: preemptible
+        maxRetries: select_first([max_retries, 0])
+        # propose_variants calls regions on every CPU
+        cpu: select_first([cpu, 2])
+        cpuPlatform: cpu_platform
+    }
+
+    output {
+        File unfiltered_vcf = "output.vcf.gz"
+        File unfiltered_vcf_idx = "output.vcf.gz.tbi"
+        File stats = "output.vcf.gz.stats"
+        File f1r2_counts = "f1r2.tar.gz"
+        Array[File] tumor_pileups = glob("tumor-pileups.table")
+        Array[File] normal_pileups = glob("normal-pileups.table")
+        File dataset = "dataset.txt"
+        File permutect_contigs_table = "contigs.table"
+        File permutect_read_groups_table = "read-groups.table"
+    }
+}
+
+# merge the scatters' VCFs, stats and, when there are common variants, the tumor's and normal's pileup summaries, all
+# in the order of the scatters, which is the genome's.  A merged table of pileups exists only if there are tables to
+# merge.
+task MergeProposals {
+    input {
+        Array[File] input_vcfs
+        Array[File]+ stats
+        Array[File] tumor_pileups = []
+        Array[File] normal_pileups = []
+
+        String permutect_docker
+        Int preemptible = 3
+        Int? max_retries
+        Int? mem
+        Int? disk_space
+    }
+
+    # memory in MB, since bcftools and awk stream, and disk in GB, for the VCFs and pileups and their merged copies
+    # (for a genome, 0.3 to 0.4 GB of VCFs and 0.54 GB of pileups)
+    Float vcfs_gb = size(input_vcfs, "GB")
+    Float pileups_gb = size(tumor_pileups, "GB") + size(normal_pileups, "GB")
+    Int machine_mem = select_first([mem, 1000])
+    Int disk_needed = ceil(2 * (vcfs_gb + pileups_gb)) + 5
+    Int default_disk_space = if disk_needed > 10 then disk_needed else 10
+
+    command <<<
+        set -euo pipefail
+
+        # the scatters' bgzipped VCFs, whose records don't overlap and are in order, which bcftools checks
+        bcftools concat -Oz -o merged.vcf.gz ~{sep=" " input_vcfs}
+        bcftools index -t merged.vcf.gz
+
+        # propose_variants' stats are its count of callable sites, of which the merged count is the scatters' sum
+        awk -F'\t' '$1 == "callable" { callable += $2 } END { printf "statistic\tvalue\ncallable\t%.0f\n", callable }' \
+            ~{sep=" " stats} > merged.stats
+
+        # Each scatter's table of pileups has a sample metadata line and a header line, and then its rows.  The merged
+        # table has the first table's two lines and then every table's rows.
+        if [ ~{length(tumor_pileups)} -gt 0 ]; then
+            awk 'NR == FNR || FNR > 2' ~{sep=" " tumor_pileups} > tumor-pileups.tsv
+        fi
+        if [ ~{length(normal_pileups)} -gt 0 ]; then
+            awk 'NR == FNR || FNR > 2' ~{sep=" " normal_pileups} > normal-pileups.tsv
+        fi
+    >>>
+
+    runtime {
+        docker: permutect_docker
+        bootDiskSizeGb: 4  # Cromwell on GCP Batch adds 30 GB for the OS and the docker image (7.2 GB unpacked)
+        memory: machine_mem + " MB"
+        disks: "local-disk " + select_first([disk_space, default_disk_space]) + " SSD"
+        preemptible: preemptible
+        maxRetries: select_first([max_retries, 0])
+        cpu: 1
+    }
+
+    output {
+        File merged_vcf = "merged.vcf.gz"
+        File merged_vcf_idx = "merged.vcf.gz.tbi"
+        File merged_stats = "merged.stats"
+        File? merged_tumor_pileups = "tumor-pileups.tsv"
+        File? merged_normal_pileups = "normal-pileups.tsv"
+    }
+}
+
+# concatenate the scatters' plain text datasets
+task Concatenate {
+    input {
+        Array[File] input_files
+
+        String permutect_docker
+        Int preemptible = 3
+        Int? max_retries
+        Int? mem
+        Int? disk_space
+    }
+
+    # memory in MB, which cat hardly uses, and disk in GB for the files and their concatenation
+    Int machine_mem = select_first([mem, 2000])
+    Int disk_needed = ceil(2 * size(input_files, "GB")) + 5
+    Int default_disk_space = if disk_needed > 10 then disk_needed else 10
+
+    command <<<
+        set -euo pipefail
+        cat ~{sep=" " input_files} > concatenated.txt
+    >>>
+
+    runtime {
+        docker: permutect_docker
+        bootDiskSizeGb: 4  # Cromwell on GCP Batch adds 30 GB for the OS and the docker image (7.2 GB unpacked)
+        memory: machine_mem + " MB"
+        disks: "local-disk " + select_first([disk_space, default_disk_space]) + " SSD"
+        preemptible: preemptible
+        maxRetries: select_first([max_retries, 0])
+        cpu: 1
+    }
+
+    output {
+        File concatenated = "concatenated.txt"
+    }
+}
+
+# preprocess a plain text training dataset for train_artifact_model.wdl
+task Preprocess {
+    input {
+        File training_dataset
+        Int? source_label
+
+        String permutect_docker
+        Int preemptible = 2
+        Int? max_retries
+        Int? disk_space
+        Int? cpu
+        Int? mem
+        # The CPU platform Google gives the task.  On Terra in November 2026, with 4 vCPUs, Intel Ice Lake (an N2
+        # machine) ran preprocess_dataset in 0.63 times the time on the default CPUs (2.3 GHz Haswell), for 0.78 times
+        # the billed time and 0.82 times the cost.
+        String cpu_platform = "Intel Ice Lake"
+    }
+
+    Int num_cpus = select_first([cpu, 4])
+    # Mem is in units of GB but our memory runtime value is in MB.  Memory doesn't grow with the dataset: each of the
+    # processes normalizes 10,000 data at a time in well under 1 GB, and the main process needs about 0.5 GB.
+    Int machine_mem = if defined(mem) then mem * 1000 else (2 + num_cpus) * 1000
+    # the plain text dataset, and the preprocessed data twice, in temporary memory maps and in the tarfile, each less
+    # than half the size of the plain text, on an SSD, since the task reads and writes them all
+    Int default_disk_space = ceil(2 * size(training_dataset, "GB")) + 10
+
+    command <<<
+        set -e
+
+        # one process per CPU reads and normalizes chunks of the data
+        preprocess_dataset --training_datasets ~{training_dataset} ~{"--sources " + source_label} \
+            --num_processes ~{num_cpus} --output train.tar
+    >>>
+
+    runtime {
+        docker: permutect_docker
+        bootDiskSizeGb: 4  # Cromwell on GCP Batch adds 30 GB for the OS and the docker image (7.2 GB unpacked)
+        memory: machine_mem + " MB"
+        disks: "local-disk " + select_first([disk_space, default_disk_space]) + " SSD"
+        preemptible: preemptible
+        maxRetries: select_first([max_retries, 0])
+        cpu: num_cpus
+        cpuPlatform: cpu_platform
+    }
+
+    output {
+        File train_tar = "train.tar"
     }
 }

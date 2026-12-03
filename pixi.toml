@@ -37,11 +37,23 @@ build-test-docker = "docker build --platform linux/amd64 -t permutect:wdl-test .
 # tests the image from build-test-docker unless PERMUTECT_TEST_DOCKER names another one
 test-wdl = { cmd = "pytest permutect/test/wdl -v", depends-on = ["download-cromwell"], env = { CROMWELL_JAR = ".cromwell/cromwell-91.jar" } }
 
+# for building and testing propose_variants, the Rust port of GATK Mutect2 in rust/propose_variants
+[feature.rust.dependencies]
+rust = ">=1.85"
+# rust-htslib compiles htslib's C sources
+c-compiler = "*"
+
+[feature.rust.tasks]
+propose-variants-build = { cmd = "cargo build --release", cwd = "rust/propose_variants" }
+propose-variants-test = { cmd = "cargo test --release", cwd = "rust/propose_variants" }
+propose-variants-lint = { cmd = "cargo fmt --check && cargo clippy --all-targets -- -D warnings", cwd = "rust/propose_variants" }
+
 [environments]
 default = { features = ["cpu"], solve-group = "default" }
 py313 = { features = ["cpu", "py313"], solve-group = "py313" }
 gpu = { features = ["gpu"], solve-group = "gpu" }
 wdl = { features = ["cpu", "wdl"], solve-group = "default" }
+rust = { features = ["rust"], no-default-feature = true }
 
 [tasks]
 test = "pytest permutect/test -x -v"

@@ -27,9 +27,9 @@ workflow DragstrCalibration {
         Array[File]+ reads
     }
 
-    # The reference FASTA and its companion files, derived as Mutect2's WDL derives them: the index, the FASTA's path plus
-    # .fai; the dictionary, the FASTA's path with its extension replaced by .dict; and for a bgzipped FASTA the block
-    # index, its path plus .gzi.  The task uses reference[0] as the FASTA.
+    # The reference FASTA and its companion files, derived as permutect.wdl derives them: the index, the FASTA's path
+    # plus .fai; the dictionary, the FASTA's path with its extension replaced by .dict; and for a bgzipped FASTA the
+    # block index, its path plus .gzi.  The task uses reference[0] as the FASTA.
     String ref_fasta_path = "~{ref_fasta}"
     Array[String] ref_gzi = if sub(ref_fasta_path, "\\.gz$", "") != ref_fasta_path then [ref_fasta_path + ".gzi"] else []
     Array[File] reference = flatten([[ref_fasta_path, ref_fasta_path + ".fai",

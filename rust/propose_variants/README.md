@@ -1,0 +1,86 @@
+# propose_variants
+
+The part of Permutect that proposes the somatic variants that `filter_variants` filters.  It's a Rust port of GATK
+Mutect2, as of GATK's `db_6d_replace_locus_iterator` branch, with linked de Bruijn graph assembly as its only assembler.
+It makes Mutect2's calls and writes the outputs Permutect's pipeline uses: the VCF and its stats, F1R2 counts, pileup
+summaries, and Permutect training and test datasets with their contigs and read-groups tables.
+
+## Building and testing
+
+The pixi environment `rust` has the toolchain:
+
+```
+pixi run -e rust propose-variants-build    # target/release/propose_variants
+pixi run -e rust propose-variants-test
+pixi run -e rust propose-variants-lint     # rustfmt and clippy
+```
+
+Beyond the environment, building on Linux needs some of the system's tools, which a minimal docker image lacks: libclang
+and the C library's headers, for rust-htslib's bindings to htslib, and perl, make and ranlib, for the OpenSSL that its
+libcurl builds.  The conda-forge toolchain names `ar` by its target, so set `AR=x86_64-conda-linux-gnu-ar` unless the
+system has its own, and if cargo can't fetch crates for lack of certificates, point `CARGO_HTTP_CAINFO` at the system's.
+With `LIBZ_SYS_STATIC=1`, zlib is linked statically too, and the binary needs only the C library and libgcc, so that it
+runs outside the pixi environment, as in Permutect's Docker image.
+
+## Running
+
+The arguments have GATK's long names and Mutect2's defaults, with two dashes or, as GATK also spells them, one, for
+example:
+
+```
+propose_variants -R ref.fasta -I tumor.bam -I normal.bam --normal-sample NORMAL \
+    --germline-resource af-only-gnomad.vcf.gz \
+    --panel-of-normals pon.vcf.gz -L intervals.interval_list -O calls.vcf.gz --threads 4 \
+    --f1r2-tar-gz f1r2.tar.gz --permutect-test-dataset test-dataset.txt
+```
+
+`propose_variants --help` lists them all.  Instead of naming the normal's samples, `--normal-input normal.bam` makes
+every sample of an input a normal.  `--alleles given.vcf` force-calls the alleles of a VCF, and
+`--force-call-filtered-alleles` those of its filtered records too.  `-XL` excludes intervals, in the same forms as `-L`,
+from those to call.  `--scatter-count N --scatter-index i` calls only the i-th, from 0, of N scatters of the intervals
+with nearly equal numbers of bases.  `--linked-de-bruijn-graph` is accepted and does nothing.  Regions are called on
+`--threads` threads; the output doesn't depend on their number.
+
+### Reading from buckets
+
+The reads, the reference and the VCFs may be URLs, such as `gs://bucket/tumor.bam`, which htslib streams.  For gs://,
+htslib takes the access token from `GCS_OAUTH_TOKEN` or, rereading it before the token expires, from the file that
+`HTS_AUTH_LOCATION` names, which may hold the JSON that the GCP metadata server returns for a token:
+
+```
+curl -s -H 'Metadata-Flavor: Google' \
+    http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token > token.json
+HTS_AUTH_LOCATION=token.json propose_variants -I gs://bucket/tumor.bam --read-index tumor.bai ...
+```
+
+`--read-index` gives the indices of the reads, one for each `-I`, as GATK's does.  htslib copies the index of a remote
+file to the working directory under its own name, so without local indices, two remote inputs with the same name are an
+error.  A remote bgzipped VCF needs its index beside it.  `--gcs-project-for-requester-pays`, as in GATK, or
+`GCS_REQUESTER_PAYS_PROJECT` names the project to bill for requester-pays buckets, but htslib bills it only given a token
+in `GCS_OAUTH_TOKEN`, which it never rereads, so the run must end before that token expires.  A token from the metadata
+server may have as little as 5 minutes left.  htslib's libcurl is built with its own OpenSSL, so unless `CURL_CA_BUNDLE`
+names one, propose_variants points it at the system's certificate bundle.
+
+### Workflow
+
+Permutect's workflow, `scripts/permutect.wdl`, runs propose_variants, on the `PATH` of its docker image, on scatters of
+the intervals, and then either filters its calls or prepares its training dataset.
+
+## What isn't ported
+
+The plain de Bruijn graph and positional assemblers, pileup calling, GVCF output, bamouts, flow mode, DRAGEN mode (but
+`--dragstr-params-path`, DRAGstr's gap penalties, is ported) and PDHMM, the mitochondria and microbial modes, and
+Permutect's ULTIMA dataset mode.
+
+## Differences from GATK
+
+The port has GATK Mutect2's model but not its arbitrary choices, so its output differs from GATK's in details.  Random
+choices, such as which reads are downsampled, which reads go into Permutect datasets and which germline regions are
+kept, come from generators with fixed seeds; ties, as between equally good assembly paths, pruning chains or alleles,
+go whichever way is simplest; reads of several files merge by their starts; and numbers are written as Rust writes them.
+The output is deterministic and doesn't depend on the number of threads.  DRAGstr counts the copies of a repeat at the
+start of a read in full, where DRAGEN and GATK count one fewer.  Permutect datasets number read groups in the order of
+the inputs, where GATK uses the order of htsjdk's merged header.  In force-calling, an allele is forced only if a given
+allele at the same site is consistent with it, where GATK forces the consistent alleles of every site of the region;
+the loci of given alleles count as callable and have F1R2 counts as other loci do, where GATK leaves them out; and a
+given deletion whose first base is just before a haplotype isn't inserted into it.

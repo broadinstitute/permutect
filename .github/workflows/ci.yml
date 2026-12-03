@@ -2,6 +2,10 @@ name: Code checks
 
 on:
   push:
+    # propose_variants, in Rust, has its own workflow, propose_variants.yml
+    paths-ignore:
+      - "rust/**"
+      - ".github/workflows/propose_variants.yml"
   workflow_call:
 
 jobs:
