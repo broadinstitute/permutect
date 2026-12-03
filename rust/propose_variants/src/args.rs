@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use anyhow::{Result, ensure};
-use clap::{Args, CommandFactory, Parser};
+use clap::{Args, Parser};
 use log::info;
 
 use crate::permutect::PermutectArgs;
@@ -208,19 +208,7 @@ impl ProposeVariantsArgs {
         I: IntoIterator<Item = T>,
         T: Into<OsString>,
     {
-        let command = Self::command();
-        let long_names: HashSet<&str> = command
-            .get_arguments()
-            .flat_map(|arg| arg.get_long().into_iter().chain(arg.get_all_aliases().unwrap_or_default()))
-            .collect();
-        let args = args.into_iter().map(Into::into).map(|arg: OsString| {
-            let single_dash_long_option = arg.to_str().and_then(|text| {
-                let name = text.strip_prefix('-').filter(|name| !name.starts_with('-'))?;
-                long_names.contains(name.split('=').next()?).then(|| format!("-{text}"))
-            });
-            single_dash_long_option.map(OsString::from).unwrap_or(arg)
-        });
-        Self::try_parse_from(args)
+        try_parse_gatk_style(args)
     }
 
     /// Check the arguments and settle those that depend on others
@@ -249,6 +237,29 @@ impl ProposeVariantsArgs {
         }
         Ok(self)
     }
+}
+
+/// Parse a binary's command-line arguments, accepting GATK's single-dash spelling of long options as well as two dashes,
+/// returning any error
+pub fn try_parse_gatk_style<P, I, T>(args: I) -> Result<P, clap::Error>
+where
+    P: Parser,
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    let command = P::command();
+    let long_names: HashSet<&str> = command
+        .get_arguments()
+        .flat_map(|arg| arg.get_long().into_iter().chain(arg.get_all_aliases().unwrap_or_default()))
+        .collect();
+    let args = args.into_iter().map(Into::into).map(|arg: OsString| {
+        let single_dash_long_option = arg.to_str().and_then(|text| {
+            let name = text.strip_prefix('-').filter(|name| !name.starts_with('-'))?;
+            long_names.contains(name.split('=').next()?).then(|| format!("-{text}"))
+        });
+        single_dash_long_option.map(OsString::from).unwrap_or(arg)
+    });
+    P::try_parse_from(args)
 }
 
 #[cfg(test)]
