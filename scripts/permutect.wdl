@@ -139,6 +139,8 @@ workflow Permutect {
         String? segment_pileups_extra_args
         Int? segment_pileups_mem
         String? permutect_filtering_extra_args
+        # the Google Cloud project to bill for Mutect2's reading of inputs from requester-pays buckets.  htslib bills it
+        # only with a fixed access token, which may expire minutes into a scatter and fail it (see the M2 task).
         String? gcs_project_for_requester_pays
         # Mutect2's binary, built for Linux on x86-64, or by default the mutect2 on the PATH of permutect_docker
         File? mutect2_override
@@ -1088,7 +1090,8 @@ task M2 {
         requester_pays_project="~{gcs_project_for_requester_pays}"
         if [[ -n "$requester_pays_project" ]]; then
             # htslib bills the project only given a token in GCS_OAUTH_TOKEN, which it never rereads, so such a scatter
-            # must finish within the hour that the token lasts
+            # must finish before that token expires.  The metadata server hands out a cached token until it has 5
+            # minutes left, so that may be anywhere from 5 to 60 minutes from now.
             export GCS_REQUESTER_PAYS_PROJECT=$requester_pays_project
             # the value of access_token in the JSON that the metadata server returns
             GCS_OAUTH_TOKEN=$(sed -n 's/.*"access_token" *: *"\([^"]*\)".*/\1/p' token.json)
