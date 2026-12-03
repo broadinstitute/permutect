@@ -14,47 +14,21 @@ const MUTECT_VERSION: &str = "2.2";
 
 /// INFO fields: ID, Number, Type, Description
 const INFO_LINES: &[(&str, &str, &str, &str)] = &[
-    (
-        "AS_SB_TABLE",
-        "1",
-        "String",
-        "Allele-specific forward/reverse read counts for strand bias tests. Includes the reference and alleles separated by |.",
-    ),
-    (
-        "AS_UNIQ_ALT_READ_COUNT",
-        "A",
-        "Integer",
-        "Number of reads with unique start and mate end positions for each alt at a variant site",
-    ),
-    ("CONTQ", "1", "Float", "Phred-scaled qualities that alt allele are not due to contamination"),
     ("DP", "1", "Integer", "Approximate read depth; some reads may have been filtered"),
-    ("ECNT", "1", "Integer", "Number of potential somatic events in the assembly region"),
     ("ECNTH", "A", "Integer", "Number of somatic events in best supporting haplotype for each alt allele"),
-    ("GERMQ", "1", "Integer", "Phred-scaled quality that alt alleles are not germline variants"),
-    ("MBQ", "R", "Integer", "median base quality by allele"),
-    ("MFRL", "R", "Integer", "median fragment length by allele"),
-    ("MMQ", "R", "Integer", "median mapping quality by allele"),
-    ("MPOS", "A", "Integer", "median distance from end of read"),
     ("NALOD", "A", "Float", "Log 10 odds of artifact in normal with same allele fraction as tumor"),
-    ("NCount", "1", "Integer", "Count of N bases in the pileup"),
     ("NLOD", "A", "Float", "Normal log 10 likelihood ratio of diploid het or hom alt genotypes"),
-    ("OCM", "1", "Integer", "Number of alt reads whose original alignment doesn't match the current contig."),
     ("PON", "0", "Flag", "site found in panel of normals"),
     ("POPAF", "A", "Float", "negative log 10 population allele frequencies of alt alleles"),
-    ("ROQ", "1", "Float", "Phred-scaled qualities that alt allele are not due to read orientation artifact"),
     ("RPA", "R", "Integer", "Number of times tandem repeat unit is repeated, for each allele (including reference)"),
     ("RU", "1", "String", "Tandem repeat unit (bases)"),
-    ("SEQQ", "1", "Integer", "Phred-scaled quality that alt alleles are not sequencing errors"),
     ("STR", "0", "Flag", "Variant is a short tandem repeat"),
-    ("STRANDQ", "1", "Integer", "Phred-scaled quality of strand bias artifact"),
-    ("STRQ", "1", "Integer", "Phred-scaled quality that alt alleles in STRs are not polymerase slippage errors"),
     ("TLOD", "A", "Float", "Log 10 likelihood ratio score of variant existing versus not existing"),
 ];
 
 /// FORMAT fields: ID, Number, Type, Description
 const FORMAT_LINES: &[(&str, &str, &str, &str)] = &[
     ("AD", "R", "Integer", "Allelic depths for the ref and alt alleles in the order listed"),
-    ("AF", "A", "Float", "Allele fractions of alternate alleles in the tumor"),
     ("DP", "1", "Integer", "Approximate read depth (reads with MQ=255 or with bad mates are filtered)"),
     ("F1R2", "R", "Integer", "Count of reads in F1R2 pair orientation supporting each allele"),
     ("F2R1", "R", "Integer", "Count of reads in F2R1 pair orientation supporting each allele"),
@@ -73,12 +47,6 @@ const FORMAT_LINES: &[(&str, &str, &str, &str)] = &[
         "Physical phasing ID information, where each unique ID within a given sample (but not across samples) connects records within a phasing group",
     ),
     ("PS", "1", "Integer", "Phasing set (typically the position of the first variant in the set)"),
-    (
-        "SB",
-        "4",
-        "Integer",
-        "Per-sample component statistics which comprise the Fisher's Exact Test to detect strand bias.",
-    ),
 ];
 
 /// A VCF of calls, written in order
@@ -241,7 +209,7 @@ mod tests {
         let genotype = |alleles: Vec<usize>, ad: Vec<i32>| Genotype {
             alleles,
             phased: false,
-            attributes: BTreeMap::from([("AD", Value::Integers(ad)), ("AF", Value::Floats(vec![0.25]))]),
+            attributes: BTreeMap::from([("AD", Value::Integers(ad.clone())), ("DP", Value::Integer(ad.iter().sum()))]),
         };
         let call = VariantCall {
             contig: 0,
@@ -250,7 +218,7 @@ mod tests {
             info: BTreeMap::from([
                 ("TLOD", Value::Floats(vec![12.5])),
                 ("PON", Value::Flag),
-                ("AS_SB_TABLE", Value::String("1,2|3,4".into())),
+                ("RU", Value::String("CA".into())),
             ]),
             genotypes: vec![genotype(vec![0, 0], vec![10, 0]), genotype(vec![0, 1], vec![8, 4])],
         };
@@ -261,11 +229,9 @@ mod tests {
         let record = text.lines().find(|line| !line.starts_with('#')).unwrap();
         let fields: Vec<&str> = record.split('\t').collect();
         assert_eq!(&fields[..5], &["20", "100", ".", "C", "G"]);
-        assert!(
-            fields[7].contains("TLOD=12.5") && fields[7].contains("PON") && fields[7].contains("AS_SB_TABLE=1,2|3,4")
-        );
-        assert_eq!(fields[8], "GT:AD:AF");
-        assert_eq!(&fields[9..], &["0/0:10,0:0.25", "0/1:8,4:0.25"]);
+        assert!(fields[7].contains("TLOD=12.5") && fields[7].contains("PON") && fields[7].contains("RU=CA"));
+        assert_eq!(fields[8], "GT:AD:DP");
+        assert_eq!(&fields[9..], &["0/0:10,0:10", "0/1:8,4:12"]);
     }
 
     #[test]

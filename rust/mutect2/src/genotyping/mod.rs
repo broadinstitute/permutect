@@ -21,7 +21,7 @@ use crate::read::fragment::Fragment;
 use crate::utils::math::{log_sum_exp, log_to_log10, log10_to_log, qual_to_log_error_prob};
 use crate::variant::{Genotype, SiteAllele, Value, VariantCall};
 use sites::{Site, events_starting_at, haplotypes_of_alleles};
-use somatic_likelihoods::{LikelihoodMatrix, allele_fractions_posterior, log_evidence};
+use somatic_likelihoods::{LikelihoodMatrix, log_evidence};
 
 /// The default population allele frequency of alleles missing from the germline resource, in tumor-only mode
 const DEFAULT_AF_FOR_TUMOR_ONLY_CALLING: f64 = 5e-8;
@@ -366,22 +366,12 @@ impl SomaticGenotyper {
             info.insert("PON", Value::Flag);
         }
 
+        // the genotypes' attributes come from the annotations
         let genotypes = (0..likelihoods.number_of_samples())
             .map(|sample| {
-                let matrix = combined_matrix(likelihoods, &[sample], emitted);
-                let flat_prior = vec![1.0; emitted.len()];
-                let posterior = if matrix.number_of_reads() == 0 {
-                    flat_prior.clone()
-                } else {
-                    allele_fractions_posterior(&matrix, &flat_prior)
-                };
-                let total: f64 = posterior.iter().sum();
-                // AD comes from the annotations, which count informative reads
-                let mut attributes = BTreeMap::new();
-                attributes.insert("AF", Value::Floats(posterior[1..].iter().map(|alpha| alpha / total).collect()));
                 // the normal is assumed to be homozygous reference
                 let genotype_alleles = if self.is_normal[sample] { vec![0, 0] } else { (0..emitted.len()).collect() };
-                Genotype { alleles: genotype_alleles, phased: false, attributes }
+                Genotype { alleles: genotype_alleles, phased: false, attributes: BTreeMap::new() }
             })
             .collect();
         let call = VariantCall { contig: site.contig, start: site.start, alleles: call_alleles, info, genotypes };
@@ -389,8 +379,8 @@ impl SomaticGenotyper {
     }
 }
 
-/// Add the number of events in the region (ECNT) and, for each alt allele, the number of somatic events in the best
-/// haplotype with it (ECNTH), the haplotype that's the best haplotype of the most reads
+/// Add, for each alt allele, the number of somatic events in the best haplotype with it (ECNTH), the haplotype that's
+/// the best haplotype of the most reads
 fn annotate_event_counts(
     calls: &mut [GenotypedCall],
     read_likelihoods: &AlleleLikelihoods<Arc<Read>, Haplotype>,
@@ -418,7 +408,6 @@ fn annotate_event_counts(
         if !counts.is_empty() {
             call.info.insert("ECNTH", Value::Integers(counts));
         }
-        call.info.insert("ECNT", Value::Integer(somatic_events.len() as i32));
     }
 }
 
