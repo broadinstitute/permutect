@@ -142,8 +142,6 @@ workflow Permutect {
         # the Google Cloud project to bill for Mutect2's reading of inputs from requester-pays buckets.  htslib bills it
         # only with a fixed access token, which may expire minutes into a scatter and fail it (see the M2 task).
         String? gcs_project_for_requester_pays
-        # Mutect2's binary, built for Linux on x86-64, or by default the mutect2 on the PATH of permutect_docker
-        File? mutect2_override
         # a GATK jar for the GATK tools that split the intervals and merge Mutect2's scatters
         File? gatk_override
         String permutect_docker
@@ -190,7 +188,6 @@ workflow Permutect {
     File? artifact_model_hack = if select_first([artifact_model, ""]) == "" then NONE else artifact_model
     File? dragstr_model_hack = if select_first([dragstr_model, ""]) == "" then NONE else dragstr_model
     File? slippage_model_hack = if select_first([slippage_model, ""]) == "" then NONE else slippage_model
-    File? mutect2_override_hack = if select_first([mutect2_override, ""]) == "" then NONE else mutect2_override
     File? gatk_override_hack = if select_first([gatk_override, ""]) == "" then NONE else gatk_override
 
     # Each VCF with its index: [] without the VCF, the array as given if it has the index, and otherwise the VCF and its
@@ -261,7 +258,6 @@ workflow Permutect {
                     run_ob_filter = run_orientation_bias_mixture_model_filter,
                     dragstr_model = dragstr_model_hack,
                     m2_extra_args = m2_extra_args,
-                    mutect2_override = mutect2_override_hack,
                     gcs_project_for_requester_pays = gcs_project_for_requester_pays_hack,
                     # the reference, which M2 localizes, and a few small files
                     disk_space = ceil(size(reference, "GB")) + 6,
@@ -1022,7 +1018,6 @@ task M2 {
         Float pileups_min_population_af = 0.01
         Float pileups_max_population_af = 0.99
 
-        File? mutect2_override
         String? gcs_project_for_requester_pays
 
         String permutect_docker
@@ -1051,15 +1046,6 @@ task M2 {
 
     command <<<
         set -euo pipefail
-
-        mutect2=mutect2
-        mutect2_override="~{mutect2_override}"
-        if [[ -n "$mutect2_override" ]]; then
-            # a localized file loses its execute permission
-            cp "$mutect2_override" mutect2-binary
-            chmod +x mutect2-binary
-            mutect2=$PWD/mutect2-binary
-        fi
 
         # the outputs, even those that stay empty
         touch f1r2.tar.gz dataset.txt contigs.table read-groups.table
@@ -1138,7 +1124,7 @@ task M2 {
             args+=(--alleles "${force_call[0]}")
         fi
 
-        "$mutect2" \
+        mutect2 \
             -R ~{reference[0]} \
             "${args[@]}" \
             ~{"-L " + intervals} \

@@ -60,9 +60,8 @@ names one, mutect2 points it at the system's certificate bundle.
 
 ### Workflow
 
-Permutect's workflow, `scripts/permutect.wdl`, runs the port on scatters of the intervals, given the port's binary as
-`mutect2_override` or on the `PATH` of its docker image, and then either filters its calls or prepares its training
-dataset.
+Permutect's workflow, `scripts/permutect.wdl`, runs the port, on the `PATH` of its docker image, on scatters of the
+intervals, and then either filters its calls or prepares its training dataset.
 
 ## What isn't ported
 
