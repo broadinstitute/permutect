@@ -338,7 +338,6 @@ workflow Permutect {
         call SplitMultiallelics {
             input:
                 input_vcf = select_first([MergeMutect2Outputs.merged_vcf, ExtractM2Outputs.mutect2_vcf]),
-                input_vcf_idx = select_first([MergeMutect2Outputs.merged_vcf_idx, ExtractM2Outputs.mutect2_vcf_idx]),
                 reference = reference,
                 gatk_docker = permutect_docker
         }
@@ -572,10 +571,10 @@ task PermutectFiltering {
     }
 }
 
+# split multiallelic records into biallelic ones
 task SplitMultiallelics {
     input {
         File input_vcf
-        File input_vcf_idx
         # the reference FASTA, then its .fai index, its .dict dictionary and, if it's bgzipped, its .gzi block index
         Array[File] reference
         String gatk_docker
@@ -586,22 +585,15 @@ task SplitMultiallelics {
         Int mem = 4
     }
 
-    # Mem is in units of GB but our command and memory runtime values are in MB
+    # Mem is in units of GB but the memory runtime value is in MB
     Int machine_mem = mem * 1000
-    Int command_mem = machine_mem - 500
-    # the reference, and the VCF, its split copy and the output
-    Int default_disk_space = ceil(size(reference, "GB") + 3 * size(input_vcf, "GB")) + 10
+    # the reference, and the VCF and its split copy
+    Int default_disk_space = ceil(size(reference, "GB") + 2 * size(input_vcf, "GB")) + 10
 
     command <<<
         set -euo pipefail
 
-        bcftools norm -m -any -f ~{reference[0]} ~{input_vcf} > split.vcf
-
-        gatk --java-options "-Xmx~{command_mem}m" IndexFeatureFile -I split.vcf
-
-        gatk --java-options "-Xmx~{command_mem}m" SelectVariants -V split.vcf -O output.vcf --lenient \
-            -DGA DP -DGA AF -DGA FAD -DGA SB \
-            -DA AS_FilterStatus -DA AS_SB_TABLE -DA ECNT -DA GERMQ -DA MBQ -DA MFRL -DA MMQ -DA MPOS
+        bcftools norm -m -any -f ~{reference[0]} ~{input_vcf} > output.vcf
     >>>
 
     runtime {
@@ -616,7 +608,6 @@ task SplitMultiallelics {
 
     output {
         File output_vcf = "output.vcf"
-        File output_vcf_idx = "output.vcf.idx"
     }
 }
 

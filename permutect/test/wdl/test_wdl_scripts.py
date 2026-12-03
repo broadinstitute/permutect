@@ -536,12 +536,12 @@ def run_with_fake_tools(working_dir, command: str, fake_tools: dict) -> tuple[bo
     return result.returncode == 0, calls
 
 
-@pytest.mark.parametrize("bcftools_exit_code, expected_calls", [(0, ["bcftools", "gatk", "gatk"]), (255, ["bcftools"])])
+@pytest.mark.parametrize("bcftools_exit_code, expected_calls", [(0, ["bcftools"]), (255, ["bcftools"])])
 def test_split_multiallelics_stops_when_bcftools_fails(tmp_path, bcftools_exit_code, expected_calls):
     # eg bcftools norm exits with 255 at a REF mismatch after writing part of its output
-    inputs = {"reference": ["ref.fasta", "ref.fasta.fai", "ref.dict"], "input_vcf": "input.vcf", "command_mem": 3500}
+    inputs = {"reference": ["ref.fasta", "ref.fasta.fai", "ref.dict"], "input_vcf": "input.vcf"}
     command = fill_placeholders(task_command(PERMUTECT_WDL, "SplitMultiallelics"), inputs)
-    fake_tools = {"bcftools": fake_tool(bcftools_exit_code), "gatk": fake_tool()}
+    fake_tools = {"bcftools": fake_tool(bcftools_exit_code)}
     succeeded, calls = run_with_fake_tools(tmp_path, command, fake_tools)
     assert succeeded == (bcftools_exit_code == 0)
     assert calls == expected_calls
