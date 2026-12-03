@@ -5,6 +5,7 @@ mod alignment;
 mod annotations;
 mod args;
 mod assembly;
+pub mod concordance;
 mod engine;
 mod features;
 mod genome;

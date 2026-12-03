@@ -101,3 +101,20 @@ It reads and filters the reads as propose_variants does, from buckets too, with 
 `--gcs-project-for-requester-pays`, and takes `-L` and `-XL` in the same forms.  The germline resource is a VCF, read as
 text, as GATK reads it, which must be bgzipped and indexed if it's remote.  GATK's other engine arguments, such as
 `--interval-padding` and `--read-filter`, aren't accepted.
+
+## concordance
+
+The crate's third binary, `concordance`, is a port of GATK's Concordance, with which Permutect's workflow evaluates
+the filtered calls against truth variants.  It takes GATK's arguments, and its summary and filter analysis are GATK's,
+byte for byte:
+
+```
+concordance -truth truth.vcf -eval calls.vcf.gz -L intervals.bed -XL masks.list \
+    -summary summary.txt -filter-analysis filter-analysis.txt --status-vcfs status
+```
+
+`--status-vcfs` writes `true_positives.vcf.gz`, `false_positives.vcf.gz`, `false_negatives.vcf.gz`,
+`filtered_false_negatives.vcf.gz` and `filtered_true_negatives.vcf.gz` to a directory, bgzipped and indexed, with the
+records, written as GATK writes them, of each concordance state.  `-tpfn`, `-tpfp` and `-ftnfn` write GATK's own VCFs
+of records with their states, bgzipped and indexed if their names end in `.gz`.  The inputs may be plain or bgzipped,
+local or URLs.  The module documentation of `src/concordance` describes its few differences from GATK.

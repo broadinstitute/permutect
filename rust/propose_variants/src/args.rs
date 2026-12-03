@@ -199,7 +199,7 @@ impl ProposeVariantsArgs {
         I: IntoIterator<Item = T>,
         T: Into<OsString>,
     {
-        Self::try_parse_gatk_style(args).unwrap_or_else(|error| error.exit())
+        parse_gatk_style(args)
     }
 
     /// Parse command-line arguments as [`Self::parse_gatk_style`] does, returning any error
@@ -239,14 +239,15 @@ impl ProposeVariantsArgs {
     }
 }
 
-/// Parse a binary's command-line arguments, accepting GATK's single-dash spelling of long options as well as two dashes,
-/// returning any error
-pub fn try_parse_gatk_style<P, I, T>(args: I) -> Result<P, clap::Error>
-where
-    P: Parser,
-    I: IntoIterator<Item = T>,
-    T: Into<OsString>,
-{
+/// Parse a binary's command-line arguments, accepting GATK's single-dash spelling of long options, such as -normal and
+/// -max-mnp-distance, so that the arguments of a GATK command line carry over.  On an error, print it and exit, as clap
+/// does.
+pub fn parse_gatk_style<P: Parser>(args: impl IntoIterator<Item = impl Into<OsString>>) -> P {
+    try_parse_gatk_style(args).unwrap_or_else(|error| error.exit())
+}
+
+/// Parse command-line arguments as [`parse_gatk_style`] does, returning any error
+pub fn try_parse_gatk_style<P: Parser>(args: impl IntoIterator<Item = impl Into<OsString>>) -> Result<P, clap::Error> {
     let command = P::command();
     let long_names: HashSet<&str> = command
         .get_arguments()
