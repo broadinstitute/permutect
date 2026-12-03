@@ -52,9 +52,11 @@ HTS_AUTH_LOCATION=token.json mutect2 -I gs://bucket/tumor.bam --read-index tumor
 
 `--read-index` gives the indices of the reads, one for each `-I`, as GATK's does.  htslib copies the index of a remote
 file to the working directory under its own name, so without local indices, two remote inputs with the same name are an
-error.  A remote bgzipped VCF needs its index beside it.  `GCS_REQUESTER_PAYS_PROJECT` names the project to bill for
-requester-pays buckets, but htslib sends it only with `GCS_OAUTH_TOKEN`.  htslib's libcurl is built with its own OpenSSL,
-so unless `CURL_CA_BUNDLE` names one, mutect2 points it at the system's certificate bundle.
+error.  A remote bgzipped VCF needs its index beside it.  `--gcs-project-for-requester-pays`, as in GATK, or
+`GCS_REQUESTER_PAYS_PROJECT` names the project to bill for requester-pays buckets, but htslib bills it only given a token
+in `GCS_OAUTH_TOKEN`, which it never rereads, so the run must end before that token expires.  A token from the metadata
+server may have as little as 5 minutes left.  htslib's libcurl is built with its own OpenSSL, so unless `CURL_CA_BUNDLE`
+names one, mutect2 points it at the system's certificate bundle.
 
 ### Workflow
 

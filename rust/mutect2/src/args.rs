@@ -31,6 +31,11 @@ pub struct Mutect2Args {
     #[arg(long = "read-index")]
     pub read_indices: Vec<PathBuf>,
 
+    /// The Google Cloud project to bill for reading inputs from requester-pays buckets.  htslib bills it only along
+    /// with an access token in GCS_OAUTH_TOKEN, which it never rereads, not one from HTS_AUTH_LOCATION.
+    #[arg(long)]
+    pub gcs_project_for_requester_pays: Option<String>,
+
     /// Indexed reference FASTA
     #[arg(short = 'R', long)]
     pub reference: PathBuf,
@@ -264,8 +269,11 @@ mod tests {
             "-alleles",
             "given.vcf",
             "-genotype-filtered-alleles",
+            "-gcs-project-for-requester-pays",
+            "billing-project",
         ])
         .unwrap();
+        assert_eq!(args.gcs_project_for_requester_pays.as_deref(), Some("billing-project"));
         assert_eq!(args.normal_samples, ["NORMAL"]);
         assert_eq!(args.alleles, Some(PathBuf::from("given.vcf")));
         assert!(args.force_call_filtered_alleles);
