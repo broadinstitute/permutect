@@ -58,7 +58,7 @@ def test_index_inputs_are_given_index_files():
 def test_gpu_tasks_request_a_driver_for_the_cuda_of_the_docker_image():
     # PyTorch can't use a GPU whose driver is older than its CUDA version needs, and silently runs on the CPU
     with open(DOCKERFILE) as file:
-        cuda_major = int(re.search(r"^FROM pytorch/pytorch:\S+-cuda(\d+)\.", file.read(), re.M).group(1))
+        cuda_major = int(re.search(r"download\.pytorch\.org/whl/cu(\d+)\d\b", file.read()).group(1))
     driver_versions = []
     for wdl in glob.glob(os.path.join(SCRIPTS_DIR, "*.wdl")):
         with open(wdl) as file:
