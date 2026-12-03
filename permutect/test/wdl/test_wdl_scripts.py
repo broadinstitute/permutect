@@ -213,10 +213,10 @@ def task_output_globs(wdl_path: str, task_name: str) -> dict:
 def fill_placeholders(command: str, inputs: dict) -> str:
     """
     Replace the WDL placeholders ~{name}, ~{name[index]}, ~{default="..." name}, ~{"prefix" + name}, ~{sep=" " name},
-    ~{if name then "..." else "..."} and ~{if length(name) > 0 then "..." else "..."}, as Cromwell would.  An undefined
-    (None) input gives its default, or nothing, an array input given a separator its elements joined by the separator,
-    an indexed array input its element, and a Boolean input, or whether an array input is non-empty, in a conditional
-    the string for its value.
+    ~{length(name)}, ~{if name then "..." else "..."} and ~{if length(name) > 0 then "..." else "..."}, as Cromwell
+    would.  An undefined (None) input gives its default, or nothing, an array input given a separator its elements
+    joined by the separator, an indexed array input its element, an array input's length its number of elements, and a
+    Boolean input, or whether an array input is non-empty, in a conditional the string for its value.
     """
 
     def fill_conditional(match):
@@ -228,6 +228,7 @@ def fill_placeholders(command: str, inputs: dict) -> str:
     command = re.sub(
         r"~\{if\s+" + condition_pattern + r'\s+then\s+"([^"]*)"\s+else\s+"([^"]*)"\}', fill_conditional, command
     )
+    command = re.sub(r"~\{length\((\w+)\)\}", lambda match: str(len(inputs[match.group(1)] or [])), command)
 
     def fill(match):
         _, separator, default, prefix, name, index = match.groups()
@@ -545,6 +546,19 @@ def test_split_multiallelics_stops_when_bcftools_fails(tmp_path, bcftools_exit_c
     succeeded, calls = run_with_fake_tools(tmp_path, command, fake_tools)
     assert succeeded == (bcftools_exit_code == 0)
     assert calls == expected_calls
+
+
+def test_merging_mutect2_outputs_sums_the_callable_sites(tmp_path):
+    # Mutect2's stats are its count of callable sites, whose sum over a genome's scatters exceeds a 32-bit integer
+    stats = []
+    for n, callable_sites in enumerate([2_000_000_000, 1_000_000_001]):
+        (tmp_path / f"scatter-{n}.stats").write_text(f"statistic\tvalue\ncallable\t{callable_sites}\n")
+        stats.append(f"scatter-{n}.stats")
+    inputs = {"input_vcfs": ["scatter-0.vcf", "scatter-1.vcf"], "stats": stats, "tumor_pileups": [], "normal_pileups": []}
+    command = fill_placeholders(task_command(PERMUTECT_WDL, "MergeMutect2Outputs"), defaultdict(lambda: None, inputs))
+    result = run_bash(command, tmp_path, {"gatk": fake_tool()})
+    assert result.returncode == 0, result.stderr.decode()
+    assert (tmp_path / "merged.stats").read_text() == "statistic\tvalue\ncallable\t3000000001\n"
 
 
 @pytest.mark.parametrize(

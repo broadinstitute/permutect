@@ -1219,8 +1219,9 @@ task MergeMutect2Outputs {
         # an uncompressed VCF, with a .idx index, as ArchiveM2Outputs expects
         gatk --java-options "-Xmx~{command_mem}m" MergeVcfs -I ~{sep=' -I ' input_vcfs} -O merged.vcf
 
-        gatk --java-options "-Xmx~{command_mem}m" MergeMutectStats \
-            -stats ~{sep=" -stats " stats} -O merged.stats
+        # Mutect2's stats are its count of callable sites, of which the merged count is the scatters' sum
+        awk -F'\t' '$1 == "callable" { callable += $2 } END { printf "statistic\tvalue\ncallable\t%.0f\n", callable }' \
+            ~{sep=" " stats} > merged.stats
 
         if [ ~{length(tumor_pileups)} -gt 0 ]; then
             gatk --java-options "-Xmx~{command_mem}m" GatherPileupSummaries \
