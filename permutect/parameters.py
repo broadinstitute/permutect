@@ -42,6 +42,10 @@ class ModelParameters:
     ref_seq_layer_strings: List[str]
     dropout_p: float
     batch_normalize: bool = False
+    # the gradient reversal strength of the adversarial alt count prediction.  Models saved before this field existed
+    # unpickle without it and get this class default, the strength they were trained with; new models get the command
+    # line default.
+    alt_count_adversarial_strength: float = 0.01
 
 
 def parse_model_params(args) -> ModelParameters:
@@ -55,6 +59,7 @@ def parse_model_params(args) -> ModelParameters:
         ref_seq_layer_strings=getattr(args, constants.REF_SEQ_LAYER_STRINGS_NAME),
         dropout_p=getattr(args, constants.DROPOUT_P_NAME),
         batch_normalize=getattr(args, constants.BATCH_NORMALIZE_NAME),
+        alt_count_adversarial_strength=getattr(args, constants.ALT_COUNT_ADVERSARIAL_STRENGTH_NAME),
     )
 
 
@@ -104,6 +109,16 @@ def add_model_params_to_parser(parser):
         type=int,
         default=4,
         help="number of clusters for representing different types of artifact",
+    )
+    parser.add_argument(
+        "--" + constants.ALT_COUNT_ADVERSARIAL_STRENGTH_NAME,
+        type=float,
+        default=1.0,
+        help="strength of the gradient reversal through which an adversarial head that predicts the alt count from the "
+        "mean alt read embedding pushes the embeddings to carry less information about the alt count, so that the "
+        "evidence of each read depends less on how many alt reads there are.  0 turns the pressure off; the head "
+        "still learns, so its loss in TensorBoard still measures that information.  Models trained before this option "
+        "used 0.01",
     )
     parser.add_argument(
         "--" + constants.REF_SEQ_LAYER_STRINGS_NAME,
