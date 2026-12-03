@@ -73,7 +73,7 @@ ADD --chmod=644 https://storage.googleapis.com/permutect/gatk-builds/gatk-for-v0
 
 # propose_variants, the Rust port of GATK Mutect2 in rust/propose_variants, built for Linux on x86-64 as its README
 # says, which scripts/permutect.wdl runs.  Like the jar, it is checked on every build.
-ADD --chmod=755 https://storage.googleapis.com/permutect/propose-variants-builds/propose_variants-23f56ab /usr/local/bin/propose_variants
+ADD --chmod=755 https://storage.googleapis.com/permutect/propose-variants-builds/propose_variants-1517910 /usr/local/bin/propose_variants
 # fail the build, not a WDL task, if the binary can't run here
 RUN propose_variants --version
 
