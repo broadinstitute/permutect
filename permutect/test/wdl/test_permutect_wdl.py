@@ -108,11 +108,13 @@ def run_permutect_wdl(
     tumor_only: bool,
     with_normal: bool,
     learn_read_orientation: bool = False,
+    truth_vcf: str = None,
 ) -> dict:
     """
     Run permutect.wdl with Cromwell on SEQC2 WES chr20 data, giving cached propose_variants outputs so that
     propose_variants is skipped.
     With learn_read_orientation, the run has run_orientation_bias_mixture_model_filter and the caches have F1R2 counts.
+    With a bgzipped, indexed truth VCF, concordance evaluates the calls, with MNVs split.
     Returns the Cromwell workflow metadata.
     """
     tumor_only_mode = tumor_only or not with_normal
@@ -152,7 +154,9 @@ def run_permutect_wdl(
         "Permutect.intervals": [""],
         "Permutect.germline_resource": [""],
         "Permutect.common_variants_vcf": ["", ""],
-        "Permutect.truth_vcf": [""],
+        "Permutect.truth_vcf": [truth_vcf] if truth_vcf else [""],
+        "Permutect.split_mnvs": truth_vcf is not None,
+        "Permutect.concordance_header": "SEQC2 WES chr20",
         "Permutect.tumor_only_cached_proposals": (
             make_cached_proposals(
                 working_dir, "tumor_only_cached_proposals.tar", with_pileups, False, learn_read_orientation
@@ -251,11 +255,33 @@ def metadata_with_pcr_error_filtering(tmp_path_factory):
     )
 
 
+def make_truth_vcf(working_dir) -> str:
+    """
+    A truth VCF for concordance to evaluate the calls with: every third record of the SEQC2 WES chr20 VCF, bgzipped
+    and indexed
+    """
+    with open(MUTECT2_SEQC2_WES_VCF) as vcf:
+        lines = vcf.readlines()
+    header = [line for line in lines if line.startswith("#")]
+    records = [line for line in lines if not line.startswith("#")]
+    plain = os.path.join(working_dir, "truth.vcf")
+    with open(plain, "w") as truth:
+        truth.writelines(header + records[::3])
+    return pysam.tabix_index(plain, preset="vcf", force=True)
+
+
 @pytest.fixture(scope="module")
 def metadata_without_pcr_error_filtering(tmp_path_factory):
-    # with tumor_only overriding the normal, so that only the tumor is segmented
+    # with tumor_only overriding the normal, so that only the tumor is segmented, and a truth VCF
     working_dir = tmp_path_factory.mktemp("without_pcr_error_filtering")
-    return run_permutect_wdl(working_dir, filter_pcr_errors=False, with_pileups=True, tumor_only=True, with_normal=True)
+    return run_permutect_wdl(
+        working_dir,
+        filter_pcr_errors=False,
+        with_pileups=True,
+        tumor_only=True,
+        with_normal=True,
+        truth_vcf=make_truth_vcf(str(working_dir)),
+    )
 
 
 @pytest.fixture(scope="module")
@@ -277,7 +303,8 @@ def test_permutect_wdl_with_pcr_error_filtering(metadata_with_pcr_error_filterin
     assert filtering_inputs["hairpin_filter"]
     assert filtering_inputs["slippage_model"] is not None
     # the empty truth VCF counts as no truth VCF
-    assert "Permutect.PermutectConcordance" not in metadata_with_pcr_error_filtering["calls"]
+    assert filtering_inputs["truth_vcf"] == []
+    assert metadata_with_pcr_error_filtering["outputs"]["Permutect.concordance_summary"] is None
     records = output_vcf_records(metadata_with_pcr_error_filtering)
     assert any(v.INFO.get(POST_PROB_INFO_KEY) is not None for v in records)
 
@@ -295,6 +322,19 @@ def test_permutect_wdl_without_pcr_error_filtering(metadata_without_pcr_error_fi
     assert any(v.INFO.get(POST_PROB_INFO_KEY) is not None for v in records)
     assert not any(has_filter(v, HAIRPIN_FILTER) for v in records)
     assert any(has_filter(v, MULTIALLELIC_INDEL_FILTER) for v in records)
+
+    # concordance evaluates the calls inside PermutectFiltering: the summary, under the header line, and the calls and
+    # truth variants by status
+    outputs = metadata_without_pcr_error_filtering["outputs"]
+    summary = open(outputs["Permutect.concordance_summary"]).read().splitlines()
+    assert summary[0] == "SEQC2 WES chr20"
+    table = [line.split("\t") for line in summary[1:] if line.strip()]
+    true_positives = sum(int(dict(zip(table[0], row))["TP"]) for row in table[1:])
+    assert true_positives > 0
+    assert true_positives == len(list(cyvcf2.VCF(outputs["Permutect.tp"])))
+    for status in ("tp", "fp", "fn", "ffn", "ftn"):
+        assert os.path.exists(outputs[f"Permutect.{status}_idx"])
+        assert outputs[f"Permutect.{status}_idx"] == outputs[f"Permutect.{status}"] + ".tbi"
 
 
 def test_permutect_wdl_without_normal(metadata_without_normal):
