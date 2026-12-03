@@ -19,6 +19,12 @@ def first_data(num_data: int) -> list[Datum]:
     return list(itertools.islice(MemoryMappedData.load_from_tarfile(PREPROCESSED_DATA).generate(), num_data))
 
 
+def test_models_saved_before_the_adversarial_strength_option_keep_their_strength():
+    model = load_model(RELEASE_ARTIFACT_MODEL, device=torch.device("cpu"))
+    assert model._params.alt_count_adversarial_strength == 0.01
+    assert model.alt_count_predictor.gradient_reversal.alpha == 0.01
+
+
 def test_reads_must_match_the_counts():
     # RaggedSets don't check their lengths, since on a GPU that makes the CPU wait, so the reads of a batch are checked
     # against its counts once, when its sets are made

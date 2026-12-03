@@ -174,7 +174,8 @@ class ArtifactModel(torch.nn.Module):
         )
 
         self.alt_count_predictor = Adversarial(
-            MLP([self.reducer.output_dimension()] + [30, -1, -1, -1, 1]), adversarial_strength=0.01
+            MLP([self.reducer.output_dimension()] + [30, -1, -1, -1, 1]),
+            adversarial_strength=params.alt_count_adversarial_strength,
         )
         self.alt_count_loss_func = torch.nn.MSELoss(reduction="none")
 

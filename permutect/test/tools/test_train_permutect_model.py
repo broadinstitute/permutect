@@ -25,6 +25,7 @@ def test_train_artifact_model(capsys):
     argv += ["--" + constants.AGGREGATION_LAYERS_NAME, "20", "20", "20"]
     argv += ["--" + constants.TRAINABLE_PARAMETERS_NAME, "WHOLE_MODEL"]
     argv += ["--" + constants.NUM_ARTIFACT_CLUSTERS_NAME, "4"]
+    argv += ["--" + constants.ALT_COUNT_ADVERSARIAL_STRENGTH_NAME, "0.5"]
     cnn_layer_strings = [
         "convolution/kernel_size=3/out_channels=64",
         "pool/kernel_size=2",
@@ -57,9 +58,11 @@ def test_train_artifact_model(capsys):
     events.Reload()
 
     # the saved model has the requested hyperparameters, and training wrote its losses to TensorBoard
-    params = load_model(saved_model)._params
+    model = load_model(saved_model)
+    params = model._params
     assert (params.read_layers, params.info_layers, params.aggregation_layers) == ([10, 10, 10], [10, 10], [20, 20, 20])
     assert params.num_artifact_clusters == 4 and params.ref_seq_layer_strings == cnn_layer_strings
+    assert params.alt_count_adversarial_strength == 0.5 and model.alt_count_predictor.gradient_reversal.alpha == 0.5
     assert events.Tags()["scalars"]
     # the learning rate, recorded after each epoch, has decayed to its final fraction by the end of training
     learning_rates = [event.value for event in events.Scalars("learning rate")]
