@@ -22,7 +22,6 @@ CROMWELL_JAR = os.environ.get("CROMWELL_JAR")
 PERMUTECT_WDL = os.path.abspath(os.path.join(test_dir, "..", "..", "scripts", "permutect.wdl"))
 # the workflow's calls that run propose_variants and archive its outputs, which a run given a cache skips
 PROPOSE_VARIANTS_CALLS = {
-    "Permutect.SplitIntervals",
     "Permutect.ProposeVariants",
     "Permutect.MergeProposals",
     "Permutect.ArchiveProposals",

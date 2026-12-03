@@ -19,13 +19,13 @@ workflow Permutect {
         File? artifact_model
 
         # Files of the genomic intervals to call, such as .interval_list or .bed files, or [] to call the whole genome.
-        # SplitIntervals and Concordance give GATK each file with its own -L, and GATK takes the union of their
+        # propose_variants and Concordance take each file with its own -L, and call or evaluate the union of their
         # intervals.  In a Terra configuration, an attribute expression such as workspace.intervals gives a one-element
         # array.  Elements that are "" are ignored, since Terra may turn unset data table values into "" (see below).
         # (Earlier versions took a single, optional file.)
         Array[File] intervals
-        # a file of genomic intervals not to call, such as an .interval_list or .bed file, which SplitIntervals
-        # excludes from propose_variants' scatters with GATK's -XL and Concordance excludes from its evaluation
+        # a file of genomic intervals not to call, such as an .interval_list or .bed file, which propose_variants and
+        # Concordance exclude with -XL
         File? masks
         # whether the intervals are an exome's targets rather than a whole genome's
         Boolean is_exome = false
@@ -39,9 +39,8 @@ workflow Permutect {
         # local Cromwell, put them beside it.  A missing companion file fails the workflow early, with an error naming
         # the file.
         File ref_fasta
-        # The number of scatters of the intervals that propose_variants calls, by default 5 for an exome and 20 for a
-        # genome.
-        # Starting a scatter's VM, pulling the docker image and copying the reference take a few minutes, more than
+        # The number of scatters of the intervals that propose_variants calls, with nearly equal numbers of bases, by
+        # default 5 for an exome and 20 for a genome.  Starting a scatter's VM, pulling the docker image and copying the reference take a few minutes, more than
         # calling a twentieth of an exome.
         Int? scatter_count
         Int? num_spectrum_iterations
@@ -112,7 +111,6 @@ workflow Permutect {
         Boolean filter_pcr_errors = false
         # arguments of propose_variants, which takes GATK Mutect2's, spelled with one dash or two
         String? propose_variants_extra_args
-        String? split_intervals_extra_args
         Int batch_size = 2048
         # filter_variants' DataLoader workers, by default 2 if PermutectFiltering has at least 4 CPUs and none otherwise
         Int? num_workers
@@ -238,22 +236,14 @@ workflow Permutect {
     String? cache_to_use = if make_training_dataset then cached_plain_text_dataset_hack else cached_proposals_to_use
 
     if (!defined(cache_to_use)) {
-        call SplitIntervals {
-            input:
-                intervals = given_intervals,
-                masks = masks_hack,
-                reference = reference,
-                scatter_count = select_first([scatter_count, if is_exome then 5 else 20]),
-                split_intervals_extra_args = split_intervals_extra_args,
-                gatk_override = gatk_override_hack,
-                permutect_docker = permutect_docker,
-                max_retries = max_retries
-        }
-
-        scatter (scatter_intervals in SplitIntervals.interval_files) {
+        Int scatters = select_first([scatter_count, if is_exome then 5 else 20])
+        scatter (scatter_index in range(scatters)) {
             call ProposeVariants {
                 input:
-                    intervals = scatter_intervals,
+                    intervals = given_intervals,
+                    masks = masks_hack,
+                    scatter_count = scatters,
+                    scatter_index = scatter_index,
                     reference = reference,
                     tumor_reads = primary_reads,
                     normal_reads = normal_reads,
@@ -945,73 +935,16 @@ task ExtractProposals {
     }
 }
 
-# split the intervals into scatters for propose_variants
-task SplitIntervals {
-    input {
-        # files of genomic intervals, whose union the task splits, or none for the whole genome
-        Array[File] intervals
-        File? masks
-        # the reference FASTA, then its .fai index, its .dict dictionary and, if it's bgzipped, its .gzi block index
-        Array[File] reference
-        Int scatter_count
-        String? split_intervals_extra_args
-
-        File? gatk_override
-        String permutect_docker
-        Int preemptible = 3
-        Int? max_retries
-        Int? mem
-        Int? disk_space
-    }
-
-    # memory in MB and disk in GB, from the interval files (a heap of 320 MB for 17 MB of hg38 intervals)
-    Float intervals_mb = size(intervals, "MB") + size(masks, "MB")
-    Int machine_mem = select_first([mem, 1500 + ceil(30 * intervals_mb)])
-    Int disk_needed = ceil(3 * intervals_mb / 1000) + 5
-    Int default_disk_space = if disk_needed > 10 then disk_needed else 10
-
-    # SplitIntervals needs only the reference's dictionary and index, so on Terra GATK streams them rather than the
-    # whole FASTA being copied to the disk
-    parameter_meta {
-        reference: {localization_optional: true}
-    }
-
-    command <<<
-        set -euo pipefail
-        export GATK_LOCAL_JAR=~{default="/root/gatk.jar" gatk_override}
-
-        mkdir interval-files
-        gatk --java-options "-Xmx~{machine_mem - 500}m" SplitIntervals \
-            -R ~{reference[0]} \
-            ~{if length(intervals) > 0 then "-L " else ""}~{sep=" -L " intervals} \
-            ~{"-XL " + masks} \
-            -scatter ~{scatter_count} \
-            -O interval-files \
-            ~{split_intervals_extra_args}
-        cp interval-files/*.interval_list .
-    >>>
-
-    runtime {
-        docker: permutect_docker
-        bootDiskSizeGb: 4  # Cromwell on GCP Batch adds 30 GB for the OS and the docker image (7.2 GB unpacked)
-        memory: machine_mem + " MB"
-        disks: "local-disk " + select_first([disk_space, default_disk_space]) + " SSD"
-        preemptible: preemptible
-        maxRetries: select_first([max_retries, 0])
-        cpu: 1
-    }
-
-    output {
-        Array[File] interval_files = glob("*.interval_list")
-    }
-}
-
 # propose_variants on a scatter's intervals: its unfiltered VCF, stats, F1R2 counts, pileup summaries at the common
 # variants, and Permutect dataset, either a training dataset or a test dataset of its calls
 task ProposeVariants {
     input {
-        # localized, since propose_variants reads interval files only from the disk
-        File? intervals
+        # the files of the intervals and of the masks, localized, since propose_variants reads interval files only from
+        # the disk, and which of how many scatters of the intervals to call
+        Array[File] intervals
+        File? masks
+        Int scatter_count
+        Int scatter_index
         # the reference FASTA, then its .fai index, its .dict dictionary and, if it's bgzipped, its .gzi block index
         Array[File] reference
         # each sample's BAM or CRAM, optionally followed by its index, and no normal if normal_reads is empty
@@ -1147,7 +1080,9 @@ task ProposeVariants {
         propose_variants \
             -R ~{reference[0]} \
             "${args[@]}" \
-            ~{"-L " + intervals} \
+            ~{if length(intervals) > 0 then "-L " else ""}~{sep=" -L " intervals} \
+            ~{"-XL " + masks} \
+            --scatter-count ~{scatter_count} --scatter-index ~{scatter_index} \
             ~{"--dragstr-params-path " + dragstr_model} \
             ~{if run_ob_filter then "--f1r2-tar-gz f1r2.tar.gz" else ""} \
             ~{if force_call_filtered_alleles then "--force-call-filtered-alleles" else ""} \

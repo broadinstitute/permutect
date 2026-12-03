@@ -332,6 +332,9 @@ def propose_variants_arguments(working_dir, metadata_server_token: str = None, *
         "run_ob_filter": False,
         "pileups_min_population_af": 0.01,
         "pileups_max_population_af": 0.99,
+        "intervals": [],
+        "scatter_count": 1,
+        "scatter_index": 0,
     }
     command = fill_placeholders(
         task_command(PERMUTECT_WDL, "ProposeVariants"), defaultdict(lambda: None, defaults | inputs)
@@ -363,7 +366,10 @@ def test_propose_variants_calls_a_matched_normal_pair(tmp_path):
         common_variants_vcf=["common.vcf.gz", "common.vcf.gz.tbi"],
         truth_vcf=["truth.vcf", "truth.vcf.idx"],
         run_ob_filter=True,
-        intervals="scatter.interval_list",
+        intervals=["targets.interval_list", "extra.bed"],
+        masks="masks.bed",
+        scatter_count=20,
+        scatter_index=3,
         propose_variants_extra_args="--initial-tumor-lod 4.0",
     )
     outputs = task_output_files(PERMUTECT_WDL, "ProposeVariants")
@@ -380,7 +386,10 @@ def test_propose_variants_calls_a_matched_normal_pair(tmp_path):
         "--f1r2-tar-gz": [outputs["f1r2_counts"]],
         "--permutect-test-dataset": [outputs["dataset"]],
         "--permutect-test-truth": ["truth.vcf"],
-        "-L": ["scatter.interval_list"],
+        "-L": ["targets.interval_list", "extra.bed"],
+        "-XL": ["masks.bed"],
+        "--scatter-count": ["20"],
+        "--scatter-index": ["3"],
         "-O": [outputs["unfiltered_vcf"]],
         "--initial-tumor-lod": ["4.0"],
         "--panel-of-normals": [],
@@ -417,6 +426,11 @@ def test_propose_variants_makes_a_training_dataset(tmp_path):
         "--f1r2-tar-gz": [],
         "--permutect-test-dataset": [],
         "--permutect-test-truth": [],
+        # the whole genome, in one scatter
+        "-L": [],
+        "-XL": [],
+        "--scatter-count": ["1"],
+        "--scatter-index": ["0"],
     }
     for flag, values in expected.items():
         assert argument_values(arguments, flag) == values, flag
