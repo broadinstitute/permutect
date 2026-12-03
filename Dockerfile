@@ -6,8 +6,7 @@
 # https://cloud.google.com/compute/docs/gpus/install-drivers-gpu
 FROM pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime AS base
 
-# build bcftools and download the GATK launcher in their own stage, which keeps the build tools and the bcftools source
-# out of the final image
+# build bcftools in its own stage, which keeps the build tools and the bcftools source out of the final image
 FROM base AS tools
 
 # extra utilities for WDL tasks -- command line tools, not python packages
@@ -34,27 +33,18 @@ RUN wget -q https://github.com/samtools/bcftools/releases/download/${bcftoolsVer
     && make \
     && make install
 
-# GATK launcher
-RUN wget -q -O /bin/gatk https://raw.githubusercontent.com/broadinstitute/gatk/refs/heads/master/gatk \
-    && chmod +x /bin/gatk
-
 FROM base
 
 WORKDIR /app
 
-# Java for GATK, the one library that bcftools links to that the base image lacks, and curl, with which the WDL's M2
-# task gets the access token for reading from buckets
+# the one library that bcftools links to that the base image lacks, and curl, with which the WDLs' tasks get the access
+# token for reading from buckets
 RUN apt-get update && apt-get install --no-install-recommends -y \
-    openjdk-17-jre-headless \
     libcurl3t64-gnutls \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
-
 COPY --from=tools /usr/local/bin/bcftools /usr/local/bin/bcftools
-COPY --from=tools /bin/gatk /bin/gatk
-ENV GATK_LOCAL_JAR=/root/gatk.jar
 
 # fail the build, not a WDL task, if bcftools is missing a library
 RUN bcftools --version
@@ -67,15 +57,14 @@ RUN python -c "import tomllib; print('\n'.join(tomllib.load(open('pyproject.toml
     && pip install --break-system-packages --no-cache-dir -r requirements.txt \
     && rm requirements.txt
 
-# the GATK jar.  Unlike a RUN wget, whose cached layer outlives a new upload of the jar, an ADD of a URL checks it on
-# every build.  It comes after the dependencies so that a new jar doesn't reinstall them.
-ADD --chmod=644 https://storage.googleapis.com/permutect/gatk-builds/gatk-for-v0-13-0.jar /root/gatk.jar
-
-# propose_variants, the Rust port of GATK Mutect2 in rust/propose_variants, built for Linux on x86-64 as its README
-# says, which scripts/permutect.wdl runs.  Like the jar, it is checked on every build.
-ADD --chmod=755 https://storage.googleapis.com/permutect/propose-variants-builds/propose_variants-1517910 /usr/local/bin/propose_variants
-# fail the build, not a WDL task, if the binary can't run here
-RUN propose_variants --version
+# The binaries of the Rust crate in rust/propose_variants, built for Linux on x86-64 as its README says: propose_variants,
+# the port of GATK Mutect2, concordance, the port of GATK Concordance, and collect_str_slippage_counts, the port of GATK
+# CollectSTRSlippageCounts, which the WDLs run.  An ADD of a URL is checked on every build, unlike a cached RUN wget.
+ADD --chmod=755 https://storage.googleapis.com/permutect/propose-variants-builds/propose_variants-027bb03 /usr/local/bin/propose_variants
+ADD --chmod=755 https://storage.googleapis.com/permutect/propose-variants-builds/concordance-027bb03 /usr/local/bin/concordance
+ADD --chmod=755 https://storage.googleapis.com/permutect/propose-variants-builds/collect_str_slippage_counts-027bb03 /usr/local/bin/collect_str_slippage_counts
+# fail the build, not a WDL task, if a binary can't run here
+RUN propose_variants --version && concordance --version && collect_str_slippage_counts --version
 
 COPY permutect/ /app/permutect/
 RUN pip install --break-system-packages --no-cache-dir --no-deps .
