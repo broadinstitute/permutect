@@ -248,18 +248,23 @@ fn max_weight_chain(chains: &[Chain], graph: &ReadThreadingGraph) -> usize {
     (0..chains.len()).max_by_key(|&c| max_multiplicity(&chains[c])).expect("there are chains")
 }
 
+/// The log odds that `alt_count` of `ref_count + alt_count` reads carry real variation rather than errors, by Mutect2's
+/// log likelihood ratio, with the reads' quality the error rate rounded to a phred quality from 1 to 93
+pub fn log_odds_against_errors(ref_count: usize, alt_count: usize, error_rate: f64) -> f64 {
+    let qual = (-10.0 * error_rate.log10()).round().clamp(1.0, 93.0) as u8;
+    log_likelihood_ratio(ref_count, &[qual], alt_count)
+}
+
 /// The log odds that a chain is real variation at its left end, versus the other edges leaving its first vertex, and
-/// at its right end, versus the other edges entering its last vertex, by Mutect2's log likelihood ratio, with edge
-/// multiplicities as counts of reads whose quality is the error rate rounded to a phred quality from 1 to 93.  Ends at
-/// sources and sinks have log odds zero.
+/// at its right end, versus the other edges entering its last vertex, with edge multiplicities as counts of reads.  Ends
+/// at sources and sinks have log odds zero.
 fn chain_log_odds(chain: &Chain, graph: &ReadThreadingGraph, error_rate: f64) -> (f64, f64) {
     let (first, last) = (chain.first_vertex(graph), chain.last_vertex(graph));
-    let qual = (-10.0 * error_rate.log10()).round().clamp(1.0, 93.0) as u8;
     // the log odds of an edge among the edges entering or leaving a vertex
     let log_odds = |edge: EdgeId, edges: &[EdgeId]| {
         let total: u32 = edges.iter().map(|&edge| graph.edge(edge).multiplicity).sum();
         let alt_count = graph.edge(edge).multiplicity;
-        log_likelihood_ratio((total - alt_count) as usize, &[qual], alt_count as usize)
+        log_odds_against_errors((total - alt_count) as usize, alt_count as usize, error_rate)
     };
     let left = if graph.is_source(first) { 0.0 } else { log_odds(chain.edges[0], graph.out_edges(first)) };
     let last_edge = *chain.edges.last().expect("a chain has edges");

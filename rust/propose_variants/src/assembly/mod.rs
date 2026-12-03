@@ -1,11 +1,12 @@
-//! Local assembly of the reads of an active region into haplotypes with linked de Bruijn graphs, and trimming the
-//! region to the variation the haplotypes contain, as GATK Mutect2 does with `--linked-de-bruijn-graph`.
+//! Local assembly of the reads of an active region into haplotypes, by default with the positional assembler and
+//! otherwise with linked de Bruijn graphs, and trimming the region to the variation the haplotypes contain.
 
 pub mod assembler;
 pub mod dangling;
 pub mod graph;
 pub mod haplotype_finder;
 pub mod junction_trees;
+pub mod positional;
 pub mod pruning;
 pub mod result_set;
 pub mod trimmer;
@@ -13,7 +14,7 @@ pub mod trimmer;
 use std::f64::consts::LN_10;
 
 use anyhow::{Result, ensure};
-use clap::Args;
+use clap::{ArgAction, Args};
 
 use crate::genome::Interval;
 use crate::haplotype::Haplotype;
@@ -27,6 +28,7 @@ use crate::reference::CachedReference;
 use crate::smith_waterman::{ALIGNMENT_TO_BEST_HAPLOTYPE_SW_PARAMETERS, NEW_SW_PARAMETERS, STANDARD_NGS, SwParameters};
 use crate::traversal::regions::AssemblyRegion;
 use assembler::ReadThreadingAssembler;
+use positional::PositionalAssembler;
 pub use result_set::AssemblyResultSet;
 
 /// The reference haplotype is aligned to the reference bases of the region's padded span with this much more padding
@@ -35,7 +37,18 @@ pub const REFERENCE_PADDING_FOR_ASSEMBLY: i64 = 500;
 /// How regions are assembled and trimmed, with the names and Mutect2 defaults of GATK's arguments
 #[derive(Args, Debug, Clone)]
 pub struct AssemblyArgs {
-    /// Accepted for compatibility with GATK; linked de Bruijn graphs are the only kind of assembly
+    /// Assemble with the positional assembler, whose k-mer graph is anchored to reference positions; `false` assembles
+    /// with linked de Bruijn graphs.  Of the arguments for de Bruijn graphs, the positional assembler uses only
+    /// --min-pruning, --disable-adaptive-pruning, --adaptive-pruning-initial-error-rate, --pruning-lod-threshold,
+    /// --min-dangling-branch-length and --max-num-haplotypes-in-population.
+    #[arg(long, default_value_t = true, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub positional_assembly: bool,
+
+    /// K-mer size of the positional assembler, from 5 to 31
+    #[arg(long, default_value_t = positional::DEFAULT_KMER_SIZE)]
+    pub positional_assembly_kmer_size: usize,
+
+    /// Accepted for compatibility with GATK; de Bruijn graphs, used with --positional-assembly false, are always linked
     #[arg(long)]
     pub linked_de_bruijn_graph: bool,
 
@@ -178,6 +191,17 @@ impl AssemblyArgs {
     /// Check the arguments
     pub fn validate(&self) -> Result<()> {
         ensure!(!self.kmer_sizes.is_empty() && self.kmer_sizes.iter().all(|&k| k > 0), "--kmer-size must be positive");
+        ensure!(
+            (5..=31).contains(&self.positional_assembly_kmer_size),
+            "--positional-assembly-kmer-size must be from 5 to 31"
+        );
+        if self.positional_assembly {
+            ensure!(self.min_pruning > 0, "positional assembly needs a --min-pruning of at least 1");
+            ensure!(
+                self.disable_adaptive_pruning || self.adaptive_pruning_initial_error_rate < 1.0,
+                "positional assembly needs an --adaptive-pruning-initial-error-rate below 1"
+            );
+        }
         ensure!(self.num_pruning_samples > 0, "--num-pruning-samples must be positive");
         ensure!(self.max_num_haplotypes_in_population > 0, "--max-num-haplotypes-in-population must be positive");
         ensure!(
@@ -234,7 +258,16 @@ pub fn assemble_reads(
     let full_reference_with_padding = reference.bases(&padded_reference_loc)?.to_vec();
     let reference_haplotype = create_reference_haplotype(&region, &full_reference_with_padding, padded_reference_loc);
 
-    let alt_haplotypes = ReadThreadingAssembler::new(args).assemble(&region.reads, &reference_haplotype)?;
+    let alt_haplotypes = if args.positional_assembly {
+        PositionalAssembler::new(args).assemble(
+            &region.reads,
+            &reference_haplotype,
+            &full_reference_with_padding,
+            padded_reference_loc.start,
+        )?
+    } else {
+        ReadThreadingAssembler::new(args).assemble(&region.reads, &reference_haplotype)?
+    };
     Ok(AssemblyResultSet::new(
         reference_haplotype,
         alt_haplotypes,
@@ -257,10 +290,10 @@ fn create_reference_haplotype(
     Haplotype::new(bases, true, padded_span, &cigar, start)
 }
 
-/// Prepare a region's reads for assembly.  Soft clips become aligned bases, unless soft-clipped bases are not to be used
-/// or the read has no well-defined fragment, in which case they are hard clipped.  Then low-quality ends, adaptor
-/// sequence and bases outside the padded span are hard clipped, reads left without aligned bases are dropped, and the
-/// rest are sorted by coordinate.  The prepared reads have no soft clips.
+/// Prepare a region's reads for assembly.  Soft clips become aligned bases, recording the original alignment, unless
+/// soft-clipped bases are not to be used or the read has no well-defined fragment, in which case they are hard clipped.
+/// Then low-quality ends, adaptor sequence and bases outside the padded span are hard clipped, reads left without
+/// aligned bases are dropped, and the rest are sorted by coordinate.  The prepared reads have no soft clips.
 pub fn finalize_region(region: &mut AssemblyRegion, args: &AssemblyArgs) {
     let min_tail_quality = args.min_base_quality_score.saturating_sub(1);
     let padded_span = region.padded_span;
@@ -341,6 +374,8 @@ mod tests {
     #[test]
     fn default_arguments_are_mutect2s() {
         let args = default_args();
+        assert!(args.positional_assembly);
+        assert_eq!(args.positional_assembly_kmer_size, 10);
         assert_eq!(args.kmer_sizes, vec![10, 25]);
         assert_eq!(args.max_mnp_distance, 1);
         assert_eq!(args.min_base_quality_score, 10);
@@ -354,10 +389,19 @@ mod tests {
             "15",
             "--smith-waterman-dangling-end-mismatch-penalty",
             "-40",
+            "--positional-assembly",
+            "false",
         ])
         .assembly;
         assert_eq!(args.kmer_sizes, vec![15]);
         assert_eq!(args.dangling_end_sw_parameters().mismatch_penalty, -40);
+        assert!(!args.positional_assembly);
+        // as in GATK, a boolean argument without a value is true
+        assert!(
+            TestArgs::parse_from(["test", "--positional-assembly", "--kmer-size", "15"]).assembly.positional_assembly
+        );
+        let args = TestArgs::parse_from(["test", "--positional-assembly-kmer-size", "40"]).assembly;
+        assert!(args.validate().is_err());
     }
 
     #[test]
@@ -397,6 +441,13 @@ mod tests {
 
     #[test]
     fn assembling_a_snp_and_a_deletion() {
+        // with either assembler
+        for positional_assembly in [true, false] {
+            assemble_a_snp_and_a_deletion(&AssemblyArgs { positional_assembly, ..default_args() });
+        }
+    }
+
+    fn assemble_a_snp_and_a_deletion(args: &AssemblyArgs) {
         let dir = tempfile::tempdir().unwrap();
         let contig = pseudorandom_bases(2000, 7);
         let fasta = write_fasta(dir.path(), &[("chr1", &contig)]);
@@ -425,7 +476,7 @@ mod tests {
         reads.sort_by(compare_coordinates);
         region.reads = reads;
 
-        let mut result_set = assemble_reads(region, &mut reference, &default_args()).unwrap();
+        let mut result_set = assemble_reads(region, &mut reference, args).unwrap();
         assert!(result_set.is_variation_present());
         assert_eq!(result_set.padded_reference_loc(), Interval::new(0, 301, 1700));
         assert_eq!(result_set.reference_haplotype().bases, reference_haplotype);
@@ -435,7 +486,7 @@ mod tests {
         assert_eq!(events, vec![snp, deletion]);
 
         // trimming to the events, with padding 20 around the SNP and 75 around the deletion
-        let trimmer = AssemblyRegionTrimmer::new(&default_args());
+        let trimmer = AssemblyRegionTrimmer::new(args);
         let events = result_set.variation_events(1);
         let spans = trimmer.trim(result_set.region(), &events, result_set.padded_span_reference()).unwrap();
         assert_eq!(spans.variant_span, Interval::new(0, 1000, 1054));
