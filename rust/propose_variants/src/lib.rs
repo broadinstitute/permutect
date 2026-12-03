@@ -5,6 +5,7 @@ mod alignment;
 mod annotations;
 mod args;
 mod assembly;
+pub mod concordance;
 mod engine;
 mod features;
 mod genome;
@@ -19,6 +20,7 @@ mod permutect;
 mod pipeline;
 mod read;
 mod reference;
+mod slippage_counts;
 mod smith_waterman;
 mod tandem_repeats;
 mod traversal;
@@ -27,6 +29,7 @@ mod variant;
 
 pub use args::ProposeVariantsArgs;
 pub use io::location::ca_bundle_for_htslib;
+pub use slippage_counts::{CollectStrSlippageCountsArgs, collect_str_slippage_counts};
 
 use anyhow::Result;
 use log::info;

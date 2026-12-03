@@ -117,7 +117,7 @@ workflow Permutect {
         Int? gpu_count
         String? concordance_header
         # split each multi-nucleotide variant (MNV) into its constituent SNVs, eg to compare with a truth VCF that represents
-        # MNVs that way.  Concordance then evaluates the split VCF; output_vcf keeps the MNVs.
+        # MNVs that way.  concordance then evaluates the split VCF; output_vcf keeps the MNVs.
         Boolean split_mnvs = false
 
         # propose_variants' outputs from an earlier run, ie the proposals output of that run: an uncompressed tar
@@ -329,7 +329,7 @@ workflow Permutect {
             input:
                 input_vcf = select_first([MergeProposals.merged_vcf, ExtractProposals.proposed_vcf]),
                 reference = reference,
-                gatk_docker = permutect_docker
+                permutect_docker = permutect_docker
         }
 
         # propose_variants' pileups at the common variants if propose_variants ran, otherwise the cached pileups.
@@ -384,22 +384,12 @@ workflow Permutect {
                 spectrum_learning_rate = spectrum_learning_rate,
                 spectrum_batch_size = spectrum_batch_size,
                 permutect_filtering_extra_args = permutect_filtering_extra_args,
+                truth_vcf = truth_vcf_with_index,
+                intervals = given_intervals,
+                masks = masks_hack,
+                split_mnvs = split_mnvs,
+                concordance_header = concordance_header,
                 permutect_docker = permutect_docker,
-        }
-
-        if (has_truth_vcf) {
-            call Concordance as PermutectConcordance {
-                input:
-                    intervals = given_intervals,
-                    masks = masks_hack,
-                    truth_vcf = truth_vcf_with_index[0],
-                    truth_vcf_idx = truth_vcf_with_index[1],
-                    eval_vcf = PermutectFiltering.output_vcf,
-                    eval_vcf_idx = PermutectFiltering.output_vcf_idx,
-                    split_mnvs = split_mnvs,
-                    gatk_docker = permutect_docker,
-                    concordance_header = concordance_header,
-            }
         }
     }
 
@@ -434,18 +424,18 @@ workflow Permutect {
         String? plain_text_dataset = training_dataset
         File? train_tar = Preprocess.train_tar
 
-        File? fn = PermutectConcordance.fn
-        File? fn_idx = PermutectConcordance.fn_idx
-        File? fp = PermutectConcordance.fp
-        File? fp_idx = PermutectConcordance.fp_idx
-        File? tp = PermutectConcordance.tp
-        File? tp_idx = PermutectConcordance.tp_idx
-        File? ffn = PermutectConcordance.ffn
-        File? ffn_idx = PermutectConcordance.ffn_idx
-        File? ftn = PermutectConcordance.ftn
-        File? ftn_idx = PermutectConcordance.ftn_idx
-        File? concordance_summary = PermutectConcordance.summary
-        File? filter_analysis = PermutectConcordance.filter_analysis
+        File? fn = PermutectFiltering.fn
+        File? fn_idx = PermutectFiltering.fn_idx
+        File? fp = PermutectFiltering.fp
+        File? fp_idx = PermutectFiltering.fp_idx
+        File? tp = PermutectFiltering.tp
+        File? tp_idx = PermutectFiltering.tp_idx
+        File? ffn = PermutectFiltering.ffn
+        File? ffn_idx = PermutectFiltering.ffn_idx
+        File? ftn = PermutectFiltering.ftn
+        File? ftn_idx = PermutectFiltering.ftn_idx
+        File? concordance_summary = PermutectFiltering.concordance_summary
+        File? filter_analysis = PermutectFiltering.filter_analysis
 
         # segment_pileups' outputs, if there were common variants
         File? germline_model = SegmentPileups.germline_model
@@ -483,6 +473,14 @@ task PermutectFiltering {
         Int? num_workers
         Int? gpu_count
         String? permutect_filtering_extra_args
+        # With a truth VCF, [vcf, idx], concordance evaluates the filtered calls on the union of the intervals, or the
+        # whole genome, less the masks, after splitting MNVs into SNVs with split_mnvs, and the summary gets a header
+        # line.
+        Array[File] truth_vcf = []
+        Array[File] intervals = []
+        File? masks
+        Boolean split_mnvs = false
+        String? concordance_header
 
         String permutect_docker
         Int preemptible = 0
@@ -509,10 +507,10 @@ task PermutectFiltering {
     Float peak_gb = (if preprocessing_gb > filtering_gb then preprocessing_gb else filtering_gb) + 0.5 * num_dataloader_workers
     # in MB as Cromwell counts them, 2^20 bytes, so a little more than the estimate
     Int machine_mem = if defined(mem) then mem * 1000 else ceil((peak_gb + 1.5) * 1000)
-    # the reference, the test dataset and its normalized copy, in temporary memory maps, which is smaller, and the VCF, as
-    # given, pre-filtered and filtered
-    Int default_disk_space =
-        ceil(size(reference, "GB") + 2 * size(test_dataset, "GB") + 3 * size(proposed_vcf, "GB")) + 10
+    # the reference, the test dataset and its normalized copy, in temporary memory maps, which is smaller, the VCF, as
+    # given, pre-filtered and filtered, and the truth VCF and concordance's VCFs of the calls
+    Int default_disk_space = ceil(size(reference, "GB") + 2 * size(test_dataset, "GB") + 4 * size(proposed_vcf, "GB")
+        + 2 * size(truth_vcf, "GB")) + 10
 
     command <<<
         set -euo pipefail
@@ -542,6 +540,26 @@ task PermutectFiltering {
         bcftools view permutect-filtered.vcf -Oz -o permutect-filtered.vcf.gz
 
         bcftools index -t permutect-filtered.vcf.gz
+
+        # the truth VCF, followed by its index
+        truth=(~{sep=" " truth_vcf})
+        if [[ ${#truth[@]} -gt 0 ]]; then
+            eval_vcf=permutect-filtered.vcf.gz
+            # Decompose each MNV into its constituent SNVs, each of which keeps the FILTER, INFO and FORMAT fields of
+            # the MNV.  Multiallelic records are split first, because atomizing a multiallelic record with an MNV
+            # allele gives star alleles.  Other variants are unchanged.
+            if [ "~{split_mnvs}" = "true" ]; then
+                bcftools norm -m -any --atomize permutect-filtered.vcf.gz -Oz -o mnvs-split.vcf.gz
+                eval_vcf=mnvs-split.vcf.gz
+            fi
+
+            mkdir concordance
+            concordance -truth "${truth[0]}" -eval "$eval_vcf" \
+                ~{if length(intervals) > 0 then "-L " else ""}~{sep=" -L " intervals} \
+                ~{"-XL " + masks} \
+                -summary summary_no_header.txt -filter-analysis filter-analysis.txt --status-vcfs concordance
+            echo ~{concordance_header} | cat - summary_no_header.txt > summary.txt
+        fi
     >>>
 
     runtime {
@@ -564,6 +582,19 @@ task PermutectFiltering {
         File output_vcf = "permutect-filtered.vcf.gz"
         File output_vcf_idx = "permutect-filtered.vcf.gz.tbi"
         File tensorboard_report = "tensorboard.tar"
+        # with a truth VCF, concordance's summary and filter analysis, and the calls and truth variants by status
+        File? concordance_summary = "summary.txt"
+        File? filter_analysis = "filter-analysis.txt"
+        File? tp = "concordance/true_positives.vcf.gz"
+        File? tp_idx = "concordance/true_positives.vcf.gz.tbi"
+        File? fp = "concordance/false_positives.vcf.gz"
+        File? fp_idx = "concordance/false_positives.vcf.gz.tbi"
+        File? fn = "concordance/false_negatives.vcf.gz"
+        File? fn_idx = "concordance/false_negatives.vcf.gz.tbi"
+        File? ffn = "concordance/filtered_false_negatives.vcf.gz"
+        File? ffn_idx = "concordance/filtered_false_negatives.vcf.gz.tbi"
+        File? ftn = "concordance/filtered_true_negatives.vcf.gz"
+        File? ftn_idx = "concordance/filtered_true_negatives.vcf.gz.tbi"
     }
 }
 
@@ -573,7 +604,7 @@ task SplitMultiallelics {
         File input_vcf
         # the reference FASTA, then its .fai index, its .dict dictionary and, if it's bgzipped, its .gzi block index
         Array[File] reference
-        String gatk_docker
+        String permutect_docker
         Int preemptible = 3
         Int max_retries = 0
         Int? disk_space
@@ -593,7 +624,7 @@ task SplitMultiallelics {
     >>>
 
     runtime {
-        docker: gatk_docker
+        docker: permutect_docker
         bootDiskSizeGb: 4  # Cromwell on GCP Batch adds 30 GB for the OS and the docker image (7.2 GB unpacked)
         memory: machine_mem + " MB"
         disks: "local-disk " + select_first([disk_space, default_disk_space]) + " SSD"
@@ -604,98 +635,6 @@ task SplitMultiallelics {
 
     output {
         File output_vcf = "output.vcf"
-    }
-}
-
-task Concordance {
-    input {
-        # files of genomic intervals, whose union the task evaluates, or none for the whole genome
-        Array[File] intervals
-    	File? masks
-    	File truth_vcf
-    	File truth_vcf_idx
-    	File eval_vcf
-    	File eval_vcf_idx
-        String? concordance_header
-        # split each multi-nucleotide variant (MNV) of eval_vcf into its constituent SNVs, which needs bcftools
-        Boolean split_mnvs = false
-
-    	# runtime
-    	String gatk_docker = "us.gcr.io/broad-gatk/gatk"
-        Int preemptible = 3
-        Int? disk_space
-	}
-
-    # The VCFs and Concordance's outputs and the records extracted from them, about twice the VCFs' uncompressed size, which
-    # is up to about five times a bgzipped VCF's
-    Int default_disk_space = ceil(10 * (size(truth_vcf, "GB") + size(eval_vcf, "GB"))) + 10
-
-    command <<<
-        eval_vcf="~{eval_vcf}"
-        # decompose each MNV into its constituent SNVs, each of which keeps the MNV's FILTER, INFO and FORMAT fields.
-        # Multiallelic records are split first, because atomizing a multiallelic record with an MNV allele gives star
-        # alleles.  Other variants are unchanged.  The rest of this script runs without set -e, so stop here explicitly.
-        if [ "~{split_mnvs}" = "true" ]; then
-            bcftools norm -m -any --atomize "$eval_vcf" -Oz -o mnvs-split.vcf.gz || exit 1
-            eval_vcf=mnvs-split.vcf.gz
-        fi
-
-        # this shouldn't be necessary but the Terra hacks on top of Terra hacks to deal with all the bugs recently
-        # have reached a breaking point
-        gatk IndexFeatureFile -I "$eval_vcf"
-
-        gatk --java-options "-Xmx2g" Concordance \
-            ~{if length(intervals) > 0 then "-L " else ""}~{sep=" -L " intervals} \
-            ~{"-XL " + masks} \
-            -truth ~{truth_vcf} -eval "$eval_vcf" \
-            -tpfn "tpfn.vcf" \
-            -tpfp "tpfp.vcf" \
-            -ftnfn "ftnfn.vcf" \
-            -filter-analysis "filter-analysis.txt" \
-            -summary "summary_no_header.txt"
-
-        echo ~{concordance_header} > TMP
-        cat TMP summary_no_header.txt > summary.txt
-
-        # write the header and the records with a given STATUS of a Concordance output to a new indexed VCF
-        extract_status() {
-            grep '#' $1 > HEAD
-            grep STATUS=$2 $1 > BODY
-            cat HEAD BODY > $3
-            #HACK: IndexFeatureFile throws error if vcf is empty, which is possible here especially in the case of false negatives
-            gatk --java-options "-Xmx2g" SelectVariants -V $3 -O tmp.vcf
-            mv tmp.vcf $3
-            mv tmp.vcf.idx $3.idx
-        }
-
-        extract_status tpfn.vcf FN false_negatives.vcf
-        extract_status tpfp.vcf FP false_positives.vcf
-        extract_status tpfp.vcf TP true_positives.vcf
-        extract_status ftnfn.vcf FFN filtered_false_negatives.vcf
-        extract_status ftnfn.vcf FTN filtered_true_negatives.vcf
-    >>>
-
-    runtime {
-        memory: "5 GB"
-        bootDiskSizeGb: 4  # Cromwell on GCP Batch adds 30 GB for the OS and the docker image (7.2 GB unpacked)
-        docker: "${gatk_docker}"
-        disks: "local-disk " + select_first([disk_space, default_disk_space]) + " HDD"
-        preemptible: preemptible
-    }
-
-    output {
-        File fn = "false_negatives.vcf"
-        File fn_idx = "false_negatives.vcf.idx"
-        File fp = "false_positives.vcf"
-        File fp_idx = "false_positives.vcf.idx"
-        File tp = "true_positives.vcf"
-        File tp_idx = "true_positives.vcf.idx"
-        File ffn = "filtered_false_negatives.vcf"
-        File ffn_idx = "filtered_false_negatives.vcf.idx"
-        File ftn = "filtered_true_negatives.vcf"
-        File ftn_idx = "filtered_true_negatives.vcf.idx"
-        File summary = "summary.txt"
-        File filter_analysis = "filter-analysis.txt"
     }
 }
 

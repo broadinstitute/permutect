@@ -84,3 +84,37 @@ the inputs, where GATK uses the order of htsjdk's merged header.  In force-calli
 allele at the same site is consistent with it, where GATK forces the consistent alleles of every site of the region;
 the loci of given alleles count as callable and have F1R2 counts as other loci do, where GATK leaves them out; and a
 given deletion whose first base is just before a haplotype isn't inserted into it.
+
+## collect_str_slippage_counts
+
+The crate's second binary ports GATK CollectSTRSlippageCounts, which counts the fragments that change the length of each
+short tandem repeat by each number of repeat units, the training data of Permutect's slippage model
+(`scripts/learn_slippage_model.wdl`).  Its table is byte for byte GATK's, and its arguments are GATK's, with the same
+names and defaults, so that a GATK command line carries over with `gatk CollectSTRSlippageCounts` replaced:
+
+```
+collect_str_slippage_counts -R ref.fasta -I normal.bam -L intervals.interval_list \
+    --germline-resource af-only-gnomad.vcf.gz -O slippage-counts.table
+```
+
+It reads and filters the reads as propose_variants does, from buckets too, with `--read-index` and
+`--gcs-project-for-requester-pays`, and takes `-L` and `-XL` in the same forms.  The germline resource is a VCF, read as
+text, as GATK reads it, which must be bgzipped and indexed if it's remote.  GATK's other engine arguments, such as
+`--interval-padding` and `--read-filter`, aren't accepted.
+
+## concordance
+
+The crate's third binary, `concordance`, is a port of GATK's Concordance, with which Permutect's workflow evaluates
+the filtered calls against truth variants.  It takes GATK's arguments, and its summary and filter analysis are GATK's,
+byte for byte:
+
+```
+concordance -truth truth.vcf -eval calls.vcf.gz -L intervals.bed -XL masks.list \
+    -summary summary.txt -filter-analysis filter-analysis.txt --status-vcfs status
+```
+
+`--status-vcfs` writes `true_positives.vcf.gz`, `false_positives.vcf.gz`, `false_negatives.vcf.gz`,
+`filtered_false_negatives.vcf.gz` and `filtered_true_negatives.vcf.gz` to a directory, bgzipped and indexed, with the
+records, written as GATK writes them, of each concordance state.  `-tpfn`, `-tpfp` and `-ftnfn` write GATK's own VCFs
+of records with their states, bgzipped and indexed if their names end in `.gz`.  The inputs may be plain or bgzipped,
+local or URLs.  The module documentation of `src/concordance` describes its few differences from GATK.

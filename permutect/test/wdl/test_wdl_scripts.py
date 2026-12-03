@@ -6,6 +6,7 @@ import glob
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import tarfile
 from collections import defaultdict
@@ -30,18 +31,6 @@ DOCKERFILE = os.path.join(SCRIPTS_DIR, "..", "Dockerfile")
 
 # the minimum NVIDIA driver for each CUDA major version: https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/
 MINIMUM_NVIDIA_DRIVERS = {12: (525, 60, 13), 13: (580, 65, 6)}
-
-# a stand-in for gatk SelectVariants: copy the -V input to the -O output and write an index
-FAKE_GATK = """#!/bin/bash
-while [ $# -gt 0 ]; do
-    case "$1" in
-        -V) input="$2"; shift 2;;
-        -O) output="$2"; shift 2;;
-        *) shift;;
-    esac
-done
-cp "$input" "$output" && touch "$output.idx"
-"""
 
 
 def test_index_inputs_are_given_index_files():
@@ -466,14 +455,21 @@ def test_propose_variants_reads_buckets_with_the_metadata_servers_token(tmp_path
 
 def compare_command(working_dir) -> str:
     """
-    The shell command of the Compare task, with its inputs replaced by small VCFs written to working_dir
+    The shell command of the Compare task, with its inputs replaced by small VCFs written to working_dir: each a list
+    of (position, ref, alt) on contig 20
     """
     # permutect_fp has no records, which must not stop the task under set -e
-    record_counts = {"permutect_ffn": 2, "other_ffn": 3, "permutect_fp": 0, "other_fp": 4}
-    inputs = {"gatk_override": "unused.jar"}
-    for name, count in record_counts.items():
+    records = {
+        "permutect_ffn": [(1, "A", "T"), (2, "A", "T"), (5, "A", "T")],
+        "other_ffn": [(1, "A", "T"), (2, "A", "G"), (3, "A", "T")],
+        "permutect_fp": [],
+        "other_fp": [(n, "A", "T") for n in range(1, 5)],
+    }
+    inputs = {}
+    header = ["##fileformat=VCFv4.2", "##contig=<ID=20,length=1000>", "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO"]
+    for name, variants in records.items():
         inputs[name] = str(working_dir / (name + ".vcf"))
-        lines = ["##fileformat=VCFv4.2", "#CHROM\tPOS\tID\tREF\tALT"] + [f"20\t{n + 1}\t.\tA\tT" for n in range(count)]
+        lines = header + [f"20\t{position}\t.\t{ref}\t{alt}\t.\t.\t." for position, ref, alt in variants]
         (working_dir / (name + ".vcf")).write_text("\n".join(lines) + "\n")
     for name in ("permutect_summary", "other_summary"):
         inputs[name] = str(working_dir / (name + ".txt"))
@@ -493,23 +489,21 @@ def run_bash(command: str, working_dir, fake_tools: dict = None) -> subprocess.C
     return subprocess.run(["bash", "-c", command], cwd=working_dir, env=env, capture_output=True)
 
 
-def run_compare(working_dir, gatk_script: str) -> subprocess.CompletedProcess:
-    return run_bash(compare_command(working_dir), working_dir, {"gatk": gatk_script})
-
-
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="needs bcftools")
 def test_compare_summary_has_labeled_counts(tmp_path):
-    result = run_compare(tmp_path, FAKE_GATK)
+    result = run_bash(compare_command(tmp_path), tmp_path)
     assert result.returncode == 0, result.stderr.decode()
 
     summary = (tmp_path / "summary.txt").read_text()
-    # the fake gatk copies its -V input, so the created and fixed counts equal the counts of those inputs
+    # A record is created or fixed by Permutect if the other VCF has no record with its position and alleles: 20:2 A>T
+    # and 20:5 A>T of Permutect's FFNs, and 20:2 A>G and 20:3 A>T of the other's
     expected = {
-        "Permutect FFN count": 2,
+        "Permutect FFN count": 3,
         "Other tool FFN count": 3,
         "Permutect FP count": 0,
         "Other tool FP count": 4,
         "Permutect created FFN count": 2,
-        "Permutect fixed FFN count": 3,
+        "Permutect fixed FFN count": 2,
         "Permutect created FP count": 0,
         "Permutect fixed FP count": 4,
     }
@@ -517,10 +511,15 @@ def test_compare_summary_has_labeled_counts(tmp_path):
         match = re.search(re.escape(label) + r":\s*(\d+)", summary)
         assert match is not None, f"'{label}' missing from summary:\n{summary}"
         assert int(match.group(1)) == count
+    output_files = task_output_files(COMPARE_WDL, "Compare")
+    for name, path in output_files.items():
+        if name.endswith("_idx"):
+            assert path == output_files[name.removesuffix("_idx")] + ".tbi"
+        assert (tmp_path / path).exists(), path
 
 
-def test_compare_fails_when_gatk_fails(tmp_path):
-    result = run_compare(tmp_path, "#!/bin/bash\nexit 1\n")
+def test_compare_fails_when_bcftools_fails(tmp_path):
+    result = run_bash(compare_command(tmp_path), tmp_path, {"bcftools": "#!/bin/bash\nexit 1\n"})
     assert result.returncode != 0
     assert not (tmp_path / "summary.txt").exists()
 
@@ -629,9 +628,14 @@ def test_permutect_filtering_stops_when_a_tool_fails(tmp_path, failing_tool, exp
         "read_orientation_model": None,
         "slippage_model": None,
         "permutect_filtering_extra_args": None,
+        "truth_vcf": [],
+        "intervals": [],
+        "masks": None,
+        "split_mnvs": False,
+        "concordance_header": None,
     }
     command = fill_placeholders(task_command(PERMUTECT_WDL, "PermutectFiltering"), inputs)
-    tools = ("pre_permutect_filtering", "filter_variants", "tar", "bcftools")
+    tools = ("pre_permutect_filtering", "filter_variants", "tar", "bcftools", "concordance")
     fake_tools = {tool: fake_tool(1 if tool == failing_tool else 0) for tool in tools}
     succeeded, calls = run_with_fake_tools(tmp_path, command, fake_tools)
     assert succeeded == (failing_tool is None)
@@ -639,36 +643,48 @@ def test_permutect_filtering_stops_when_a_tool_fails(tmp_path, failing_tool, exp
 
 
 @pytest.mark.parametrize("split_mnvs", [True, False])
-def test_concordance_evaluates_the_mnv_split_vcf_if_asked(tmp_path, split_mnvs):
-    # Concordance evaluates Permutect's VCF with each MNV split into SNVs if split_mnvs, and the VCF as is otherwise
-    inputs = {"eval_vcf": "permutect.vcf.gz", "truth_vcf": "truth.vcf", "split_mnvs": str(split_mnvs).lower()}
-    command = fill_placeholders(task_command(PERMUTECT_WDL, "Concordance"), defaultdict(lambda: None, inputs))
-    recorder = '#!/bin/bash\necho "$(basename "$0") $*" >> calls.txt\n'
-    run_bash(command, tmp_path, {"bcftools": recorder, "gatk": recorder})
-    calls = (tmp_path / "calls.txt").read_text().splitlines()
-
-    split_command = "bcftools norm -m -any --atomize permutect.vcf.gz -Oz -o mnvs-split.vcf.gz"
-    assert [call for call in calls if call.startswith("bcftools")] == ([split_command] if split_mnvs else [])
-    evaluated = "mnvs-split.vcf.gz" if split_mnvs else "permutect.vcf.gz"
-    assert "gatk IndexFeatureFile -I " + evaluated in calls
-    concordance_calls = [call.split() for call in calls if " Concordance " in call]
-    assert len(concordance_calls) == 1
-    assert concordance_calls[0][concordance_calls[0].index("-eval") + 1] == evaluated
-
-
 @pytest.mark.parametrize("intervals", [[], ["targets.interval_list", "extra.bed"]])
-def test_concordance_takes_the_union_of_the_intervals(tmp_path, intervals):
-    # Concordance gets each interval file with its own -L, so that GATK takes their union, and no -L without intervals
-    inputs = {"eval_vcf": "permutect.vcf.gz", "truth_vcf": "truth.vcf", "split_mnvs": "false", "intervals": intervals}
-    command = fill_placeholders(task_command(PERMUTECT_WDL, "Concordance"), defaultdict(lambda: None, inputs))
+def test_permutect_filtering_evaluates_the_calls_with_a_truth_vcf(tmp_path, split_mnvs, intervals):
+    # With a truth VCF, concordance evaluates the filtered VCF, with each MNV split into SNVs if split_mnvs, on the union
+    # of the intervals less the masks, and the summary gets the header line
+    (tmp_path / "proposal.stats").write_text("statistic\tvalue\ncallable\t60000000\n")
+    inputs = defaultdict(
+        lambda: None,
+        {
+            "proposal_stats": "proposal.stats",
+            "proposed_vcf": "proposed.vcf",
+            "reference": ["ref.fasta", "ref.fasta.fai", "ref.dict"],
+            "hairpin_filter": False,
+            "batch_size": 64,
+            "num_dataloader_workers": 0,
+            "num_cpus": 2,
+            "truth_vcf": ["truth.vcf.gz", "truth.vcf.gz.tbi"],
+            "intervals": intervals,
+            "masks": "masks.bed",
+            "split_mnvs": str(split_mnvs).lower(),
+            "concordance_header": "WES_IL_TN_1",
+        },
+    )
+    command = fill_placeholders(task_command(PERMUTECT_WDL, "PermutectFiltering"), inputs)
     recorder = '#!/bin/bash\necho "$(basename "$0") $*" >> calls.txt\n'
-    run_bash(command, tmp_path, {"bcftools": recorder, "gatk": recorder})
+    # a fake concordance that also writes its summary
+    fake_concordance = recorder + 'while [ $# -gt 0 ]; do [ "$1" = -summary ] && echo "type TP" > "$2"; shift; done\n'
+    tools = {tool: recorder for tool in ("pre_permutect_filtering", "filter_variants", "tar", "bcftools")}
+    result = run_bash(command, tmp_path, tools | {"concordance": fake_concordance})
+    assert result.returncode == 0, result.stderr.decode()
     calls = (tmp_path / "calls.txt").read_text().splitlines()
 
-    concordance_calls = [call.split() for call in calls if " Concordance " in call]
-    assert len(concordance_calls) == 1
-    words = concordance_calls[0]
+    split_command = "bcftools norm -m -any --atomize permutect-filtered.vcf.gz -Oz -o mnvs-split.vcf.gz"
+    assert (split_command in calls) == split_mnvs
+    words = next(call.split() for call in calls if call.startswith("concordance "))
+    assert words[words.index("-truth") + 1] == "truth.vcf.gz"
+    evaluated = "mnvs-split.vcf.gz" if split_mnvs else "permutect-filtered.vcf.gz"
+    assert words[words.index("-eval") + 1] == evaluated
     assert [words[n + 1] for n, word in enumerate(words) if word == "-L"] == intervals
+    assert words[words.index("-XL") + 1] == "masks.bed"
+    output_files = task_output_files(PERMUTECT_WDL, "PermutectFiltering")
+    assert words[words.index("--status-vcfs") + 1] == os.path.dirname(output_files["tp"])
+    assert (tmp_path / output_files["concordance_summary"]).read_text() == "WES_IL_TN_1\ntype TP\n"
 
 
 @pytest.mark.parametrize("with_pileups", [True, False])
@@ -784,26 +800,24 @@ def test_segment_pileups_command(tmp_path, with_normal):
 
 @pytest.mark.parametrize("with_optional_inputs", [True, False])
 def test_collect_str_slippage_counts_command(tmp_path, with_optional_inputs):
-    # the arguments that the task gives GATK, which writes the task's output, and the optional ones only if given
+    # the arguments that the task gives collect_str_slippage_counts, which writes the task's output, and the optional
+    # ones only if given, off Google Cloud, where curl finds no metadata server
     inputs = {
         "reads": ["gs://bucket/normal.bam"],
         "reference": ["ref.fasta", "ref.fasta.fai", "ref.dict"],
-        "command_mem": 3500,
     }
     optional_inputs = {
         "intervals": "chr20.interval_list",
         "germline_resource": "gnomad.vcf.gz",
         "extra_args": "--min-repeat-length 8",
-        "gatk_override": "override.jar",
     }
     inputs |= {name: value if with_optional_inputs else None for name, value in optional_inputs.items()}
     command = fill_placeholders(task_command(LEARN_SLIPPAGE_MODEL_WDL, "CollectSTRSlippageCounts"), inputs)
-    fake_gatk = '#!/bin/bash\necho "$GATK_LOCAL_JAR" > jar.txt\nprintf "%s\\n" "$@" > arguments.txt\n'
-    result = run_bash(command, tmp_path, {"gatk": fake_gatk})
+    fake_tool = '#!/bin/bash\nprintf "%s\\n" "$@" > arguments.txt\n'
+    result = run_bash(command, tmp_path, {"collect_str_slippage_counts": fake_tool, "curl": "#!/bin/bash\nexit 6\n"})
     assert result.returncode == 0, result.stderr.decode()
 
-    words = (tmp_path / "arguments.txt").read_text().split()
-    arguments = words[words.index("CollectSTRSlippageCounts") + 1 :]
+    arguments = (tmp_path / "arguments.txt").read_text().split()
 
     def value(flag):
         return arguments[arguments.index(flag) + 1] if flag in arguments else None
@@ -814,8 +828,6 @@ def test_collect_str_slippage_counts_command(tmp_path, with_optional_inputs):
     assert value("-L") == inputs["intervals"]
     assert value("--germline-resource") == inputs["germline_resource"]
     assert value("--min-repeat-length") == ("8" if with_optional_inputs else None)
-    expected_jar = "override.jar" if with_optional_inputs else "/root/gatk.jar"
-    assert (tmp_path / "jar.txt").read_text().strip() == expected_jar
 
 
 @pytest.mark.parametrize("with_optional_inputs", [True, False])
