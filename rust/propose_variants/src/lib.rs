@@ -1,5 +1,5 @@
 //! propose_variants, the part of Permutect that proposes the somatic variants that filter_variants filters: GATK
-//! Mutect2's calling, ported with linked de Bruijn graph assembly as its only assembler.
+//! Mutect2's calling, ported with the positional assembler and linked de Bruijn graph assembly.
 
 mod alignment;
 mod annotations;

@@ -1,9 +1,10 @@
 # propose_variants
 
 The part of Permutect that proposes the somatic variants that `filter_variants` filters.  It's a Rust port of GATK
-Mutect2, as of GATK's `db_6d_replace_locus_iterator` branch, with linked de Bruijn graph assembly as its only assembler.
-It makes Mutect2's calls and writes the outputs Permutect's pipeline uses: the VCF and its stats, F1R2 counts, pileup
-summaries, and Permutect training and test datasets with their contigs and read-groups tables.
+Mutect2, as of GATK's `db_6d_replace_locus_iterator` branch, with two assemblers: by default the positional assembler of
+GATK's `db_7_augmented_assembly` branch, whose k-mer graph is anchored to reference positions, and linked de Bruijn
+graphs.  It makes Mutect2's calls and writes the outputs Permutect's pipeline uses: the VCF and its stats, F1R2 counts,
+pileup summaries, and Permutect training and test datasets with their contigs and read-groups tables.
 
 ## Building and testing
 
@@ -38,8 +39,10 @@ propose_variants -R ref.fasta -I tumor.bam -I normal.bam --normal-sample NORMAL 
 every sample of an input a normal.  `--alleles given.vcf` force-calls the alleles of a VCF, and
 `--force-call-filtered-alleles` those of its filtered records too.  `-XL` excludes intervals, in the same forms as `-L`,
 from those to call.  `--scatter-count N --scatter-index i` calls only the i-th, from 0, of N scatters of the intervals
-with nearly equal numbers of bases.  `--linked-de-bruijn-graph` is accepted and does nothing.  Regions are called on
-`--threads` threads; the output doesn't depend on their number.
+with nearly equal numbers of bases.  `--positional-assembly false` assembles with linked de Bruijn graphs instead of
+the positional assembler, which ignores the de Bruijn graphs' own arguments, such as `--kmer-size`, and has its own
+k-mer size, `--positional-assembly-kmer-size` (10).  `--linked-de-bruijn-graph` is accepted and does nothing.  Regions
+are called on `--threads` threads; the output doesn't depend on their number.
 
 ### Reading from buckets
 
@@ -68,7 +71,7 @@ the intervals, and then either filters its calls or prepares its training datase
 
 ## What isn't ported
 
-The plain de Bruijn graph and positional assemblers, pileup calling, GVCF output, bamouts, flow mode, DRAGEN mode (but
+The plain de Bruijn graph assembler, pileup calling, GVCF output, bamouts, flow mode, DRAGEN mode (but
 `--dragstr-params-path`, DRAGstr's gap penalties, is ported) and PDHMM, the mitochondria and microbial modes, and
 Permutect's ULTIMA dataset mode.
 
