@@ -53,6 +53,15 @@ pub struct ProposeVariantsArgs {
     #[arg(long = "exclude-intervals", visible_alias = "XL")]
     pub exclude_intervals: Vec<String>,
 
+    /// The number of scatters into which the intervals to call are divided, with nearly equal numbers of bases, of
+    /// which only the one that --scatter-index names is called
+    #[arg(long, default_value_t = 1)]
+    pub scatter_count: usize,
+
+    /// Which of the --scatter-count scatters of the intervals to call, from 0
+    #[arg(long, default_value_t = 0)]
+    pub scatter_index: usize,
+
     /// Sample names of the normals.  The other samples are tumors.
     #[arg(long = "normal-sample", visible_alias = "normal")]
     pub normal_samples: Vec<String>,
@@ -217,6 +226,8 @@ impl ProposeVariantsArgs {
     /// Check the arguments and settle those that depend on others
     pub fn validate(mut self) -> Result<Self> {
         ensure!(self.threads > 0, "--threads must be positive");
+        ensure!(self.scatter_count > 0, "--scatter-count must be positive");
+        ensure!(self.scatter_index < self.scatter_count, "--scatter-index must be less than --scatter-count");
         ensure!(self.regions.downsampling_stride > 0, "--downsampling-stride must be positive");
         ensure!(self.regions.max_assembly_region_size > 0, "--max-assembly-region-size must be positive");
         ensure!(self.regions.assembly_region_padding >= 0, "--assembly-region-padding must not be negative");
@@ -271,8 +282,13 @@ mod tests {
             "-genotype-filtered-alleles",
             "-gcs-project-for-requester-pays",
             "billing-project",
+            "--scatter-count",
+            "20",
+            "-scatter-index",
+            "3",
         ])
         .unwrap();
+        assert_eq!((args.scatter_count, args.scatter_index), (20, 3));
         assert_eq!(args.gcs_project_for_requester_pays.as_deref(), Some("billing-project"));
         assert_eq!(args.normal_samples, ["NORMAL"]);
         assert_eq!(args.alleles, Some(PathBuf::from("given.vcf")));

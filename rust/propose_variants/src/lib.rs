@@ -32,7 +32,7 @@ use anyhow::Result;
 use log::info;
 
 use engine::{RegionCaller, RegionJob, ResourceSources};
-use intervals::load_intervals;
+use intervals::{load_intervals, scatter};
 use io::reads::ReadsInputs;
 use io::vcf::VcfWriter;
 use permutect::PermutectWriter;
@@ -47,6 +47,7 @@ pub fn run(args: ProposeVariantsArgs) -> Result<()> {
     let reference = Reference::open(&args.reference, &contigs)?;
     let intervals =
         load_intervals(&args.intervals, &args.exclude_intervals, &contigs, |contig| reference.has_contig(contig))?;
+    let intervals = scatter(intervals, args.scatter_count, args.scatter_index)?;
     let mut traversal = Traversal::new(inputs, intervals, &args)?;
     let is_normal = traversal.is_normal().to_vec();
     let mut writer = VcfWriter::create(&args.output, &contigs, traversal.samples(), &is_normal)?;

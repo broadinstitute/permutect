@@ -1,6 +1,6 @@
 //! The intervals to call, from `-L` arguments, less those of `-XL` arguments: Picard interval lists, BED files, files
 //! of interval strings, any of them local or URLs and plain or gzipped, or interval strings such as `chr1`, `chr1:100`
-//! and `chr1:100-200`.
+//! and `chr1:100-200`.  With `--scatter-count` and `--scatter-index`, only a scatter of them is called.
 
 use std::path::Path;
 
@@ -66,6 +66,31 @@ fn subtract(intervals: Vec<Interval>, excluded: &[Interval]) -> Vec<Interval> {
         }
     }
     remaining
+}
+
+/// The `index`-th, from 0, of `count` scatters of sorted, merged intervals with `total` bases in all: the bases from the
+/// `index * total / count`-th up to but not including the `(index + 1) * total / count`-th, in order.  The scatters
+/// partition the intervals into shares whose numbers of bases differ by at most one, splitting intervals at their
+/// boundaries.
+pub fn scatter(intervals: Vec<Interval>, count: usize, index: usize) -> Result<Vec<Interval>> {
+    if count == 1 {
+        return Ok(intervals);
+    }
+    let total: i64 = intervals.iter().map(Interval::len).sum();
+    ensure!(total >= count as i64, "the intervals' {total} bases are too few for {count} scatters");
+    let (first, end) = (total * index as i64 / count as i64, total * (index as i64 + 1) / count as i64);
+    let mut scattered = Vec::new();
+    // the number of bases of the intervals before the current one
+    let mut offset = 0;
+    for interval in intervals {
+        let (start, stop) = (first.max(offset), end.min(offset + interval.len()));
+        if start < stop {
+            let shift = interval.start - offset;
+            scattered.push(Interval::new(interval.contig, start + shift, stop - 1 + shift));
+        }
+        offset += interval.len();
+    }
+    Ok(scattered)
 }
 
 /// Sort intervals and merge those that overlap or abut
@@ -210,6 +235,21 @@ mod tests {
             ]
         );
         assert!(load(&["1:1-100"], &["1:1-200"]).is_err());
+    }
+
+    #[test]
+    fn scatters_partition_the_intervals_into_nearly_equal_shares() {
+        // 22 bases, whose scatters are bases 0 to 6, 7 to 13 and 14 to 21
+        let intervals = vec![Interval::new(0, 1, 10), Interval::new(0, 21, 25), Interval::new(1, 1, 7)];
+        let scatters: Vec<Vec<Interval>> = (0..3).map(|index| scatter(intervals.clone(), 3, index).unwrap()).collect();
+        assert_eq!(scatters[0], vec![Interval::new(0, 1, 7)]);
+        assert_eq!(scatters[1], vec![Interval::new(0, 8, 10), Interval::new(0, 21, 24)]);
+        assert_eq!(scatters[2], vec![Interval::new(0, 25, 25), Interval::new(1, 1, 7)]);
+        assert_eq!(scatter(intervals.clone(), 1, 0).unwrap(), intervals);
+        // every base in exactly one of many scatters
+        let many: Vec<Interval> = (0..22).flat_map(|index| scatter(intervals.clone(), 22, index).unwrap()).collect();
+        assert_eq!(merge(many), intervals);
+        assert!(scatter(intervals, 23, 0).is_err());
     }
 
     #[test]

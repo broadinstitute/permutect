@@ -37,8 +37,9 @@ propose_variants -R ref.fasta -I tumor.bam -I normal.bam --normal-sample NORMAL 
 `propose_variants --help` lists them all.  Instead of naming the normal's samples, `--normal-input normal.bam` makes
 every sample of an input a normal.  `--alleles given.vcf` force-calls the alleles of a VCF, and
 `--force-call-filtered-alleles` those of its filtered records too.  `-XL` excludes intervals, in the same forms as `-L`,
-from those to call.  `--linked-de-bruijn-graph` is accepted and does nothing.  Regions are called on `--threads`
-threads; the output doesn't depend on their number.
+from those to call.  `--scatter-count N --scatter-index i` calls only the i-th, from 0, of N scatters of the intervals
+with nearly equal numbers of bases.  `--linked-de-bruijn-graph` is accepted and does nothing.  Regions are called on
+`--threads` threads; the output doesn't depend on their number.
 
 ### Reading from buckets
 
