@@ -395,6 +395,7 @@ impl FileCursor<'_> {
             fragment_length: record.insert_size(),
             sample: self.read_group_samples[*read_group],
             read_group: *read_group,
+            original_alignment: None,
         }))
     }
 }

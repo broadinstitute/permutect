@@ -84,11 +84,13 @@ pub fn hard_clip_to_region(read: Read, start: i64, end: i64) -> Option<Read> {
     }
 }
 
-/// Turn a read's soft clips into aligned bases.  Bases that would then precede the start of the contig are hard clipped.
+/// Turn a read's soft clips into aligned bases, recording where its alignment was.  Bases that would then precede the
+/// start of the contig are hard clipped.
 pub fn revert_soft_clipped_bases(mut read: Read) -> Option<Read> {
     if !read.cigar.contains(CigarOp::S) {
         return Some(read);
     }
+    read.original_alignment = Some((read.start, read.end()));
     let soft_start = read.soft_start();
     let mut builder = CigarBuilder::default();
     for element in read.cigar.elements() {
@@ -312,11 +314,15 @@ mod tests {
         let reverted = revert_soft_clipped_bases(read("r", 100, "3S5M", b"AAACCCCC")).unwrap();
         assert_eq!(reverted.cigar.to_string(), "8M");
         assert_eq!(reverted.start, 97);
+        assert_eq!(reverted.original_alignment, Some((100, 104)));
         // bases that would precede the contig are hard clipped
         let reverted = revert_soft_clipped_bases(read("r", 2, "3S5M", b"AAACCCCC")).unwrap();
         assert_eq!(reverted.cigar.to_string(), "2H6M");
         assert_eq!(reverted.start, 1);
         assert_eq!(reverted.bases, b"ACCCCC");
+        assert_eq!(reverted.original_alignment, Some((2, 6)));
+        // a read without soft clips is left as it is
+        assert_eq!(revert_soft_clipped_bases(read("r", 100, "5M", b"CCCCC")).unwrap().original_alignment, None);
     }
 
     #[test]

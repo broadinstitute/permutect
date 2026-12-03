@@ -48,6 +48,9 @@ pub struct Read {
     pub sample: usize,
     /// the index of the read's read group among those of all the reads' inputs
     pub read_group: usize,
+    /// the first and last aligned positions before [`clipping::revert_soft_clipped_bases`] turned the read's soft
+    /// clips into aligned bases, as GATK records them in the os and oe tags, or `None` if no soft clips were reverted
+    pub original_alignment: Option<(i64, i64)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -237,6 +240,7 @@ pub mod testing {
             fragment_length: 0,
             sample: 0,
             read_group: 0,
+            original_alignment: None,
         }
     }
 
