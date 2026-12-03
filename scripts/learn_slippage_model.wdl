@@ -18,8 +18,6 @@ workflow LearnSlippageModel {
         # The reference FASTA.  Its companion files are not inputs: collect_str_slippage_counts finds them by name in the
         # FASTA's directory, so they must exist there under these names:
         # - its index, the FASTA's path plus .fai, eg Homo_sapiens_assembly38.fasta.fai
-        # - its sequence dictionary, the FASTA's path with its extension (.fasta, .fa, .fna, .fas or .txt, optionally
-        #   followed by .gz) replaced by .dict, eg Homo_sapiens_assembly38.dict
         # - for a bgzipped FASTA (.gz), its block index, the FASTA's path plus .gzi
         # The workflow passes these files to its task along with the FASTA, so that backends that localize files, such as
         # a local Cromwell, put them beside it.  A missing companion file fails the workflow early, with an error naming
@@ -59,12 +57,10 @@ workflow LearnSlippageModel {
     File? easy_str_regions_hack = if select_first([easy_str_regions, ""]) == "" then NONE else easy_str_regions
 
     # The reference FASTA and its companion files, derived as permutect.wdl derives them: the index, the FASTA's path plus
-    # .fai; the dictionary, the FASTA's path with its extension replaced by .dict; and for a bgzipped FASTA the block
-    # index, its path plus .gzi.  The task uses reference[0] as the FASTA.
+    # .fai, and for a bgzipped FASTA the block index, its path plus .gzi.  The task uses reference[0] as the FASTA.
     String ref_fasta_path = "~{ref_fasta}"
     Array[String] ref_gzi = if sub(ref_fasta_path, "\\.gz$", "") != ref_fasta_path then [ref_fasta_path + ".gzi"] else []
-    Array[File] reference = flatten([[ref_fasta_path, ref_fasta_path + ".fai",
-        sub(ref_fasta_path, "\\.(fasta|fas|fa|fna|txt)(\\.gz)?$", "") + ".dict"], ref_gzi])
+    Array[File] reference = flatten([[ref_fasta_path, ref_fasta_path + ".fai"], ref_gzi])
 
     # the germline resource's index, unless given, is its path plus .tbi if it's bgzipped or .idx if not
     if (defined(germline_resource_hack)) {
@@ -110,7 +106,7 @@ task CollectSTRSlippageCounts {
         # the reads: a BAM or CRAM, which the command uses as reads[0], optionally followed by its index (see the workflow's
         # reads input)
         Array[File]+ reads
-        # the reference FASTA, then its .fai index, its .dict dictionary and, if it's bgzipped, its .gzi block index
+        # the reference FASTA, then its .fai index and, if it's bgzipped, its .gzi block index
         Array[File] reference
         File? intervals
         File? germline_resource

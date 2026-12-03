@@ -4,7 +4,7 @@ version 1.0
 # variants on scatters of the intervals, and then by default Permutect filters them: segment_pileups segments the
 # samples and estimates the tumor's contamination from propose_variants' pileups at common variants,
 # learn_read_orientation_model learns the read orientation model from its F1R2 counts, filter_variants filters its calls
-# with the artifact model, and Concordance evaluates the filtered calls against a truth VCF.  With
+# with the artifact model, and concordance evaluates the filtered calls against a truth VCF.  With
 # make_training_dataset, propose_variants instead makes a training dataset, which preprocess_dataset prepares for
 # train_artifact_model.wdl.
 
@@ -19,21 +19,19 @@ workflow Permutect {
         File? artifact_model
 
         # Files of the genomic intervals to call, such as .interval_list or .bed files, or [] to call the whole genome.
-        # propose_variants and Concordance take each file with its own -L, and call or evaluate the union of their
+        # propose_variants and concordance take each file with its own -L, and call or evaluate the union of their
         # intervals.  In a Terra configuration, an attribute expression such as workspace.intervals gives a one-element
         # array.  Elements that are "" are ignored, since Terra may turn unset data table values into "" (see below).
         # (Earlier versions took a single, optional file.)
         Array[File] intervals
         # a file of genomic intervals not to call, such as an .interval_list or .bed file, which propose_variants and
-        # Concordance exclude with -XL
+        # concordance exclude with -XL
         File? masks
         # whether the intervals are an exome's targets rather than a whole genome's
         Boolean is_exome = false
-        # The reference FASTA.  Its companion files are not inputs: propose_variants, GATK, bcftools and pysam find them
-        # by name in the FASTA's directory, and GATK accepts no other names, so they must exist there under these names:
+        # The reference FASTA.  Its companion files are not inputs: propose_variants, bcftools and pysam find them by
+        # name in the FASTA's directory, so they must exist there under these names:
         # - its index, the FASTA's path plus .fai, eg Homo_sapiens_assembly38.fasta.fai
-        # - its sequence dictionary, the FASTA's path with its extension (.fasta, .fa, .fna, .fas or .txt, optionally
-        #   followed by .gz) replaced by .dict, eg Homo_sapiens_assembly38.dict
         # - for a bgzipped FASTA (.gz), its block index, the FASTA's path plus .gzi
         # The workflow passes these files to tasks along with the FASTA, so that backends that localize files, such as a
         # local Cromwell, put them beside it.  A missing companion file fails the workflow early, with an error naming
@@ -90,7 +88,7 @@ workflow Permutect {
         # Filtering uses none.
         Array[File] blacklist_vcf = []
         # a truth VCF, which labels propose_variants' dataset, whether the training dataset or the test dataset, and
-        # with which Concordance evaluates Permutect's calls.  It's genuinely optional and may be left unset.
+        # with which concordance evaluates Permutect's calls.  It's genuinely optional and may be left unset.
         Array[File]? truth_vcf
         # alleles that propose_variants force-calls, as GATK's --alleles does: it calls them whatever their evidence.
         # Records with filters other than PASS are force-called only with force_call_filtered_alleles.
@@ -208,13 +206,11 @@ workflow Permutect {
     Array[File] force_call_vcf_with_index = vcf_with_index[4]
     Boolean has_truth_vcf = length(truth_vcf_with_index) > 0
 
-    # The reference FASTA and its companion files for this workflow's tasks: the index, the FASTA's path plus .fai; the
-    # dictionary, the FASTA's path with its extension replaced by .dict; and for a bgzipped FASTA the block index, its
-    # path plus .gzi.  Tasks use reference[0] as the FASTA and reference[2] as the dictionary.
+    # The reference FASTA and its companion files for this workflow's tasks: the index, the FASTA's path plus .fai, and
+    # for a bgzipped FASTA the block index, its path plus .gzi.  Tasks use reference[0] as the FASTA.
     String ref_fasta_path = "~{ref_fasta}"
     Array[String] ref_gzi = if sub(ref_fasta_path, "\\.gz$", "") != ref_fasta_path then [ref_fasta_path + ".gzi"] else []
-    Array[File] reference = flatten([[ref_fasta_path, ref_fasta_path + ".fai",
-        sub(ref_fasta_path, "\\.(fasta|fas|fa|fna|txt)(\\.gz)?$", "") + ".dict"], ref_gzi])
+    Array[File] reference = flatten([[ref_fasta_path, ref_fasta_path + ".fai"], ref_gzi])
 
     String? cached_proposals_hack = if (select_first([cached_proposals,""]) == "") then NONE else cached_proposals
     String? tumor_only_cached_proposals_hack = if (select_first([tumor_only_cached_proposals,""]) == "") then NONE else tumor_only_cached_proposals
@@ -458,7 +454,7 @@ task PermutectFiltering {
         # propose_variants' VCF with its multiallelic records split, which pre_permutect_filtering filters for
         # filter_variants
         File proposed_vcf
-        # the reference FASTA, then its .fai index, its .dict dictionary and, if it's bgzipped, its .gzi block index
+        # the reference FASTA, then its .fai index and, if it's bgzipped, its .gzi block index
         Array[File] reference
         # whether pre_permutect_filtering applies its hairpin filter as well as its multiallelic indel filter
         Boolean hairpin_filter
@@ -602,7 +598,7 @@ task PermutectFiltering {
 task SplitMultiallelics {
     input {
         File input_vcf
-        # the reference FASTA, then its .fai index, its .dict dictionary and, if it's bgzipped, its .gzi block index
+        # the reference FASTA, then its .fai index and, if it's bgzipped, its .gzi block index
         Array[File] reference
         String permutect_docker
         Int preemptible = 3
@@ -877,7 +873,7 @@ task ProposeVariants {
         File? masks
         Int scatter_count
         Int scatter_index
-        # the reference FASTA, then its .fai index, its .dict dictionary and, if it's bgzipped, its .gzi block index
+        # the reference FASTA, then its .fai index and, if it's bgzipped, its .gzi block index
         Array[File] reference
         # each sample's BAM or CRAM, optionally followed by its index, and no normal if normal_reads is empty
         Array[File]+ tumor_reads
