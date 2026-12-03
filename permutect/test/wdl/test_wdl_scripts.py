@@ -567,23 +567,38 @@ def test_split_multiallelics_stops_when_bcftools_fails(tmp_path, bcftools_exit_c
     assert calls == expected_calls
 
 
-def test_merging_proposals_sums_the_callable_sites(tmp_path):
-    # propose_variants' stats are its count of callable sites, whose sum over a genome's scatters exceeds a 32-bit
-    # integer
-    stats = []
+def test_merging_proposals(tmp_path):
+    # the scatters' VCFs are concatenated in order, their counts of callable sites summed, which over a genome's scatters
+    # exceeds a 32-bit integer, and their tables of pileups concatenated in order, under the first table's header
+    stats, tumor_pileups = [], []
     for n, callable_sites in enumerate([2_000_000_000, 1_000_000_001]):
         (tmp_path / f"scatter-{n}.stats").write_text(f"statistic\tvalue\ncallable\t{callable_sites}\n")
         stats.append(f"scatter-{n}.stats")
+    header = "#<METADATA>SAMPLE=tumor\ncontig\tposition\tref_count\talt_count\tother_alt_count\tallele_frequency\n"
+    rows = [["chr1\t100\t10\t0\t0\t0.1\n", "chr1\t200\t12\t1\t0\t0.2\n"], [], ["chr2\t50\t9\t0\t0\t0.3\n"]]
+    for n, scatter_rows in enumerate(rows):
+        (tmp_path / f"tumor-pileups-{n}.table").write_text(header + "".join(scatter_rows))
+        tumor_pileups.append(f"tumor-pileups-{n}.table")
     inputs = {
-        "input_vcfs": ["scatter-0.vcf", "scatter-1.vcf"],
+        "input_vcfs": ["scatter-0.vcf.gz", "scatter-1.vcf.gz"],
         "stats": stats,
-        "tumor_pileups": [],
+        "tumor_pileups": tumor_pileups,
         "normal_pileups": [],
     }
     command = fill_placeholders(task_command(PERMUTECT_WDL, "MergeProposals"), defaultdict(lambda: None, inputs))
-    result = run_bash(command, tmp_path, {"gatk": fake_tool()})
+    recorder = '#!/bin/bash\necho "$(basename "$0") $*" >> calls.txt\n'
+    result = run_bash(command, tmp_path, {"bcftools": recorder})
     assert result.returncode == 0, result.stderr.decode()
+    assert (tmp_path / "calls.txt").read_text().splitlines() == [
+        "bcftools concat -Oz -o merged.vcf.gz scatter-0.vcf.gz scatter-1.vcf.gz",
+        "bcftools index -t merged.vcf.gz",
+    ]
     assert (tmp_path / "merged.stats").read_text() == "statistic\tvalue\ncallable\t3000000001\n"
+    merged_rows = "".join(row for scatter_rows in rows for row in scatter_rows)
+    assert (tmp_path / "tumor-pileups.tsv").read_text() == header + merged_rows
+    assert not (tmp_path / "normal-pileups.tsv").exists()
+    outputs = task_output_files(PERMUTECT_WDL, "MergeProposals")
+    assert (outputs["merged_vcf"], outputs["merged_vcf_idx"]) == ("merged.vcf.gz", "merged.vcf.gz.tbi")
 
 
 @pytest.mark.parametrize(
@@ -665,8 +680,8 @@ def test_archive_and_extract_proposals(tmp_path, with_pileups, num_scatters_with
         directory.mkdir()
     proposal_file_names = {
         "test_dataset": "test-dataset.txt",
-        "proposed_vcf": "merged.vcf",
-        "proposed_vcf_idx": "merged.vcf.idx",
+        "proposed_vcf": "merged.vcf.gz",
+        "proposed_vcf_idx": "merged.vcf.gz.tbi",
         "contigs_table": "contigs.table",
         "proposal_stats": "merged.stats",
         "tumor_pileups": "tumor-pileups.tsv",
@@ -711,7 +726,7 @@ def test_archive_and_extract_proposals(tmp_path, with_pileups, num_scatters_with
             assert extracted.read_text() == f"contents of {name}\n"
 
     # GATK finds the VCF index by its name
-    assert extracted_file_names["proposed_vcf_idx"] == extracted_file_names["proposed_vcf"] + ".idx"
+    assert extracted_file_names["proposed_vcf_idx"] == extracted_file_names["proposed_vcf"] + ".tbi"
 
     # the F1R2 counts of every scatter, in order, are extracted as the ExtractProposals array output of the same name
     f1r2_glob = task_output_globs(PERMUTECT_WDL, "ExtractProposals")["f1r2_counts"]

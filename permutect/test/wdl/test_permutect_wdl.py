@@ -5,6 +5,7 @@ import subprocess
 import tarfile
 
 import cyvcf2
+import pysam
 import pytest
 
 from permutect.misc_utils import get_tumor_sample_index
@@ -68,10 +69,14 @@ def make_cached_proposals(
     F1R2 counts of the scatters, for which another sample's counts stand in.  Those are relabeled as the VCF's tumor
     sample, since filter_variants accepts only a read orientation model of that sample.
     """
+    # the VCF bgzipped and indexed, as MergeProposals makes it
+    proposed_vcf = os.path.join(working_dir, f"{archive_name}-proposed.vcf.gz")
+    pysam.tabix_compress(MUTECT2_SEQC2_WES_VCF, proposed_vcf, force=True)
+    pysam.tabix_index(proposed_vcf, preset="vcf", force=True)
     proposals = {
         "test_dataset": SEQC2_WES_PLAIN_TEXT_DATA,
-        "proposed_vcf": MUTECT2_SEQC2_WES_VCF,
-        "proposed_vcf_idx": MUTECT2_SEQC2_WES_VCF_INDEX,
+        "proposed_vcf": proposed_vcf,
+        "proposed_vcf_idx": proposed_vcf + ".tbi",
         "contigs_table": HG38_CONTIGS_TABLE,
         "proposal_stats": MUTECT2_SEQC2_WES_STATS,
     }

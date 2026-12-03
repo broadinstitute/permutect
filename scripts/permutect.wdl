@@ -147,8 +147,6 @@ workflow Permutect {
         # bills it only with a fixed access token, which may expire minutes into a scatter and fail it (see the
         # ProposeVariants task).
         String? gcs_project_for_requester_pays
-        # a GATK jar for the GATK tools that split the intervals and merge propose_variants' scatters
-        File? gatk_override
         String permutect_docker
         # Each task has its own preemptible input, the number of preemptible (spot) VMs to try on Google before a
         # regular one: 3 for tasks that take minutes, 1 for ProposeVariants and SegmentPileups, which can take hours on
@@ -193,7 +191,6 @@ workflow Permutect {
     File? artifact_model_hack = if select_first([artifact_model, ""]) == "" then NONE else artifact_model
     File? dragstr_model_hack = if select_first([dragstr_model, ""]) == "" then NONE else dragstr_model
     File? slippage_model_hack = if select_first([slippage_model, ""]) == "" then NONE else slippage_model
-    File? gatk_override_hack = if select_first([gatk_override, ""]) == "" then NONE else gatk_override
 
     # Each VCF with its index: [] without the VCF, the array as given if it has the index, and otherwise the VCF and its
     # index's path, the VCF's path plus .tbi if it's bgzipped or .idx if not.  Keep the VCFs' indices into nonblank above
@@ -268,12 +265,9 @@ workflow Permutect {
         call MergeProposals {
             input:
                 input_vcfs = ProposeVariants.unfiltered_vcf,
-                input_vcf_indices = ProposeVariants.unfiltered_vcf_idx,
                 stats = ProposeVariants.stats,
                 tumor_pileups = flatten(ProposeVariants.tumor_pileups),
                 normal_pileups = flatten(ProposeVariants.normal_pileups),
-                ref_dict = reference[2],
-                gatk_override = gatk_override_hack,
                 permutect_docker = permutect_docker,
                 max_retries = max_retries
         }
@@ -847,20 +841,19 @@ task ArchiveProposals {
     command <<<
         set -euo pipefail
 
-        # MergeProposals merges propose_variants' scatters into an uncompressed VCF with a .idx index
+        # MergeProposals merges propose_variants' scatters into a bgzipped VCF with a .tbi index
         case "~{proposed_vcf}" in
-            *.vcf) ;;
-            *) echo "Expected an uncompressed .vcf from propose_variants, got ~{proposed_vcf}" >&2; exit 1;;
+            *.vcf.gz) ;;
+            *) echo "Expected a bgzipped .vcf.gz from propose_variants, got ~{proposed_vcf}" >&2; exit 1;;
         esac
 
-        # links with the fixed names that ExtractProposals expects, which are those from before propose_variants was
-        # renamed from Mutect2, so that older archives still extract
+        # links with the fixed names that ExtractProposals expects
         mkdir archive
         ln -s ~{test_dataset} archive/test_dataset.txt
-        ln -s ~{proposed_vcf} archive/mutect2.vcf
-        ln -s ~{proposed_vcf_idx} archive/mutect2.vcf.idx
+        ln -s ~{proposed_vcf} archive/proposed.vcf.gz
+        ln -s ~{proposed_vcf_idx} archive/proposed.vcf.gz.tbi
         ln -s ~{contigs_table} archive/contigs.table
-        ln -s ~{proposal_stats} archive/mutect.stats
+        ln -s ~{proposal_stats} archive/proposal.stats
         tumor_pileups="~{default="" tumor_pileups}"
         normal_pileups="~{default="" normal_pileups}"
         if [ -n "$tumor_pileups" ]; then ln -s "$tumor_pileups" archive/tumor-pileups.table; fi
@@ -922,10 +915,10 @@ task ExtractProposals {
     # the names that ArchiveProposals gives the files
     output {
         File test_dataset = "test_dataset.txt"
-        File proposed_vcf = "mutect2.vcf"
-        File proposed_vcf_idx = "mutect2.vcf.idx"
+        File proposed_vcf = "proposed.vcf.gz"
+        File proposed_vcf_idx = "proposed.vcf.gz.tbi"
         File contigs_table = "contigs.table"
-        File proposal_stats = "mutect.stats"
+        File proposal_stats = "proposal.stats"
         # absent if propose_variants didn't make them, ie without common variants, and the normal's without a normal
         File? tumor_pileups = "tumor-pileups.table"
         File? normal_pileups = "normal-pileups.table"
@@ -1119,18 +1112,16 @@ task ProposeVariants {
     }
 }
 
-# merge the scatters' VCFs, stats and, when there are common variants, the tumor's and normal's pileup summaries.  A
-# merged table of pileups exists only if there are tables to merge.
+# merge the scatters' VCFs, stats and, when there are common variants, the tumor's and normal's pileup summaries, all
+# in the order of the scatters, which is the genome's.  A merged table of pileups exists only if there are tables to
+# merge.
 task MergeProposals {
     input {
         Array[File] input_vcfs
-        Array[File] input_vcf_indices
         Array[File]+ stats
         Array[File] tumor_pileups = []
         Array[File] normal_pileups = []
-        File ref_dict
 
-        File? gatk_override
         String permutect_docker
         Int preemptible = 3
         Int? max_retries
@@ -1138,40 +1129,32 @@ task MergeProposals {
         Int? disk_space
     }
 
-    # memory in MB and disk in GB, from the VCFs and pileups (for a genome's 0.3 to 0.4 GB of VCFs and 0.54 GB of
-    # pileups, a heap of 1 GB and 1.3 GB of disk)
-    Float vcfs_gb = size(input_vcfs, "GB") + size(input_vcf_indices, "GB")
+    # memory in MB, since bcftools and awk stream, and disk in GB, for the VCFs and pileups and their merged copies
+    # (for a genome, 0.3 to 0.4 GB of VCFs and 0.54 GB of pileups)
+    Float vcfs_gb = size(input_vcfs, "GB")
     Float pileups_gb = size(tumor_pileups, "GB") + size(normal_pileups, "GB")
-    Int machine_mem = select_first([mem, 2000 + ceil(2000 * (vcfs_gb + pileups_gb))])
-    Int command_mem = machine_mem - 500
-    Int disk_needed = ceil(2 * vcfs_gb + pileups_gb) + 5
+    Int machine_mem = select_first([mem, 1000])
+    Int disk_needed = ceil(2 * (vcfs_gb + pileups_gb)) + 5
     Int default_disk_space = if disk_needed > 10 then disk_needed else 10
-
-    # GatherPileupSummaries streams the pileups from the bucket on Terra
-    parameter_meta {
-        tumor_pileups: {localization_optional: true}
-        normal_pileups: {localization_optional: true}
-    }
 
     command <<<
         set -euo pipefail
-        export GATK_LOCAL_JAR=~{default="/root/gatk.jar" gatk_override}
 
-        # an uncompressed VCF, with a .idx index, as ArchiveProposals expects
-        gatk --java-options "-Xmx~{command_mem}m" MergeVcfs -I ~{sep=' -I ' input_vcfs} -O merged.vcf
+        # the scatters' bgzipped VCFs, whose records don't overlap and are in order, which bcftools checks
+        bcftools concat -Oz -o merged.vcf.gz ~{sep=" " input_vcfs}
+        bcftools index -t merged.vcf.gz
 
         # propose_variants' stats are its count of callable sites, of which the merged count is the scatters' sum
         awk -F'\t' '$1 == "callable" { callable += $2 } END { printf "statistic\tvalue\ncallable\t%.0f\n", callable }' \
             ~{sep=" " stats} > merged.stats
 
+        # Each scatter's table of pileups has a sample metadata line and a header line, and then its rows.  The merged
+        # table has the first table's two lines and then every table's rows.
         if [ ~{length(tumor_pileups)} -gt 0 ]; then
-            gatk --java-options "-Xmx~{command_mem}m" GatherPileupSummaries \
-                --sequence-dictionary ~{ref_dict} -I ~{sep=' -I ' tumor_pileups} -O tumor-pileups.tsv
+            awk 'NR == FNR || FNR > 2' ~{sep=" " tumor_pileups} > tumor-pileups.tsv
         fi
-
         if [ ~{length(normal_pileups)} -gt 0 ]; then
-            gatk --java-options "-Xmx~{command_mem}m" GatherPileupSummaries \
-                --sequence-dictionary ~{ref_dict} -I ~{sep=' -I ' normal_pileups} -O normal-pileups.tsv
+            awk 'NR == FNR || FNR > 2' ~{sep=" " normal_pileups} > normal-pileups.tsv
         fi
     >>>
 
@@ -1186,8 +1169,8 @@ task MergeProposals {
     }
 
     output {
-        File merged_vcf = "merged.vcf"
-        File merged_vcf_idx = "merged.vcf.idx"
+        File merged_vcf = "merged.vcf.gz"
+        File merged_vcf_idx = "merged.vcf.gz.tbi"
         File merged_stats = "merged.stats"
         File? merged_tumor_pileups = "tumor-pileups.tsv"
         File? merged_normal_pileups = "normal-pileups.tsv"
