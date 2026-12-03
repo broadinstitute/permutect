@@ -6,7 +6,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::args::Mutect2Args;
+use crate::args::ProposeVariantsArgs;
 use crate::features::{Variant, VariantSource};
 use crate::genome::{Contigs, Interval};
 use crate::haplotype::Event;
@@ -25,7 +25,7 @@ impl GivenAlleles {
     }
 
     /// The alleles of the `--alleles` VCF, if there is one
-    pub fn open_if_given(args: &Mutect2Args, contigs: &Contigs) -> Result<Option<Self>> {
+    pub fn open_if_given(args: &ProposeVariantsArgs, contigs: &Contigs) -> Result<Option<Self>> {
         let open = |path| Self::open(path, contigs, args.force_call_filtered_alleles);
         args.alleles.as_deref().map(open).transpose()
     }

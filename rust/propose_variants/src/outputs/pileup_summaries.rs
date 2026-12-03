@@ -1,7 +1,7 @@
-//! Pileup summaries, from which GATK's CalculateContamination estimates contamination: at common germline variant sites,
-//! the counts of ref, alt and other bases in the pileups of the tumor and of the normal, as GetPileupSummaries tabulates
-//! them, with its read filters, from the reads that Mutect2 keeps.  A table has a sample metadata line and a row for each
-//! site, in order, at which its pileup has elements:
+//! Pileup summaries, from which GATK's CalculateContamination estimates contamination: at common germline variant
+//! sites, the counts of ref, alt and other bases in the pileups of the tumor and of the normal, as GetPileupSummaries
+//! tabulates them, with its read filters, from the reads that propose_variants keeps.  A table has a sample metadata
+//! line and a row for each site, in order, at which its pileup has elements:
 //!
 //! ```text
 //! #<METADATA>SAMPLE=tumor

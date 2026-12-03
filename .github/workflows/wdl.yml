@@ -5,19 +5,19 @@ name: Docker image and WDL integration tests
 #   - pushes to a branch with an open pull request do nothing, because the pull_request run covers the same commit
 #   - pushes to other branches run the WDL tests if they change the Dockerfile or scripts/, and otherwise only build
 #     the image
-#   - changes only to the Rust port of Mutect2 run nothing here, because the image doesn't contain it (it has its own
-#     workflow, mutect2.yml)
+#   - changes only to propose_variants' Rust code run nothing here, because the image downloads its published binary
+#     rather than building it (it has its own workflow, propose_variants.yml)
 # Push filters can't express "main or these paths", so the changes job checks the paths.
 on:
   push:
     branches: ["**"]
     paths-ignore:
       - "rust/**"
-      - ".github/workflows/mutect2.yml"
+      - ".github/workflows/propose_variants.yml"
   pull_request:
     paths-ignore:
       - "rust/**"
-      - ".github/workflows/mutect2.yml"
+      - ".github/workflows/propose_variants.yml"
 
 permissions:
   contents: read

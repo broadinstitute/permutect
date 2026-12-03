@@ -62,8 +62,8 @@ impl LocusEvaluator {
     }
 
     /// Decide a locus, all of whose evidence is in, and collect its outputs: the probability that the locus is active,
-    /// which Mutect2 makes 0 or 1, and what it looks like.  A locus of an allele to force-call is active, as a somatic
-    /// locus, whatever its evidence, which is still counted and collected as at any other locus.
+    /// which, as in GATK Mutect2, is 0 or 1, and what it looks like.  A locus of an allele to force-call is active, as
+    /// a somatic locus, whatever its evidence, which is still counted and collected as at any other locus.
     pub fn evaluate(&mut self, evidence: &mut LocusEvidence, locus: Interval) -> Result<(f64, ActivityKind)> {
         let decision = self.evaluate_evidence(evidence, locus)?;
         Ok(if self.first_forced_locus(locus)?.is_some() { (1.0, ActivityKind::Somatic) } else { decision })

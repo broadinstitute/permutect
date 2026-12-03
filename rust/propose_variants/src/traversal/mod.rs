@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 
-use crate::args::Mutect2Args;
+use crate::args::ProposeVariantsArgs;
 use crate::features::VariantSource;
 use crate::genome::Interval;
 use crate::given_alleles::GivenAlleles;
@@ -53,7 +53,7 @@ pub struct Traversal {
 
 impl Traversal {
     /// A traversal of sorted, disjoint intervals
-    pub fn new(inputs: ReadsInputs, intervals: Vec<Interval>, args: &Mutect2Args) -> Result<Self> {
+    pub fn new(inputs: ReadsInputs, intervals: Vec<Interval>, args: &ProposeVariantsArgs) -> Result<Self> {
         let is_normal = inputs.is_normal(&args.normal_samples, &args.normal_inputs)?;
         let contigs = inputs.contigs();
         let open_resource =

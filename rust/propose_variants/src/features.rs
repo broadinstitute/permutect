@@ -18,7 +18,7 @@ use crate::io::location::{is_url, open_indexed_vcf, open_vcf, retrying};
 /// is longer than the 16 kb windows of a tabix index, so that a new query rarely reads back.
 const FORWARD_GAP: i64 = 65_536;
 
-/// A VCF record's site and alleles, and the INFO and FILTER fields that Mutect2 uses
+/// A VCF record's site and alleles, and the INFO and FILTER fields that propose_variants uses
 #[derive(Clone, Debug, PartialEq)]
 pub struct Variant {
     pub contig: usize,

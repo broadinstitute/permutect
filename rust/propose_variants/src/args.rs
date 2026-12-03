@@ -17,11 +17,11 @@ use crate::outputs::OutputArgs;
 
 #[derive(Parser, Debug, Clone)]
 #[command(
-    name = "mutect2",
+    name = "propose_variants",
     version,
-    about = "Call somatic SNVs and indels by local assembly of haplotypes, as GATK Mutect2 does"
+    about = "Propose somatic SNVs and indels by local assembly of haplotypes, as GATK Mutect2 calls them"
 )]
-pub struct Mutect2Args {
+pub struct ProposeVariantsArgs {
     /// Indexed BAM or CRAM files of the tumor and any normal reads, local or URLs such as gs://bucket/reads.bam
     #[arg(short = 'I', long = "input", required = true)]
     pub inputs: Vec<PathBuf>,
@@ -181,7 +181,7 @@ pub struct RegionArgs {
     pub ignore_itr_artifacts: bool,
 }
 
-impl Mutect2Args {
+impl ProposeVariantsArgs {
     /// Parse command-line arguments, accepting GATK's single-dash spelling of long options, such as -normal and
     /// -max-mnp-distance, so that the arguments of a GATK Mutect2 command line carry over.  On an error, print it and
     /// exit, as clap does.
@@ -246,8 +246,8 @@ mod tests {
 
     #[test]
     fn gatk_style_long_options_take_one_dash() {
-        let args = Mutect2Args::try_parse_gatk_style([
-            "mutect2",
+        let args = ProposeVariantsArgs::try_parse_gatk_style([
+            "propose_variants",
             "-R",
             "ref.fasta",
             "-I",
@@ -287,7 +287,8 @@ mod tests {
 
     #[test]
     fn unknown_single_dash_options_are_still_errors() {
-        let args = ["mutect2", "-R", "ref.fasta", "-I", "tumor.bam", "-O", "calls.vcf", "-smith-waterman", "JAVA"];
-        assert!(Mutect2Args::try_parse_gatk_style(args).is_err());
+        let args =
+            ["propose_variants", "-R", "ref.fasta", "-I", "tumor.bam", "-O", "calls.vcf", "-smith-waterman", "JAVA"];
+        assert!(ProposeVariantsArgs::try_parse_gatk_style(args).is_err());
     }
 }

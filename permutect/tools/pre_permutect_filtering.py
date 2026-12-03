@@ -28,10 +28,10 @@ MULTIALLELIC_MAX_ALT_ALLELES = 1
 
 def parse_arguments(argv=None):
     parser = argparse.ArgumentParser(
-        description="Apply filters to a Mutect2 VCF before filter_variants, which trusts these filters and excludes "
-        "the variants they filter from its posterior model."
+        description="Apply filters to a VCF from propose_variants before filter_variants, which trusts these filters and "
+        "excludes the variants they filter from its posterior model."
     )
-    parser.add_argument("--" + constants.INPUT_NAME, required=True, help="unfiltered input Mutect2 VCF")
+    parser.add_argument("--" + constants.INPUT_NAME, required=True, help="unfiltered input VCF from propose_variants")
     parser.add_argument(
         "--" + constants.REFERENCE_NAME,
         required=True,

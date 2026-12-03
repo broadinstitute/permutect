@@ -1,5 +1,6 @@
-//! The outputs that Mutect2 collects as it traverses the loci, besides its calls: the stats, which count the callable
-//! sites, and, if requested, the F1R2 counts of the tumor samples and the pileup summaries of the tumor and the normal.
+//! The outputs that propose_variants collects as it traverses the loci, besides its calls: the stats, which count the
+//! callable sites, and, if requested, the F1R2 counts of the tumor samples and the pileup summaries of the tumor and
+//! the normal.
 //! The traversal feeds each contig's loci to their collectors through a [`ContigOutputs`], and the outputs are written
 //! once it ends.
 
@@ -12,7 +13,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 
-use crate::args::Mutect2Args;
+use crate::args::ProposeVariantsArgs;
 use crate::genome::Contigs;
 use f1r2::{F1R2Args, F1R2CountsCollector};
 use pileup_summaries::{PileupSummaryArgs, PileupSummaryCollector, PileupSummarySites};
@@ -43,7 +44,7 @@ pub struct TraversalOutputs {
 
 impl TraversalOutputs {
     /// The collectors of the outputs that the arguments request, given the samples, in order, and which are normal
-    pub fn new(args: &Mutect2Args, contigs: &Contigs, samples: &[String], is_normal: &[bool]) -> Result<Self> {
+    pub fn new(args: &ProposeVariantsArgs, contigs: &Contigs, samples: &[String], is_normal: &[bool]) -> Result<Self> {
         let tumor_samples: Vec<String> =
             samples.iter().zip(is_normal).filter(|&(_, &normal)| !normal).map(|(sample, _)| sample.clone()).collect();
         let f1r2 = F1R2CountsCollector::new(&args.outputs.f1r2, &args.reference, contigs, tumor_samples)?;

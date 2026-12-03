@@ -10,7 +10,7 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use crate::annotations::annotate;
-use crate::args::Mutect2Args;
+use crate::args::ProposeVariantsArgs;
 use crate::assembly::assemble_reads;
 use crate::assembly::trimmer::AssemblyRegionTrimmer;
 use crate::features::VariantSource;
@@ -52,7 +52,7 @@ pub struct ResourceSources {
 }
 
 impl ResourceSources {
-    pub fn open(args: &Mutect2Args, contigs: &Contigs) -> Result<Self> {
+    pub fn open(args: &ProposeVariantsArgs, contigs: &Contigs) -> Result<Self> {
         let open = |path: &Option<std::path::PathBuf>| {
             path.as_deref().map(|path| VariantSource::open(path, contigs)).transpose()
         };
@@ -86,7 +86,7 @@ impl ResourceSources {
 
 /// Calls regions, one at a time, with its own reference and engines, so that each thread can have one
 pub struct RegionCaller<'a> {
-    args: &'a Mutect2Args,
+    args: &'a ProposeVariantsArgs,
     contigs: &'a Contigs,
     reference: CachedReference,
     trimmer: AssemblyRegionTrimmer,
@@ -98,7 +98,7 @@ pub struct RegionCaller<'a> {
 
 impl<'a> RegionCaller<'a> {
     /// A caller of regions of reads from samples whose normal status is given in order
-    pub fn new(args: &'a Mutect2Args, contigs: &'a Contigs, is_normal: &[bool]) -> Result<Self> {
+    pub fn new(args: &'a ProposeVariantsArgs, contigs: &'a Contigs, is_normal: &[bool]) -> Result<Self> {
         let reference = CachedReference::new(Reference::open(&args.reference, contigs)?, REFERENCE_BLOCK_SIZE);
         let genotyper = SomaticGenotyper::new(
             &args.genotyping,

@@ -20,8 +20,13 @@ from permutect.utils.gatk_table import SAMPLE_METADATA_PREFIX
 PERMUTECT_TEST_DOCKER = os.environ.get("PERMUTECT_TEST_DOCKER", "permutect:wdl-test")
 CROMWELL_JAR = os.environ.get("CROMWELL_JAR")
 PERMUTECT_WDL = os.path.abspath(os.path.join(test_dir, "..", "..", "scripts", "permutect.wdl"))
-# the workflow's calls that run Mutect2 and archive its outputs, which a run given a cache skips
-MUTECT2_CALLS = {"Permutect.SplitIntervals", "Permutect.M2", "Permutect.MergeMutect2Outputs", "Permutect.ArchiveM2Outputs"}
+# the workflow's calls that run propose_variants and archive its outputs, which a run given a cache skips
+PROPOSE_VARIANTS_CALLS = {
+    "Permutect.SplitIntervals",
+    "Permutect.ProposeVariants",
+    "Permutect.MergeProposals",
+    "Permutect.ArchiveProposals",
+}
 
 pytestmark = pytest.mark.skipif(
     CROMWELL_JAR is None, reason="WDL tests need Cromwell and a Permutect docker image; see `pixi run -e wdl test-wdl`"
@@ -29,7 +34,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def tumor_sample(vcf_path: str) -> str:
-    """the tumor sample of a Mutect2 VCF"""
+    """the tumor sample of a propose_variants VCF"""
     vcf = cyvcf2.VCF(vcf_path)
     sample = vcf.samples[get_tumor_sample_index(vcf)]
     vcf.close()
@@ -38,8 +43,8 @@ def tumor_sample(vcf_path: str) -> str:
 
 def relabel_f1r2_counts(f1r2_counts: str, sample: str, output: str) -> str:
     """
-    A copy of a tar.gz of one sample's F1R2 counts, as Mutect2 makes it, as the counts of another sample: the tables name
-    their sample in their metadata and in their file names, eg <sample>.ACG.alt_table
+    A copy of a tar.gz of one sample's F1R2 counts, as propose_variants makes it, as the counts of another sample: the
+    tables name their sample in their metadata and in their file names, eg <sample>.ACG.alt_table
     """
     with tarfile.open(f1r2_counts, "r:gz") as source, tarfile.open(output, "w:gz") as relabeled:
         for member in source:
@@ -55,33 +60,33 @@ def relabel_f1r2_counts(f1r2_counts: str, sample: str, output: str) -> str:
     return output
 
 
-def make_cached_m2_outputs(
+def make_cached_proposals(
     working_dir, archive_name: str, with_pileups: bool, with_normal: bool, with_f1r2_counts: bool
 ) -> str:
     """
-    An archive of Mutect2 outputs for SEQC2 WES chr20, as made by the ArchiveM2Outputs task, with or without the
-    pileups at common variants, which include the normal's only for a matched-normal run, and with or without the F1R2
-    counts of the scatters, for which another sample's counts stand in.  Those are relabeled as the VCF's tumor sample,
-    since filter_variants accepts only a read orientation model of that sample.
+    An archive of propose_variants outputs for SEQC2 WES chr20, as made by the ArchiveProposals task, with or without
+    the pileups at common variants, which include the normal's only for a matched-normal run, and with or without the
+    F1R2 counts of the scatters, for which another sample's counts stand in.  Those are relabeled as the VCF's tumor
+    sample, since filter_variants accepts only a read orientation model of that sample.
     """
-    m2_outputs = {
+    proposals = {
         "test_dataset": SEQC2_WES_PLAIN_TEXT_DATA,
-        "mutect2_vcf": MUTECT2_SEQC2_WES_VCF,
-        "mutect2_vcf_idx": MUTECT2_SEQC2_WES_VCF_INDEX,
+        "proposed_vcf": MUTECT2_SEQC2_WES_VCF,
+        "proposed_vcf_idx": MUTECT2_SEQC2_WES_VCF_INDEX,
         "contigs_table": HG38_CONTIGS_TABLE,
-        "mutect_stats": MUTECT2_SEQC2_WES_STATS,
+        "proposal_stats": MUTECT2_SEQC2_WES_STATS,
     }
     if with_pileups:
-        m2_outputs["tumor_pileups"] = SEQC2_WES_TUMOR_PILEUPS
+        proposals["tumor_pileups"] = SEQC2_WES_TUMOR_PILEUPS
         if with_normal:
-            m2_outputs["normal_pileups"] = SEQC2_WES_NORMAL_PILEUPS
+            proposals["normal_pileups"] = SEQC2_WES_NORMAL_PILEUPS
 
     archive = os.path.join(working_dir, archive_name)
-    file_names_in_archive = task_output_files(PERMUTECT_WDL, "ExtractM2Outputs")
-    f1r2_directory = os.path.dirname(task_output_globs(PERMUTECT_WDL, "ExtractM2Outputs")["f1r2_counts"])
+    file_names_in_archive = task_output_files(PERMUTECT_WDL, "ExtractProposals")
+    f1r2_directory = os.path.dirname(task_output_globs(PERMUTECT_WDL, "ExtractProposals")["f1r2_counts"])
     with tarfile.open(archive, "w") as tar:
-        for name, m2_output in m2_outputs.items():
-            tar.add(m2_output, arcname=file_names_in_archive[name])
+        for name, proposal in proposals.items():
+            tar.add(proposal, arcname=file_names_in_archive[name])
         for n, scatter in enumerate(DREAM_TUMOR_4_F1R2_SCATTERS if with_f1r2_counts else []):
             relabeled = relabel_f1r2_counts(
                 scatter,
@@ -101,13 +106,14 @@ def run_permutect_wdl(
     learn_read_orientation: bool = False,
 ) -> dict:
     """
-    Run permutect.wdl with Cromwell on SEQC2 WES chr20 data, giving cached Mutect2 outputs so that Mutect2 is skipped.
+    Run permutect.wdl with Cromwell on SEQC2 WES chr20 data, giving cached propose_variants outputs so that
+    propose_variants is skipped.
     With learn_read_orientation, the run has run_orientation_bias_mixture_model_filter and the caches have F1R2 counts.
     Returns the Cromwell workflow metadata.
     """
     tumor_only_mode = tumor_only or not with_normal
 
-    # the workflow requires reads, but only Mutect2 uses them
+    # the workflow requires reads, but only propose_variants uses them
     placeholder_bam, placeholder_bai = os.path.join(working_dir, "reads.bam"), os.path.join(working_dir, "reads.bai")
     for placeholder in (placeholder_bam, placeholder_bai):
         open(placeholder, "w").close()
@@ -128,9 +134,9 @@ def run_permutect_wdl(
         "Permutect.filter_pcr_errors": filter_pcr_errors,
         "Permutect.run_orientation_bias_mixture_model_filter": learn_read_orientation,
         # a tumor-only run is also given matched-normal cached outputs, which it must ignore
-        "Permutect.cached_m2_outputs": make_cached_m2_outputs(
+        "Permutect.cached_proposals": make_cached_proposals(
             working_dir,
-            "cached_m2_outputs.tar",
+            "cached_proposals.tar",
             with_pileups,
             with_normal=True,
             with_f1r2_counts=learn_read_orientation,
@@ -143,9 +149,9 @@ def run_permutect_wdl(
         "Permutect.germline_resource": [""],
         "Permutect.common_variants_vcf": ["", ""],
         "Permutect.truth_vcf": [""],
-        "Permutect.tumor_only_cached_m2_outputs": (
-            make_cached_m2_outputs(
-                working_dir, "tumor_only_cached_m2_outputs.tar", with_pileups, False, learn_read_orientation
+        "Permutect.tumor_only_cached_proposals": (
+            make_cached_proposals(
+                working_dir, "tumor_only_cached_proposals.tar", with_pileups, False, learn_read_orientation
             )
             if tumor_only_mode
             else ""
@@ -178,20 +184,20 @@ def run_cromwell(working_dir, inputs: dict) -> dict:
     return metadata
 
 
-def check_cached_m2_outputs(
+def check_cached_proposals(
     metadata: dict, with_pileups: bool, tumor_only_mode: bool, learn_read_orientation: bool = False
 ):
-    # the cache for this run's mode is unpacked rather than running Mutect2, and both caches are passed through to the
-    # outputs as is
+    # the cache for this run's mode is unpacked rather than running propose_variants, and both caches are passed through
+    # to the outputs as is
     calls = metadata["calls"]
-    assert "Permutect.ExtractM2Outputs" in calls
-    assert not MUTECT2_CALLS & calls.keys()
+    assert "Permutect.ExtractProposals" in calls
+    assert not PROPOSE_VARIANTS_CALLS & calls.keys()
     inputs, outputs = metadata["inputs"], metadata["outputs"]
-    cache_used = inputs["tumor_only_cached_m2_outputs" if tumor_only_mode else "cached_m2_outputs"]
-    assert calls["Permutect.ExtractM2Outputs"][0]["inputs"]["cached_m2_outputs"] == cache_used
-    assert outputs["Permutect.m2_outputs"] == inputs["cached_m2_outputs"]
-    tumor_only_cache = inputs["tumor_only_cached_m2_outputs"] if tumor_only_mode else None
-    assert outputs["Permutect.tumor_only_m2_outputs"] == tumor_only_cache
+    cache_used = inputs["tumor_only_cached_proposals" if tumor_only_mode else "cached_proposals"]
+    assert calls["Permutect.ExtractProposals"][0]["inputs"]["cached_proposals"] == cache_used
+    assert outputs["Permutect.proposals"] == inputs["cached_proposals"]
+    tumor_only_cache = inputs["tumor_only_cached_proposals"] if tumor_only_mode else None
+    assert outputs["Permutect.tumor_only_proposals"] == tumor_only_cache
 
     # with pileups, segment_pileups segments the samples, the normal only in a matched-normal run, and filter_variants
     # uses the germline model
@@ -252,7 +258,7 @@ def metadata_without_pcr_error_filtering(tmp_path_factory):
 def metadata_without_normal(tmp_path_factory):
     # tumor-only because the normal's reads are the empty strings that Terra may give for unset data table values,
     # although tumor_only is false.
-    # Also without pileups, which Mutect2 makes only with common variants.
+    # Also without pileups, which propose_variants makes only with common variants.
     working_dir = tmp_path_factory.mktemp("without_normal")
     return run_permutect_wdl(
         working_dir, filter_pcr_errors=False, with_pileups=False, tumor_only=False, with_normal=False
@@ -260,7 +266,7 @@ def metadata_without_normal(tmp_path_factory):
 
 
 def test_permutect_wdl_with_pcr_error_filtering(metadata_with_pcr_error_filtering):
-    check_cached_m2_outputs(
+    check_cached_proposals(
         metadata_with_pcr_error_filtering, with_pileups=True, tumor_only_mode=False, learn_read_orientation=True
     )
     filtering_inputs = metadata_with_pcr_error_filtering["calls"]["Permutect.PermutectFiltering"][0]["inputs"]
@@ -277,7 +283,7 @@ def test_permutect_wdl_with_pcr_error_filtering(metadata_with_pcr_error_filterin
 
 
 def test_permutect_wdl_without_pcr_error_filtering(metadata_without_pcr_error_filtering):
-    check_cached_m2_outputs(metadata_without_pcr_error_filtering, with_pileups=True, tumor_only_mode=True)
+    check_cached_proposals(metadata_without_pcr_error_filtering, with_pileups=True, tumor_only_mode=True)
     # pre_permutect_filtering runs regardless, for its multiallelic indel filter, but without its hairpin filter
     filtering_inputs = metadata_without_pcr_error_filtering["calls"]["Permutect.PermutectFiltering"][0]["inputs"]
     assert not filtering_inputs["hairpin_filter"]
@@ -288,14 +294,14 @@ def test_permutect_wdl_without_pcr_error_filtering(metadata_without_pcr_error_fi
 
 
 def test_permutect_wdl_without_normal(metadata_without_normal):
-    check_cached_m2_outputs(metadata_without_normal, with_pileups=False, tumor_only_mode=True)
+    check_cached_proposals(metadata_without_normal, with_pileups=False, tumor_only_mode=True)
     records = output_vcf_records(metadata_without_normal)
     assert any(v.INFO.get(POST_PROB_INFO_KEY) is not None for v in records)
 
 
 @pytest.fixture(scope="module")
 def metadata_making_a_training_dataset(tmp_path_factory):
-    # from a cached plain text dataset, so that Mutect2 is skipped
+    # from a cached plain text dataset, so that propose_variants is skipped
     working_dir = tmp_path_factory.mktemp("making_a_training_dataset")
     placeholder_bam = os.path.join(working_dir, "reads.bam")
     open(placeholder_bam, "w").close()
@@ -312,17 +318,17 @@ def metadata_making_a_training_dataset(tmp_path_factory):
         "Permutect.permutect_docker": PERMUTECT_TEST_DOCKER,
         # Terra turns unset optional inputs into empty strings, which the workflow must treat as unset
         "Permutect.artifact_model": "",
-        "Permutect.cached_m2_outputs": "",
+        "Permutect.cached_proposals": "",
     }
     return run_cromwell(working_dir, inputs)
 
 
 def test_permutect_wdl_making_a_training_dataset(metadata_making_a_training_dataset):
-    # the cached plain text dataset is preprocessed instead of running Mutect2, and nothing is filtered
+    # the cached plain text dataset is preprocessed instead of running propose_variants, and nothing is filtered
     calls, outputs = metadata_making_a_training_dataset["calls"], metadata_making_a_training_dataset["outputs"]
     assert "Permutect.Preprocess" in calls
-    assert not MUTECT2_CALLS & calls.keys()
-    assert "Permutect.ExtractM2Outputs" not in calls and "Permutect.PermutectFiltering" not in calls
+    assert not PROPOSE_VARIANTS_CALLS & calls.keys()
+    assert "Permutect.ExtractProposals" not in calls and "Permutect.PermutectFiltering" not in calls
     assert outputs["Permutect.plain_text_dataset"] == SMALL_PLAIN_TEXT_DATA
     assert tarfile.is_tarfile(outputs["Permutect.train_tar"])
-    assert outputs["Permutect.output_vcf"] is None and outputs["Permutect.m2_outputs"] is None
+    assert outputs["Permutect.output_vcf"] is None and outputs["Permutect.proposals"] is None

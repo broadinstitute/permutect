@@ -29,4 +29,4 @@ build/
 runs/
 
 # Rust build output
-rust/mutect2/target/
+rust/propose_variants/target/

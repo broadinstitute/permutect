@@ -1,5 +1,5 @@
 //! Somatic genotyping: from the likelihoods of a region's reads given its haplotypes, the variant sites, the tumor and
-//! normal log odds of their alt alleles, and the calls Mutect2 emits.
+//! normal log odds of their alt alleles, and the calls to emit.
 
 pub mod phasing;
 pub mod population_af;

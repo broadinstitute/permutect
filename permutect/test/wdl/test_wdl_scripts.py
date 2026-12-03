@@ -129,7 +129,8 @@ def workflow_inputs_and_body(wdl_path: str) -> tuple[str, str]:
 
 
 def test_workflow_inputs_are_used():
-    # e.g. Permutect.split_intervals_extra_args was declared but never passed to Mutect2, so setting it did nothing
+    # e.g. Permutect.split_intervals_extra_args was declared but never passed to propose_variants, so setting it did
+    # nothing
     unused = []
     for wdl in glob.glob(os.path.join(SCRIPTS_DIR, "*.wdl")):
         inputs, rest_of_workflow = workflow_inputs_and_body(wdl)
@@ -147,7 +148,7 @@ HACK_DECLARATION = r"^\s*\w+\?\s+(\w+_hack)\s*=\s*if\s*\(?\s*select_first\(\[\s*
 def test_inputs_with_empty_string_hacks_are_used_only_through_them():
     # Terra turns unset inputs into "", which counts as defined, so an input whose hack turns "" back into an empty
     # Optional must be used only through the hack.  e.g. MakeTrainingDataset checked defined(cached_plain_text_dataset)
-    # and never used cached_plain_text_dataset_hack, so on Terra an unset cached dataset skipped Mutect2
+    # and never used cached_plain_text_dataset_hack, so on Terra an unset cached dataset skipped propose_variants
     num_hacks, misused = 0, []
     for wdl in glob.glob(os.path.join(SCRIPTS_DIR, "*.wdl")):
         _, body = workflow_inputs_and_body(wdl)
@@ -311,11 +312,11 @@ def test_permutect_filtering_gives_filter_variants_its_models():
         assert tool_words[tool_words.index("--" + name) + 1] == path
 
 
-def m2_arguments(working_dir, metadata_server_token: str = None, **inputs) -> list[str]:
+def propose_variants_arguments(working_dir, metadata_server_token: str = None, **inputs) -> list[str]:
     """
-    The arguments that the M2 task gives Mutect2, given inputs that override these defaults, with fakes of Mutect2,
-    which also writes its environment to environment.txt, and of curl, which gets metadata_server_token from the GCP
-    metadata server or, if it's None, finds no metadata server
+    The arguments that the ProposeVariants task gives propose_variants, given inputs that override these defaults, with
+    fakes of propose_variants, which also writes its environment to environment.txt, and of curl, which gets
+    metadata_server_token from the GCP metadata server or, if it's None, finds no metadata server
     """
     defaults = {
         "tumor_reads": ["tumor.bam"],
@@ -332,14 +333,16 @@ def m2_arguments(working_dir, metadata_server_token: str = None, **inputs) -> li
         "pileups_min_population_af": 0.01,
         "pileups_max_population_af": 0.99,
     }
-    command = fill_placeholders(task_command(PERMUTECT_WDL, "M2"), defaultdict(lambda: None, defaults | inputs))
+    command = fill_placeholders(
+        task_command(PERMUTECT_WDL, "ProposeVariants"), defaultdict(lambda: None, defaults | inputs)
+    )
     # curl's exit code when it can't resolve the host
     fake_curl = "#!/bin/bash\nexit 6\n"
     if metadata_server_token is not None:
         write_token = f"printf '%s' {shlex.quote(metadata_server_token)} > \"$2\""
         fake_curl = f'#!/bin/bash\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && {write_token}; shift; done\n'
     fake_tools = {
-        "mutect2": '#!/bin/bash\nprintf "%s\\n" "$@" > arguments.txt\nenv > environment.txt\n',
+        "propose_variants": '#!/bin/bash\nprintf "%s\\n" "$@" > arguments.txt\nenv > environment.txt\n',
         "curl": fake_curl,
     }
     result = run_bash(command, working_dir, fake_tools)
@@ -351,8 +354,8 @@ def argument_values(arguments: list[str], flag: str) -> list[str]:
     return [arguments[n + 1] for n, argument in enumerate(arguments) if argument == flag]
 
 
-def test_m2_calls_a_matched_normal_pair(tmp_path):
-    arguments = m2_arguments(
+def test_propose_variants_calls_a_matched_normal_pair(tmp_path):
+    arguments = propose_variants_arguments(
         tmp_path,
         tumor_reads=["tumor.bam", "tumor.bai"],
         normal_reads=["normal.bam", "normal.bai"],
@@ -361,9 +364,9 @@ def test_m2_calls_a_matched_normal_pair(tmp_path):
         truth_vcf=["truth.vcf", "truth.vcf.idx"],
         run_ob_filter=True,
         intervals="scatter.interval_list",
-        m2_extra_args="--initial-tumor-lod 4.0",
+        propose_variants_extra_args="--initial-tumor-lod 4.0",
     )
-    outputs = task_output_files(PERMUTECT_WDL, "M2")
+    outputs = task_output_files(PERMUTECT_WDL, "ProposeVariants")
     expected = {
         "-R": ["ref.fasta"],
         "-I": ["tumor.bam", "normal.bam"],
@@ -388,14 +391,14 @@ def test_m2_calls_a_matched_normal_pair(tmp_path):
         assert argument_values(arguments, flag) == values, flag
     assert "--force-call-filtered-alleles" not in arguments
     assert outputs["unfiltered_vcf_idx"] == outputs["unfiltered_vcf"] + ".tbi"
-    assert task_output_globs(PERMUTECT_WDL, "M2") == {
+    assert task_output_globs(PERMUTECT_WDL, "ProposeVariants") == {
         "tumor_pileups": "tumor-pileups.table",
         "normal_pileups": "normal-pileups.table",
     }
 
 
-def test_m2_makes_a_training_dataset(tmp_path):
-    arguments = m2_arguments(
+def test_propose_variants_makes_a_training_dataset(tmp_path):
+    arguments = propose_variants_arguments(
         tmp_path,
         tumor_reads=["sample.bam"],
         germline_resource=["gnomad.vcf.gz"],
@@ -406,7 +409,7 @@ def test_m2_makes_a_training_dataset(tmp_path):
     expected = {
         "-I": ["sample.bam"],
         "--panel-of-normals": ["blacklist.vcf.gz"],
-        "--permutect-training-dataset": [task_output_files(PERMUTECT_WDL, "M2")["dataset"]],
+        "--permutect-training-dataset": [task_output_files(PERMUTECT_WDL, "ProposeVariants")["dataset"]],
         "--permutect-training-truth": ["truth.vcf"],
         "--read-index": [],
         "--normal-input": [],
@@ -420,23 +423,25 @@ def test_m2_makes_a_training_dataset(tmp_path):
 
 
 @pytest.mark.parametrize("filtered_too", [True, False])
-def test_m2_force_calls_the_given_alleles(tmp_path, filtered_too):
-    arguments = m2_arguments(
+def test_propose_variants_force_calls_the_given_alleles(tmp_path, filtered_too):
+    arguments = propose_variants_arguments(
         tmp_path, force_call_vcf=["alleles.vcf.gz", "alleles.vcf.gz.tbi"], force_call_filtered_alleles=filtered_too
     )
     assert argument_values(arguments, "--alleles") == ["alleles.vcf.gz"]
     assert ("--force-call-filtered-alleles" in arguments) == filtered_too
 
 
-def test_m2_gives_read_indices_only_if_every_sample_has_one(tmp_path):
-    arguments = m2_arguments(tmp_path, tumor_reads=["tumor.bam", "tumor.bai"], normal_reads=["normal.bam"])
+def test_propose_variants_gives_read_indices_only_if_every_sample_has_one(tmp_path):
+    arguments = propose_variants_arguments(
+        tmp_path, tumor_reads=["tumor.bam", "tumor.bai"], normal_reads=["normal.bam"]
+    )
     assert argument_values(arguments, "-I") == ["tumor.bam", "normal.bam"]
     assert argument_values(arguments, "--read-index") == []
 
 
-def test_m2_reads_buckets_with_the_metadata_servers_token(tmp_path):
+def test_propose_variants_reads_buckets_with_the_metadata_servers_token(tmp_path):
     token = '{"access_token":"ya29.token","expires_in":3599,"token_type":"Bearer"}'
-    m2_arguments(tmp_path, metadata_server_token=token, gcs_project_for_requester_pays="billing-project")
+    propose_variants_arguments(tmp_path, metadata_server_token=token, gcs_project_for_requester_pays="billing-project")
     lines = (tmp_path / "environment.txt").read_text().splitlines()
     environment = dict(line.split("=", 1) for line in lines if "=" in line)
     assert (tmp_path / "token.json").read_text() == token
@@ -548,14 +553,20 @@ def test_split_multiallelics_stops_when_bcftools_fails(tmp_path, bcftools_exit_c
     assert calls == expected_calls
 
 
-def test_merging_mutect2_outputs_sums_the_callable_sites(tmp_path):
-    # Mutect2's stats are its count of callable sites, whose sum over a genome's scatters exceeds a 32-bit integer
+def test_merging_proposals_sums_the_callable_sites(tmp_path):
+    # propose_variants' stats are its count of callable sites, whose sum over a genome's scatters exceeds a 32-bit
+    # integer
     stats = []
     for n, callable_sites in enumerate([2_000_000_000, 1_000_000_001]):
         (tmp_path / f"scatter-{n}.stats").write_text(f"statistic\tvalue\ncallable\t{callable_sites}\n")
         stats.append(f"scatter-{n}.stats")
-    inputs = {"input_vcfs": ["scatter-0.vcf", "scatter-1.vcf"], "stats": stats, "tumor_pileups": [], "normal_pileups": []}
-    command = fill_placeholders(task_command(PERMUTECT_WDL, "MergeMutect2Outputs"), defaultdict(lambda: None, inputs))
+    inputs = {
+        "input_vcfs": ["scatter-0.vcf", "scatter-1.vcf"],
+        "stats": stats,
+        "tumor_pileups": [],
+        "normal_pileups": [],
+    }
+    command = fill_placeholders(task_command(PERMUTECT_WDL, "MergeProposals"), defaultdict(lambda: None, inputs))
     result = run_bash(command, tmp_path, {"gatk": fake_tool()})
     assert result.returncode == 0, result.stderr.decode()
     assert (tmp_path / "merged.stats").read_text() == "statistic\tvalue\ncallable\t3000000001\n"
@@ -572,8 +583,8 @@ def test_merging_mutect2_outputs_sums_the_callable_sites(tmp_path):
 def test_permutect_filtering_stops_when_a_tool_fails(tmp_path, failing_tool, expected_calls):
     (tmp_path / "mutect.stats").write_text("statistic\tvalue\ncallable\t60000000\n")
     inputs = {
-        "mutect_stats": "mutect.stats",
-        "mutect2_vcf": "mutect2.vcf",
+        "proposal_stats": "mutect.stats",
+        "proposed_vcf": "mutect2.vcf",
         "reference": ["ref.fasta", "ref.fasta.fai", "ref.dict"],
         "hairpin_filter": False,
         "test_dataset": "test.dataset",
@@ -633,63 +644,63 @@ def test_concordance_takes_the_union_of_the_intervals(tmp_path, intervals):
 
 @pytest.mark.parametrize("with_pileups", [True, False])
 @pytest.mark.parametrize("num_scatters_with_f1r2_counts", [2, 0])
-def test_archive_and_extract_m2_outputs(tmp_path, with_pileups, num_scatters_with_f1r2_counts):
-    # Mutect2 outputs with distinct contents, named as Mutect2 names them
-    m2_dir, archive_dir, extract_dir = tmp_path / "mutect2", tmp_path / "archive", tmp_path / "extract"
-    for directory in (m2_dir, archive_dir, extract_dir):
+def test_archive_and_extract_proposals(tmp_path, with_pileups, num_scatters_with_f1r2_counts):
+    # propose_variants outputs with distinct contents, named as propose_variants names them
+    proposals_dir, archive_dir, extract_dir = tmp_path / "proposals", tmp_path / "archive", tmp_path / "extract"
+    for directory in (proposals_dir, archive_dir, extract_dir):
         directory.mkdir()
-    m2_file_names = {
+    proposal_file_names = {
         "test_dataset": "test-dataset.txt",
-        "mutect2_vcf": "merged.vcf",
-        "mutect2_vcf_idx": "merged.vcf.idx",
+        "proposed_vcf": "merged.vcf",
+        "proposed_vcf_idx": "merged.vcf.idx",
         "contigs_table": "contigs.table",
-        "mutect_stats": "merged.stats",
+        "proposal_stats": "merged.stats",
         "tumor_pileups": "tumor-pileups.tsv",
         "normal_pileups": "normal-pileups.tsv",
     }
-    m2_outputs = {}
-    for name, file_name in m2_file_names.items():
+    proposals = {}
+    for name, file_name in proposal_file_names.items():
         if with_pileups or not name.endswith("pileups"):
-            (m2_dir / file_name).write_text(f"contents of {name}\n")
-            m2_outputs[name] = str(m2_dir / file_name)
+            (proposals_dir / file_name).write_text(f"contents of {name}\n")
+            proposals[name] = str(proposals_dir / file_name)
         else:
-            m2_outputs[name] = None
+            proposals[name] = None
     # the F1R2 counts of the scatters, which have the same name in each scatter's directory
     f1r2_counts = []
     for n in range(num_scatters_with_f1r2_counts):
-        (m2_dir / f"scatter-{n}").mkdir()
-        (m2_dir / f"scatter-{n}" / "f1r2.tar.gz").write_text(f"F1R2 counts of scatter {n}\n")
-        f1r2_counts.append(str(m2_dir / f"scatter-{n}" / "f1r2.tar.gz"))
+        (proposals_dir / f"scatter-{n}").mkdir()
+        (proposals_dir / f"scatter-{n}" / "f1r2.tar.gz").write_text(f"F1R2 counts of scatter {n}\n")
+        f1r2_counts.append(str(proposals_dir / f"scatter-{n}" / "f1r2.tar.gz"))
 
-    archive_inputs = m2_outputs | {"f1r2_counts": f1r2_counts}
-    archive_command = fill_placeholders(task_command(PERMUTECT_WDL, "ArchiveM2Outputs"), archive_inputs)
+    archive_inputs = proposals | {"f1r2_counts": f1r2_counts}
+    archive_command = fill_placeholders(task_command(PERMUTECT_WDL, "ArchiveProposals"), archive_inputs)
     result = run_bash(archive_command, archive_dir)
     assert result.returncode == 0, result.stderr.decode()
-    archive = archive_dir / task_output_files(PERMUTECT_WDL, "ArchiveM2Outputs")["m2_outputs"]
+    archive = archive_dir / task_output_files(PERMUTECT_WDL, "ArchiveProposals")["proposals"]
 
     # an uncompressed archive of the files themselves, not of links to them
     with tarfile.open(archive, mode="r:") as tar:
         assert all(member.isfile() or member.isdir() for member in tar.getmembers())
 
-    extract_command = fill_placeholders(task_command(PERMUTECT_WDL, "ExtractM2Outputs"), {"cached_m2_outputs": archive})
+    extract_command = fill_placeholders(task_command(PERMUTECT_WDL, "ExtractProposals"), {"cached_proposals": archive})
     result = run_bash(extract_command, extract_dir)
     assert result.returncode == 0, result.stderr.decode()
 
-    # each archived Mutect2 output is extracted as the ExtractM2Outputs output of the same name
-    extracted_file_names = task_output_files(PERMUTECT_WDL, "ExtractM2Outputs")
-    assert extracted_file_names.keys() == m2_outputs.keys()
+    # each archived propose_variants output is extracted as the ExtractProposals output of the same name
+    extracted_file_names = task_output_files(PERMUTECT_WDL, "ExtractProposals")
+    assert extracted_file_names.keys() == proposals.keys()
     for name, file_name in extracted_file_names.items():
         extracted = extract_dir / file_name
-        if m2_outputs[name] is None:
+        if proposals[name] is None:
             assert not extracted.exists()
         else:
             assert extracted.read_text() == f"contents of {name}\n"
 
     # GATK finds the VCF index by its name
-    assert extracted_file_names["mutect2_vcf_idx"] == extracted_file_names["mutect2_vcf"] + ".idx"
+    assert extracted_file_names["proposed_vcf_idx"] == extracted_file_names["proposed_vcf"] + ".idx"
 
-    # the F1R2 counts of every scatter, in order, are extracted as the ExtractM2Outputs array output of the same name
-    f1r2_glob = task_output_globs(PERMUTECT_WDL, "ExtractM2Outputs")["f1r2_counts"]
+    # the F1R2 counts of every scatter, in order, are extracted as the ExtractProposals array output of the same name
+    f1r2_glob = task_output_globs(PERMUTECT_WDL, "ExtractProposals")["f1r2_counts"]
     extracted_f1r2_counts = sorted(glob.glob(str(extract_dir / f1r2_glob)))
     expected_contents = [f"F1R2 counts of scatter {n}\n" for n in range(num_scatters_with_f1r2_counts)]
     assert [open(path).read() for path in extracted_f1r2_counts] == expected_contents

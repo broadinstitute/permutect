@@ -2,10 +2,10 @@ name: Code checks
 
 on:
   push:
-    # the Rust port of Mutect2 has its own workflow, mutect2.yml
+    # propose_variants, in Rust, has its own workflow, propose_variants.yml
     paths-ignore:
       - "rust/**"
-      - ".github/workflows/mutect2.yml"
+      - ".github/workflows/propose_variants.yml"
   workflow_call:
 
 jobs:

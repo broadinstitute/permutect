@@ -1,4 +1,5 @@
-//! Mutect2 somatic variant calling, ported from GATK with linked de Bruijn graph assembly as its only assembler.
+//! propose_variants, the part of Permutect that proposes the somatic variants that filter_variants filters: GATK
+//! Mutect2's calling, ported with linked de Bruijn graph assembly as its only assembler.
 
 mod alignment;
 mod annotations;
@@ -24,7 +25,7 @@ mod traversal;
 mod utils;
 mod variant;
 
-pub use args::Mutect2Args;
+pub use args::ProposeVariantsArgs;
 pub use io::location::ca_bundle_for_htslib;
 
 use anyhow::Result;
@@ -38,9 +39,9 @@ use permutect::PermutectWriter;
 use reference::Reference;
 use traversal::Traversal;
 
-/// Run Mutect2: traverse the intervals' assembly regions, call the active ones on worker threads, write the calls and
-/// any Permutect datasets in order, and write the outputs collected during the traversal
-pub fn run(args: Mutect2Args) -> Result<()> {
+/// Propose variants: traverse the intervals' assembly regions, call the active ones on worker threads, write the calls
+/// and any Permutect datasets in order, and write the outputs collected during the traversal
+pub fn run(args: ProposeVariantsArgs) -> Result<()> {
     let inputs = ReadsInputs::open(&args.inputs, &args.read_indices, &args.reference)?;
     let contigs = inputs.contigs().clone();
     let reference = Reference::open(&args.reference, &contigs)?;

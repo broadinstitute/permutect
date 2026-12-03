@@ -1,5 +1,5 @@
-//! Writing Mutect2's calls to a VCF, with the header lines GATK Mutect2 writes, bgzipped and indexed if the path ends in
-//! .gz.
+//! Writing the calls to a VCF, with GATK Mutect2's header lines for the annotations, bgzipped and indexed if the path
+//! ends in .gz.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -9,8 +9,6 @@ use rust_htslib::bcf::{self, record::GenotypeAllele, record::Numeric};
 
 use crate::genome::Contigs;
 use crate::variant::{Genotype, Value, VariantCall};
-
-const MUTECT_VERSION: &str = "2.2";
 
 /// INFO fields: ID, Number, Type, Description
 const INFO_LINES: &[(&str, &str, &str, &str)] = &[
@@ -59,11 +57,8 @@ impl VcfWriter {
     /// A VCF whose header names the samples, in order, and which of them are normal
     pub fn create(path: &Path, contigs: &Contigs, samples: &[String], is_normal: &[bool]) -> Result<Self> {
         let mut header = bcf::Header::new();
-        header.push_record(b"##source=Mutect2");
-        header.push_record(format!("##MutectVersion={MUTECT_VERSION}").as_bytes());
-        header.push_record(
-            b"##filtering_status=Warning: unfiltered Mutect 2 calls.  Please run FilterMutectCalls to remove false positives.",
-        );
+        header.push_record(b"##source=propose_variants");
+        header.push_record(b"##filtering_status=Warning: unfiltered calls.  Please run filter_variants.");
         for (field, lines) in [("INFO", INFO_LINES), ("FORMAT", FORMAT_LINES)] {
             for (id, number, kind, description) in lines {
                 header.push_record(

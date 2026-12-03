@@ -1,5 +1,5 @@
-//! Mutect2's stats, which it writes beside its output VCF and which FilterMutectCalls reads: a table of statistics, of
-//! which there is one, the number of callable sites.
+//! The stats, which propose_variants writes beside its output VCF, as GATK Mutect2 does, and whose number of callable
+//! sites is filter_variants' genomic span: a table of statistics, of which there is one, the number of callable sites.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

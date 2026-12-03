@@ -97,7 +97,7 @@ pub struct ReadLikelihoodEngine {
 }
 
 impl ReadLikelihoodEngine {
-    /// An engine computing likelihoods as Mutect2's arguments say
+    /// An engine computing likelihoods as the arguments say
     pub fn new(args: &LikelihoodArgs) -> Self {
         let mismapping_rate = args.phred_scaled_global_read_mismapping_rate;
         Self {

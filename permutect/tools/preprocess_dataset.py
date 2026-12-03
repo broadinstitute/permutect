@@ -1,6 +1,6 @@
 """
-This tool takes as input a list of plain text Permutect training datasets made by Mutect2, normalizes their data, and
-saves it as a tarfile of memory-mapped binary arrays.
+This tool takes as input a list of plain text Permutect training datasets made by propose_variants, normalizes their
+data, and saves it as a tarfile of memory-mapped binary arrays.
 """
 
 import argparse

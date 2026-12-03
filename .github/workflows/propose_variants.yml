@@ -1,14 +1,14 @@
 name: Mutect2 port
 
-# Lints, builds and tests the Rust port of Mutect2 in rust/mutect2 when a push changes it or its pixi toolchain.  The
-# Permutect workflows ignore changes only to the port.
+# Lints, builds and tests propose_variants, the Rust port of GATK Mutect2 in rust/propose_variants, when a push changes
+# it or its pixi toolchain.  The other workflows ignore changes only to it.
 on:
   push:
     paths:
       - "rust/**"
       - "pixi.toml"
       - "pixi.lock"
-      - ".github/workflows/mutect2.yml"
+      - ".github/workflows/propose_variants.yml"
 
 permissions:
   contents: read
@@ -36,7 +36,7 @@ jobs:
           environments: rust
 
       - name: Rustfmt and clippy
-        run: pixi run -e rust m2-lint
+        run: pixi run -e rust propose-variants-lint
 
       - name: Tests
-        run: pixi run -e rust m2-test
+        run: pixi run -e rust propose-variants-test

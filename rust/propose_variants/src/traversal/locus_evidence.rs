@@ -1,8 +1,8 @@
-//! What Mutect2 needs to know about the pileups at the loci of a contig, accumulated one read at a time.  Rather than
-//! building a pileup at every locus, each read's alignment is walked once, when the read arrives, adding to its sample's
-//! evidence at each locus: the number of pileup elements (bases and deletions), the qualities of the elements that are
-//! evidence of an alt allele and, when F1R2 counts are collected, the F1R2 statistics of each tumor sample.  When pileup
-//! summaries are collected, the elements of their tables' pileups at their sites are counted too.
+//! What propose_variants needs to know about the pileups at the loci of a contig, accumulated one read at a time.
+//! Rather than building a pileup at every locus, each read's alignment is walked once, when the read arrives, adding to
+//! its sample's evidence at each locus: the number of pileup elements (bases and deletions), the qualities of the
+//! elements that are evidence of an alt allele and, when F1R2 counts are collected, the F1R2 statistics of each tumor
+//! sample.  When pileup summaries are collected, the elements of their tables' pileups at their sites are counted too.
 //!
 //! The elements are those of GATK's pileups with deletions: one for each aligned base and each deleted reference base,
 //! except inside the adaptor.  Reads must be added in order of their starts, so that once every read starting at or

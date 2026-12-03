@@ -1,8 +1,8 @@
 [package]
-name = "mutect2"
+name = "propose_variants"
 version = "0.1.0"
 edition = "2024"
-description = "Mutect2 somatic variant calling with linked de Bruijn graph assembly, ported from GATK"
+description = "Permutect's somatic variant proposals: GATK Mutect2's calling with linked de Bruijn graph assembly"
 license = "Apache-2.0"
 publish = false
 

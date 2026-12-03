@@ -1,4 +1,4 @@
-//! Permutect datasets: Mutect2's calls, with the features of their reads, as plain-text data for training Permutect's
+//! Permutect datasets: the calls, with the features of their reads, as plain-text data for training Permutect's
 //! artifact model (a training dataset) or for filtering calls with it (a test dataset).  Each alt allele of each call is
 //! a [`record::DatasetRecord`].
 //!
@@ -463,7 +463,7 @@ mod tests {
     use clap::Parser;
 
     use super::*;
-    use crate::args::Mutect2Args;
+    use crate::args::ProposeVariantsArgs;
     use crate::genotyping::CallStatistics;
     use crate::haplotype::EventMap;
     use crate::read::cigar::Cigar;
@@ -475,9 +475,9 @@ mod tests {
     /// The position of the call in the region, whose reference window starts at 1
     const POSITION: i64 = 31;
 
-    fn args(extra: &[&str]) -> Mutect2Args {
-        let required = ["mutect2", "-I", "tumor.bam", "-R", "reference.fasta", "-O", "calls.vcf"];
-        Mutect2Args::parse_from(required.iter().chain(extra))
+    fn args(extra: &[&str]) -> ProposeVariantsArgs {
+        let required = ["propose_variants", "-I", "tumor.bam", "-R", "reference.fasta", "-O", "calls.vcf"];
+        ProposeVariantsArgs::parse_from(required.iter().chain(extra))
     }
 
     #[test]
@@ -496,8 +496,11 @@ mod tests {
         assert!(!test.activity.genotype_germline_sites && !test.activity.genotype_pon_sites);
 
         // the only dataset mode is ILLUMINA
-        let required = ["mutect2", "-I", "tumor.bam", "-R", "reference.fasta", "-O", "calls.vcf"];
-        assert!(Mutect2Args::try_parse_from(required.iter().chain(&["--permutect-dataset-mode", "ULTIMA"])).is_err());
+        let required = ["propose_variants", "-I", "tumor.bam", "-R", "reference.fasta", "-O", "calls.vcf"];
+        assert!(
+            ProposeVariantsArgs::try_parse_from(required.iter().chain(&["--permutect-dataset-mode", "ULTIMA"]))
+                .is_err()
+        );
     }
 
     /// The reference bases of the region's window, which starts at 1

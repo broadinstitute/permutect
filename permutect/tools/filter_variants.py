@@ -88,7 +88,7 @@ FULL_PASS_BATCH_SIZE = 65536
 def parse_arguments(argv=None):
     parser = argparse.ArgumentParser()
     add_training_params_to_parser(parser)  # most of these are only relevant in case of test time adaptation
-    parser.add_argument("--" + constants.INPUT_NAME, required=True, help="unfiltered input Mutect2 VCF")
+    parser.add_argument("--" + constants.INPUT_NAME, required=True, help="unfiltered input VCF from propose_variants")
     parser.add_argument(
         "--" + constants.TEST_DATASET_NAME,
         required=True,
@@ -161,8 +161,9 @@ def parse_arguments(argv=None):
         "--" + constants.GENOMIC_SPAN_NAME,
         type=float,
         required=True,
-        help="number of sites considered by Mutect2, including those lacking variation or artifacts, hence absent from input dataset.  "
-        "Necessary for learning priors since otherwise rates of artifacts and variants would be overinflated.",
+        help="number of sites considered by propose_variants, including those lacking variation or artifacts, hence absent "
+        "from input dataset.  Necessary for learning priors since otherwise rates of artifacts and variants would be "
+        "overinflated.",
     )
     parser.add_argument(
         "--" + constants.GERMLINE_MODEL_NAME,
