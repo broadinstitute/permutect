@@ -1,5 +1,9 @@
 //! Mutect2's downsampler, which limits the reads starting in each stride of consecutive loci and discards every read of
-//! a stride with too many poorly mapped reads.
+//! a stride with too many poorly mapped reads.  Unlike GATK's, whose strides start at the first read after the previous
+//! stride and which draws from one random generator for a whole run, its strides are at fixed positions, the multiples
+//! of the stride, and each draws from its own generator, seeded by its contig and start.  So the reads it keeps don't
+//! depend on where the reads it's given begin, such as at the start of a scatter of the intervals, except in a stride
+//! that straddles the scatter's boundary.
 
 use std::iter::Fuse;
 
@@ -15,12 +19,11 @@ pub struct MutectDownsampler {
     /// the number of suspicious reads in a stride at which all its reads are discarded, or `None` for no limit
     max_suspicious_reads: Option<usize>,
     stride: i64,
-    /// the start of the current stride, or `None` before the first read of a contig
-    stride_start: Option<i64>,
+    /// the contig and the start of the current stride, or `None` before the first read of a contig
+    current: Option<(usize, i64)>,
     suspicious_reads: usize,
     reject_stride: bool,
     pending: Vec<Read>,
-    rng: fastrand::Rng,
 }
 
 impl MutectDownsampler {
@@ -36,22 +39,28 @@ impl MutectDownsampler {
             max_coverage: per_stride(max_reads_per_alignment_start),
             max_suspicious_reads: per_stride(max_suspicious_reads_per_alignment_start),
             stride: stride as i64,
-            stride_start: None,
+            current: None,
             suspicious_reads: 0,
             reject_stride: false,
             pending: Vec::new(),
-            rng: fastrand::Rng::with_seed(0),
         }
+    }
+
+    /// The contig and start of the stride of a read's start: the strides of 1-based positions are 1 to `stride`,
+    /// `stride + 1` to `2 * stride`, and so on
+    fn stride_of(&self, read: &Read) -> (usize, i64) {
+        (read.contig, (read.start - 1).div_euclid(self.stride) * self.stride + 1)
     }
 
     /// Take a read, which must not start before any read taken before it, and return the reads kept of the stride it
     /// closes, if it starts a new one
     pub fn submit(&mut self, read: Read) -> Option<Vec<Read>> {
-        let closed = match self.stride_start {
-            Some(start) if read.start < start + self.stride => None,
-            stride_start => {
-                let closed = stride_start.map(|_| self.finish());
-                self.stride_start = Some(read.start);
+        let stride = self.stride_of(&read);
+        let closed = match self.current {
+            Some(current) if current == stride => None,
+            current => {
+                let closed = current.map(|_| self.finish());
+                self.current = Some(stride);
                 self.reject_stride = false;
                 self.suspicious_reads = 0;
                 closed
@@ -70,7 +79,7 @@ impl MutectDownsampler {
     /// Close the current stride, as at the end of a contig's reads, and return the reads it keeps in order of their
     /// starts
     pub fn finish(&mut self) -> Vec<Read> {
-        self.stride_start = None;
+        let current = self.current.take();
         let mut reads = std::mem::take(&mut self.pending);
         if self.reject_stride {
             return Vec::new();
@@ -78,7 +87,9 @@ impl MutectDownsampler {
         if let Some(max_coverage) = self.max_coverage.filter(|&max_coverage| reads.len() > max_coverage) {
             // keep only well-mapped reads, which may then be too few, but not by much in mappable regions
             let well_mapped = reads.into_iter().filter(|read| read.mapping_quality > SUSPICIOUS_MAPPING_QUALITY);
-            reads = self.rng.choose_multiple(well_mapped, max_coverage);
+            let (contig, start) = current.expect("a stride with reads has a contig and a start");
+            let mut random = fastrand::Rng::with_seed(((contig as u64) << 40) ^ start as u64);
+            reads = random.choose_multiple(well_mapped, max_coverage);
         }
         // the sample is out of order, and clipping ITR artifacts can move the starts of reads
         reads.sort_by_key(|read| read.start);
@@ -155,15 +166,32 @@ mod tests {
 
     #[test]
     fn limits_the_reads_of_each_stride() {
-        let starts: Vec<i64> = std::iter::repeat_n(10, 20).chain(std::iter::repeat_n(11, 3)).collect();
+        let starts: Vec<i64> = std::iter::repeat_n(11, 20).chain(std::iter::repeat_n(12, 3)).collect();
         let kept = downsample(reads_at(&starts, 60), 5, 0, 1);
-        assert_eq!(kept.iter().filter(|r| r.start == 10).count(), 5);
-        assert_eq!(kept.iter().filter(|r| r.start == 11).count(), 3);
+        assert_eq!(kept.iter().filter(|r| r.start == 11).count(), 5);
+        assert_eq!(kept.iter().filter(|r| r.start == 12).count(), 3);
         assert!(kept.windows(2).all(|pair| pair[0].start <= pair[1].start));
 
-        // with a stride of 2, both loci share a limit of 10
+        // with a stride of 2, both loci are in the stride from 11 to 12, and share a limit of 10
         let kept = downsample(reads_at(&starts, 60), 5, 0, 2);
         assert_eq!(kept.len(), 10);
+    }
+
+    #[test]
+    fn the_reads_kept_dont_depend_on_where_the_reads_begin() {
+        // 10 reads at each of positions 1 to 40, of which 2 per position, or 8 per stride of 4, are kept
+        let starts: Vec<i64> = (1..=40).flat_map(|start| std::iter::repeat_n(start, 10)).collect();
+        let all = reads_at(&starts, 60);
+        let names = |reads: Vec<Read>, from: i64| -> Vec<String> {
+            reads.into_iter().filter(|read| read.start >= from).map(|read| read.name).collect()
+        };
+        let kept = downsample(all.clone(), 2, 0, 4);
+        assert_eq!(kept.len(), 80);
+        // the reads from the start of a stride, and those from within one, from the next stride on
+        for (begin, next_stride) in [(9, 9), (11, 13)] {
+            let later: Vec<Read> = all.iter().filter(|read| read.start >= begin).cloned().collect();
+            assert_eq!(names(downsample(later, 2, 0, 4), next_stride), names(kept.clone(), next_stride));
+        }
     }
 
     #[test]
