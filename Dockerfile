@@ -1,24 +1,28 @@
-# Base image provides Python 3.12 and CUDA 13.0
+# Ubuntu with its Python 3.12, and torch from PyTorch's wheels for CUDA 13.0, which bring their CUDA libraries.  This is
+# what the pytorch/pytorch image is made of, without its build tools, triton, torchvision and torchaudio.
 # nvidiaDriverVersion must be at least 580.65.06 on linux to support CUDA 13.0:
 # https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/
 # Cromwell on Google Batch, and so Terra, ignores nvidiaDriverVersion and installs Batch's default driver.
 # Google cloud makes driver version recommendations for GCE VMs here:
 # https://cloud.google.com/compute/docs/gpus/install-drivers-gpu
-FROM pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime AS base
+ARG UBUNTU=ubuntu:24.04
 
 # build bcftools in its own stage, which keeps the build tools and the bcftools source out of the final image
-FROM base AS tools
+FROM ${UBUNTU} AS tools
+ARG DEBIAN_FRONTEND=noninteractive
 
 # extra utilities for WDL tasks -- command line tools, not python packages
 ARG bcftoolsVer="1.21"
 
 RUN apt-get update && apt-get install --no-install-recommends -y \
+    ca-certificates \
     wget \
     bzip2 \
     autoconf \
     automake \
     make \
     gcc \
+    libc6-dev \
     zlib1g-dev \
     libbz2-dev \
     liblzma-dev \
@@ -33,13 +37,26 @@ RUN wget -q https://github.com/samtools/bcftools/releases/download/${bcftoolsVer
     && make \
     && make install
 
-FROM base
+FROM ${UBUNTU}
+ARG DEBIAN_FRONTEND=noninteractive
+
+# what the pytorch/pytorch image sets for the NVIDIA container runtime, which mounts the host's driver
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64 \
+    PATH=/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 WORKDIR /app
 
-# the one library that bcftools links to that the base image lacks, and curl, with which the WDLs' tasks get the access
-# token for reading from buckets
+# Python; GNU OpenMP, without which numba's parallel loops run on its workqueue threads rather than OpenMP's; the one
+# library that bcftools links to that Ubuntu lacks; and curl, with which the WDLs' tasks get the access token for
+# reading from buckets
 RUN apt-get update && apt-get install --no-install-recommends -y \
+    python3 \
+    python3-pip \
+    python-is-python3 \
+    ca-certificates \
+    libgomp1 \
     libcurl3t64-gnutls \
     curl \
     && rm -rf /var/lib/apt/lists/*
@@ -49,13 +66,33 @@ COPY --from=tools /usr/local/bin/bcftools /usr/local/bin/bcftools
 # fail the build, not a WDL task, if bcftools is missing a library
 RUN bcftools --version
 
-# install permutect's dependencies, which only pyproject.toml determines, before copying its code, so that changing the
-# code doesn't reinstall them
+# Install permutect's dependencies, which only pyproject.toml determines, before copying its code, so that changing the
+# code doesn't reinstall them.  torch comes from PyTorch's index for CUDA 13.0.  The same layer removes, so that they
+# never reach the image, what Permutect doesn't use: triton, which only torch.compile uses; the CUDA libraries that torch
+# loads only for operations that need them (cuSOLVER's linear algebra on the GPU, and cuDNN's RNNs and attention), the
+# profiler's helpers and static libraries; and NCCL's debug symbols.  CUPTI, which libtorch links, and NVRTC, which
+# compiles the kernels of some operations of Permutect's models, must stay.  rm without -f fails the build if a new torch
+# moves these files.
 COPY pyproject.toml /app/
-RUN python -c "import tomllib; print('\n'.join(tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']))" \
+RUN apt-get update && apt-get install --no-install-recommends -y binutils \
+    && python -c "import tomllib; print('\n'.join(tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']))" \
         > requirements.txt \
-    && pip install --break-system-packages --no-cache-dir -r requirements.txt \
-    && rm requirements.txt
+    && pip install --break-system-packages --no-cache-dir --timeout 120 --retries 10 \
+        --index-url https://download.pytorch.org/whl/cu130 "$(grep -E '^torch([<>=!~ ]|$)' requirements.txt)" \
+    && pip install --break-system-packages --no-cache-dir --timeout 120 --retries 10 -r requirements.txt \
+    && rm requirements.txt \
+    && pip uninstall --break-system-packages -y triton \
+    && cd /usr/local/lib/python3.12/dist-packages/nvidia \
+    && rm cu13/lib/libcusolver.so.12 cu13/lib/libcusolverMg.so.12 cu13/lib/libnvperf_host.so \
+        cu13/lib/libnvperf_target.so cu13/lib/libpcsamplingutil.so cu13/lib/libcheckpoint.so cu13/lib/*.a \
+        cudnn/lib/libcudnn_adv.so.9 \
+    && strip --strip-debug nccl/lib/libnccl.so.2 \
+    && apt-get purge -y --auto-remove binutils \
+    && rm -rf /var/lib/apt/lists/*
+
+# fail the build, not a WDL task, if torch can't load its CUDA libraries or numba can't load OpenMP
+RUN python -c "import torch; print(torch.__version__, torch.version.cuda, torch.backends.cudnn.version())" \
+    && python -c "import numba.np.ufunc.omppool"
 
 # The binaries of the Rust crate in rust/propose_variants, built for Linux on x86-64 as its README says: propose_variants,
 # the port of GATK Mutect2, concordance, the port of GATK Concordance, and collect_str_slippage_counts, the port of GATK

@@ -58,7 +58,7 @@ def test_index_inputs_are_given_index_files():
 def test_gpu_tasks_request_a_driver_for_the_cuda_of_the_docker_image():
     # PyTorch can't use a GPU whose driver is older than its CUDA version needs, and silently runs on the CPU
     with open(DOCKERFILE) as file:
-        cuda_major = int(re.search(r"^FROM pytorch/pytorch:\S+-cuda(\d+)\.", file.read(), re.M).group(1))
+        cuda_major = int(re.search(r"download\.pytorch\.org/whl/cu(\d+)\d\b", file.read()).group(1))
     driver_versions = []
     for wdl in glob.glob(os.path.join(SCRIPTS_DIR, "*.wdl")):
         with open(wdl) as file:
@@ -316,7 +316,7 @@ def propose_variants_arguments(working_dir, metadata_server_token: str = None, *
         "truth_vcf": [],
         "force_call_vcf": [],
         "force_call_filtered_alleles": False,
-        "reference": ["ref.fasta", "ref.fasta.fai", "ref.dict"],
+        "reference": ["ref.fasta", "ref.fasta.fai"],
         "make_training_dataset": False,
         "run_ob_filter": False,
         "pileups_min_population_af": 0.01,
@@ -558,7 +558,7 @@ def run_with_fake_tools(working_dir, command: str, fake_tools: dict) -> tuple[bo
 @pytest.mark.parametrize("bcftools_exit_code, expected_calls", [(0, ["bcftools"]), (255, ["bcftools"])])
 def test_split_multiallelics_stops_when_bcftools_fails(tmp_path, bcftools_exit_code, expected_calls):
     # eg bcftools norm exits with 255 at a REF mismatch after writing part of its output
-    inputs = {"reference": ["ref.fasta", "ref.fasta.fai", "ref.dict"], "input_vcf": "input.vcf"}
+    inputs = {"reference": ["ref.fasta", "ref.fasta.fai"], "input_vcf": "input.vcf"}
     command = fill_placeholders(task_command(PERMUTECT_WDL, "SplitMultiallelics"), inputs)
     fake_tools = {"bcftools": fake_tool(bcftools_exit_code)}
     succeeded, calls = run_with_fake_tools(tmp_path, command, fake_tools)
@@ -613,7 +613,7 @@ def test_permutect_filtering_stops_when_a_tool_fails(tmp_path, failing_tool, exp
     inputs = {
         "proposal_stats": "mutect.stats",
         "proposed_vcf": "mutect2.vcf",
-        "reference": ["ref.fasta", "ref.fasta.fai", "ref.dict"],
+        "reference": ["ref.fasta", "ref.fasta.fai"],
         "hairpin_filter": False,
         "test_dataset": "test.dataset",
         "artifact_model": "model.pt",
@@ -653,7 +653,7 @@ def test_permutect_filtering_evaluates_the_calls_with_a_truth_vcf(tmp_path, spli
         {
             "proposal_stats": "proposal.stats",
             "proposed_vcf": "proposed.vcf",
-            "reference": ["ref.fasta", "ref.fasta.fai", "ref.dict"],
+            "reference": ["ref.fasta", "ref.fasta.fai"],
             "hairpin_filter": False,
             "batch_size": 64,
             "num_dataloader_workers": 0,
@@ -804,7 +804,7 @@ def test_collect_str_slippage_counts_command(tmp_path, with_optional_inputs):
     # ones only if given, off Google Cloud, where curl finds no metadata server
     inputs = {
         "reads": ["gs://bucket/normal.bam"],
-        "reference": ["ref.fasta", "ref.fasta.fai", "ref.dict"],
+        "reference": ["ref.fasta", "ref.fasta.fai"],
     }
     optional_inputs = {
         "intervals": "chr20.interval_list",
