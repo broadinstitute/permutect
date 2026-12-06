@@ -158,9 +158,11 @@ impl<'a> RegionCaller<'a> {
         let allele = revertible[random.usize(..revertible.len())].clone();
         let interval = allele.reference_interval(self.contigs.length(allele.contig));
         let reference = self.reference.bases(&interval)?.to_vec();
-        let is_normal = self.featurizer.as_ref().expect("reverting germline variants makes training data").is_normal();
-        let reverted = revert_allele(&mut region.reads, &allele, &reference, interval.start, is_normal, &mut random);
-        Ok(reverted.then_some((region, allele)))
+        let featurizer = self.featurizer.as_ref().expect("reverting germline variants makes training data");
+        let (is_normal, unreverted) = (featurizer.is_normal(), featurizer.unreverted_germline_fraction());
+        let reversion =
+            revert_allele(&mut region.reads, &allele, &reference, interval.start, is_normal, unreverted, &mut random);
+        Ok(reversion.map(|_| (region, allele)))
     }
 
     /// Call the somatic variants of an active region's reads, with the given non-artifacts in its training data

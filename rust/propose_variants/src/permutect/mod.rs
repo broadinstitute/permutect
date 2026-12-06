@@ -84,6 +84,12 @@ pub struct PermutectArgs {
     #[arg(long)]
     pub permutect_revert_germline: bool,
 
+    /// With --permutect-revert-germline, the probability that a region's chosen germline variant keeps all its
+    /// fragments, rather than a log-uniformly random fraction in [0.02, 0.5] of those that cover it, so that the
+    /// non-artifacts span all allele fractions, as somatic variants do
+    #[arg(long, default_value_t = 0.33)]
+    pub permutect_unreverted_germline_fraction: f64,
+
     /// The type of Permutect dataset, which depends on the sequencing technology.  The only type is GATK's ILLUMINA,
     /// of paired reads, so the option is hidden and kept for GATK command lines.
     #[arg(long, hide = true, ignore_case = true, value_parser = ["ILLUMINA"], default_value = "ILLUMINA")]
@@ -98,6 +104,8 @@ pub struct PermutectFeaturizer {
     max_alt_count: usize,
     /// whether training data's non-artifacts are reverted germline variants
     revert_germline: bool,
+    /// the probability that a reverted germline variant keeps all its fragments
+    unreverted_germline_fraction: f64,
     /// whether each sample, in sample order, is a normal
     is_normal: Vec<bool>,
 }
@@ -156,6 +164,7 @@ impl PermutectFeaturizer {
             max_ref_count: args.permutect_ref_downsample,
             max_alt_count: args.permutect_alt_downsample,
             revert_germline: args.permutect_revert_germline,
+            unreverted_germline_fraction: args.permutect_unreverted_germline_fraction,
             is_normal,
         })
     }
@@ -163,6 +172,11 @@ impl PermutectFeaturizer {
     /// Whether training data's non-artifacts are reverted germline variants
     pub fn reverts_germline(&self) -> bool {
         self.training && self.revert_germline
+    }
+
+    /// The probability that a reverted germline variant keeps all its fragments
+    pub fn unreverted_germline_fraction(&self) -> f64 {
+        self.unreverted_germline_fraction
     }
 
     /// Whether each sample, in sample order, is a normal
@@ -208,7 +222,7 @@ impl PermutectFeaturizer {
                             NonArtifacts::LeftOut => {
                                 let label = training_label(&evidence);
                                 if matches!(label, PendingLabel::NonArtifact { .. }) {
-                                    records.germline.push(GermlineAllele::of(call, n));
+                                    records.germline.push(GermlineAllele::of(genotyped, n));
                                 }
                                 without_non_artifact(label)
                             }
