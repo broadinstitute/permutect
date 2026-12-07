@@ -47,6 +47,9 @@ assert max(PRIOR_STRATA_INDEL_LENGTHS) < MAX_NUM_BASES_FOR_ENCODING
 NUM_INDEL_LENGTH_STRATA = len(PRIOR_STRATA_INDEL_LENGTHS) + 1
 NUM_PRIOR_STRATA = 2 * NUM_INDEL_LENGTH_STRATA
 STRATIFIED_CALLS = (Call.SOMATIC, Call.ARTIFACT, Call.NORMAL_ARTIFACT)
+# SNV artifact priors depend on the substitution and flanking bases by default, since artifacts concentrate in a
+# sample's own contexts, eg C>T within poly-T runs in one SEQC2 WGS sample
+DEFAULT_CONTEXT_DEPENDENT_ARTIFACT_PRIORS = True
 
 
 def get_ref_contexts_and_alt_bases(batch: Batch) -> tuple[Tensor, Tensor, Tensor, Tensor]:
@@ -186,6 +189,18 @@ def context_dependent_snv_log_rates_sc(somatic_sc: Tensor, sites_sc: Tensor) -> 
     return torch.log(overall_rate * num_substitutions * theta_s[:, None] * num_contexts * theta_sc)
 
 
+def set_snv_log_priors_rrra(log_priors_rrra: Tensor, log_rates_sc: Tensor) -> None:
+    """copy log rates indexed as by convert_rrra_tensor_to_sc into the 192 SNV entries of a (5, 5, 5, 5) tensor"""
+    with torch.no_grad():
+        # lf, rf are left and right flanking bases, ref and alt are ref and alt bases of the substitution.
+        for lf, rf in itertools.product(range(4), range(4)):
+            for ref, alt in itertools.product(range(4), range(4)):
+                if ref != alt:
+                    substitution_with_trivial = ref * 4 + alt
+                    substitution = substitution_with_trivial - (substitution_with_trivial // 5) - 1
+                    log_priors_rrra[lf, ref, rf, alt] = log_rates_sc[substitution, lf * 4 + rf]
+
+
 class PosteriorModelPriors(nn.Module):
     """
     Important technical point: the priors here really only apply to somatic variants, artifacts, and
@@ -217,9 +232,13 @@ class PosteriorModelPriors(nn.Module):
         no_germline_mode: bool,
         device=None,
         slippage_model: SlippageModel = None,
+        context_dependent_artifact_priors: bool = DEFAULT_CONTEXT_DEPENDENT_ARTIFACT_PRIORS,
     ):
         """
         :param slippage_model: which variants can be slippage, by default as in FilterMutectCalls
+        :param context_dependent_artifact_priors: whether the prior of SNV artifacts depends on the substitution and
+            its flanking bases, learned per sample in the M step like the somatic SNV priors, rather than one prior
+            for all SNVs
         """
         super(PosteriorModelPriors, self).__init__()
         self.no_germline_mode = no_germline_mode
@@ -239,6 +258,10 @@ class PosteriorModelPriors(nn.Module):
         # context and substitution dependent (the 3 r's stand for ref context, the 'a' is for alt base)
         # we have 5 values just in case there is a D in the ref context (an indel next to a SNV, perhaps)
         self.somatic_snv_log_priors_rrra = Parameter(variant_log_prior * torch.ones((5, 5, 5, 5), device=self._device))
+        self.use_context_dependent_artifact_priors = context_dependent_artifact_priors
+        self.artifact_snv_log_priors_rrra = Parameter(
+            artifact_log_prior * torch.ones((5, 5, 5, 5), device=self._device)
+        )
 
         # the offsets of the log priors of each variant type in each stratum of prior_strata_b, zero until the M step
         self.log_prior_offsets_vsc = Buffer(
@@ -267,13 +290,16 @@ class PosteriorModelPriors(nn.Module):
 
     @classmethod
     def increment_somatic_snv_context_totals_rrra(
-        cls, snv_totals_rrra, context_totals_rrra, batch: Batch, posteriors_bc
+        cls, snv_totals_rrra, context_totals_rrra, batch: Batch, posteriors_bc, artifact_snv_totals_rrra=None
     ):
         is_snv = (batch.get(Data.VARIANT_TYPE) == Variation.SNV).float()
         somatic_snv_posteriors_b = posteriors_bc[:, Call.SOMATIC] * is_snv
         idx0, idx1, idx2, idx3 = get_ref_contexts_and_alt_bases(batch)
         add_at_index(tens=snv_totals_rrra, idx=(idx0, idx1, idx2, idx3), values=somatic_snv_posteriors_b)
         add_at_index(tens=context_totals_rrra, idx=(idx0, idx1, idx2, idx3), values=is_snv)
+        if artifact_snv_totals_rrra is not None:
+            artifact_snv_posteriors_b = posteriors_bc[:, Call.ARTIFACT] * is_snv
+            add_at_index(tens=artifact_snv_totals_rrra, idx=(idx0, idx1, idx2, idx3), values=artifact_snv_posteriors_b)
 
     def somatic_snv_log_priors(self, batch: Batch) -> torch.Tensor:
         idx0, idx1, idx2, idx3 = get_ref_contexts_and_alt_bases(batch)
@@ -308,6 +334,13 @@ class PosteriorModelPriors(nn.Module):
             log_priors_bc[:, Call.SOMATIC] = torch.where(
                 is_snv_b, self.somatic_snv_log_priors(batch), log_priors_bc[:, Call.SOMATIC]
             )
+        if self.use_context_dependent_artifact_priors:
+            artifact_snv_log_priors_b = index_tensor(
+                self.artifact_snv_log_priors_rrra, get_ref_contexts_and_alt_bases(batch)
+            )
+            log_priors_bc[:, Call.ARTIFACT] = torch.where(
+                is_snv_b, artifact_snv_log_priors_b, log_priors_bc[:, Call.ARTIFACT]
+            )
         log_priors_bc = log_priors_bc + self.log_prior_offsets_vsc[variant_types_b, prior_strata_b(batch)]
         return torch.nn.functional.log_softmax(log_priors_bc, dim=-1)
 
@@ -319,6 +352,7 @@ class PosteriorModelPriors(nn.Module):
         ignored_to_non_ignored_ratio,
         posterior_totals_vsc: Tensor = None,
         counts_vs: Tensor = None,
+        artifact_snv_totals_rrra=None,
     ):
         """
         :param posterior_totals_vsc, counts_vs: the E step's posterior totals and numbers of variants in each stratum of
@@ -357,19 +391,21 @@ class PosteriorModelPriors(nn.Module):
             somatic_sc = convert_rrra_tensor_to_sc(somatic_snv_totals_rrra)
             # on the device of the priors, so that the loop below copies nothing from the host
             log_rates_sc = context_dependent_snv_log_rates_sc(somatic_sc, sites_sc).to(self.somatic_snv_log_priors_rrra)
-
-            with torch.no_grad():
-                # lf, rf are left and right flanking bases, ref and alt are ref and alt bases of the substitution.
-                for lf, rf in itertools.product(range(4), range(4)):
-                    for ref, alt in itertools.product(range(4), range(4)):
-                        if ref != alt:
-                            context = lf * 4 + rf
-                            substitution_with_trivial = ref * 4 + alt
-                            substitution = substitution_with_trivial - (substitution_with_trivial // 5) - 1
-                            self.somatic_snv_log_priors_rrra[lf, ref, rf, alt] = log_rates_sc[substitution, context]
+            set_snv_log_priors_rrra(self.somatic_snv_log_priors_rrra, log_rates_sc)
         else:  # if not using context-dependent SNV priors
             with torch.no_grad():
                 self.somatic_snv_log_priors_rrra.fill_(self.log_priors_vc[Variation.SNV, Call.SOMATIC])
+
+        if self.use_context_dependent_artifact_priors and artifact_snv_totals_rrra is not None:
+            with torch.no_grad():
+                # SNVs whose context has a gap (beside an indel) keep the artifact prior of all SNVs
+                self.artifact_snv_log_priors_rrra.fill_(self.log_priors_vc[Variation.SNV, Call.ARTIFACT])
+            sites_sc = convert_rrra_tensor_to_sc(snv_context_totals_rrra) + total_ignored_per_context
+            artifact_sc = convert_rrra_tensor_to_sc(artifact_snv_totals_rrra)
+            log_rates_sc = context_dependent_snv_log_rates_sc(artifact_sc, sites_sc).to(
+                self.artifact_snv_log_priors_rrra
+            )
+            set_snv_log_priors_rrra(self.artifact_snv_log_priors_rrra, log_rates_sc)
 
     def make_priors_bar_plot(self, snv_context_totals_rrra):
         # bar plot of log priors -- data is indexed by call type name, and x ticks are variant types
@@ -388,7 +424,9 @@ class PosteriorModelPriors(nn.Module):
         )
         return prior_fig, prior_ax
 
-    def make_context_priors_plot(self):
+    def make_context_priors_plot(self, log_priors_rrra: Tensor = None):
+        """a heat map of SNV log priors by substitution and flanking bases, by default the somatic ones"""
+        log_priors_rrra = self.somatic_snv_log_priors_rrra if log_priors_rrra is None else log_priors_rrra
         # the main structure is 4 rows A, C, G, T and 4 columns A, C, G, T defining the ref and alt bases of the SNV
         prior_fig, prior_ax = plt.subplots(4, 4, sharex="all", sharey="all", squeeze=False)
         row_names = ["A", "C", "G", "T"]
@@ -400,7 +438,7 @@ class PosteriorModelPriors(nn.Module):
             for col, var_type in enumerate(col_names):
                 if row != col:
                     # for each substitution, we have a 2D sub-array for left flank (l) and right flank (r)
-                    values_lr = self.somatic_snv_log_priors_rrra[:, row, :, col].detach().cpu()
+                    values_lr = log_priors_rrra[:, row, :, col].detach().cpu()
                     common_colormesh = plotting.color_plot_2d_on_axis(
                         prior_ax[row, col], bounds, bounds, values_lr, None, None
                     )

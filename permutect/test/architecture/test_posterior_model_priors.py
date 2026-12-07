@@ -303,3 +303,56 @@ def test_the_m_step_without_strata_leaves_the_offsets():
     totals_rrra = PosteriorModelPriors.initialize_snv_context_totals_rrra()
     priors.update_priors_m_step(torch.ones(len(Variation), len(Call)), totals_rrra, totals_rrra, 10)
     assert torch.all(priors.log_prior_offsets_vsc == 0.5)
+
+
+def test_the_m_step_puts_context_dependent_rates_in_the_artifact_snv_priors():
+    priors = PosteriorModelPriors(
+        -10, -10, no_germline_mode=False, device="cpu", context_dependent_artifact_priors=True
+    )
+    rng = np.random.default_rng(seed=1)
+    artifact_rrra = PosteriorModelPriors.initialize_snv_context_totals_rrra()
+    artifact_rrra[:4, :4, :4, :4] = torch.from_numpy(rng.uniform(0, 5, size=(4, 4, 4, 4)))
+    snvs_rrra = PosteriorModelPriors.initialize_snv_context_totals_rrra()
+    snvs_rrra[:4, :4, :4, :4] = artifact_rrra[:4, :4, :4, :4] + 100
+    totals_vc = torch.full((len(Variation), len(Call)), 100.0)
+    no_somatic_rrra = torch.zeros_like(snvs_rrra)
+    priors.update_priors_m_step(totals_vc, no_somatic_rrra, snvs_rrra, 1000, artifact_snv_totals_rrra=artifact_rrra)
+
+    sites_sc = convert_rrra_tensor_to_sc(snvs_rrra) + 1000 * totals_vc.sum().item() / 64
+    expected_sc = context_dependent_snv_log_rates_sc(convert_rrra_tensor_to_sc(artifact_rrra), sites_sc)
+    torch.testing.assert_close(convert_rrra_tensor_to_sc(priors.artifact_snv_log_priors_rrra), expected_sc.float())
+    # an SNV beside an indel keeps the artifact prior of all SNVs
+    assert priors.artifact_snv_log_priors_rrra[4, 1, 2, 3] == priors.log_priors_vc[Variation.SNV, Call.ARTIFACT]
+
+
+def make_context_batch(variant_types, contexts) -> Batch:
+    """a batch of variants with the given types and (left, ref, right, alt) bases in their length-3 haplotypes"""
+    batch = make_batch([1e-6] * len(variant_types))
+    for n, (variant_type, (left, ref, right, alt)) in enumerate(zip(variant_types, contexts, strict=True)):
+        batch.int_tensor[n, Data.VARIANT_TYPE.idx] = variant_type
+        batch.int_tensor[n, Data.HAPLOTYPES_START_IDX :] = torch.tensor([left, ref, right, left, alt, right])
+    return batch
+
+
+def test_context_dependent_artifact_priors_are_the_default():
+    priors = PosteriorModelPriors(variant_log_prior=-10, artifact_log_prior=-10, no_germline_mode=False, device="cpu")
+    assert priors.use_context_dependent_artifact_priors
+
+
+@pytest.mark.parametrize("context_dependent", [False, True])
+def test_context_dependent_artifact_priors_apply_to_snvs_only_when_enabled(context_dependent):
+    priors = PosteriorModelPriors(
+        -10, -8, no_germline_mode=False, device="cpu", context_dependent_artifact_priors=context_dependent
+    )
+    with torch.no_grad():
+        priors.artifact_snv_log_priors_rrra.fill_(-20)
+        priors.artifact_snv_log_priors_rrra[0, 1, 2, 3] = -3
+    # two SNVs in different contexts, and an insertion with the first SNV's bases
+    batch = make_context_batch(
+        [Variation.SNV, Variation.SNV, Variation.INSERTION], [(0, 1, 2, 3), (3, 1, 2, 0), (0, 1, 2, 3)]
+    )
+    log_priors_bc = priors.log_priors_bc(batch)
+    # before the softmax normalization the sequencing error log prior is 0
+    artifact_log_priors = (log_priors_bc[:, Call.ARTIFACT] - log_priors_bc[:, Call.SEQ_ERROR]).tolist()
+    expected = [-3, -20, -8] if context_dependent else [-8, -8, -8]
+    assert artifact_log_priors == pytest.approx(expected)
