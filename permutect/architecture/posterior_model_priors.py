@@ -262,6 +262,11 @@ class PosteriorModelPriors(nn.Module):
 
         with torch.no_grad():
             self.log_priors_vc.copy_(torch.log(posterior_totals_vc / (posterior_totals_vc + overall_total)))
+            # an SNV is one of the 3 alt alleles of its site, so its priors are rates per site and alt allele, as are the
+            # context-dependent somatic SNV priors below, whose sites_sc count each site once per substitution.  Learned
+            # per site, the SNV artifact prior was log 3 higher than a somatic prior of the same rate, which tilted SNV
+            # calls toward ARTIFACT.
+            self.log_priors_vc[Variation.SNV] -= math.log(3)
             self.log_priors_vc[:, Call.SEQ_ERROR] = 0
             self.log_priors_vc[:, Call.GERMLINE] = constants.IMPOSSIBLE_LOG_PROB if self.no_germline_mode else 0
             self.log_priors_vc[:, Call.CONTAMINATION] = 0
