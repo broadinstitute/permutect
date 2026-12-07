@@ -18,7 +18,8 @@ use crate::genome::{Contigs, Interval};
 use crate::genotyping::{RegionResources, SomaticGenotyper};
 use crate::given_alleles::GivenAlleles;
 use crate::likelihoods::engine::ReadLikelihoodEngine;
-use crate::permutect::{PermutectFeaturizer, RegionRecords};
+use crate::permutect::revert::{GermlineAllele, revert_allele};
+use crate::permutect::{NonArtifacts, PermutectFeaturizer, RegionRecords};
 use crate::read::fragment::clean_overlapping_read_pairs;
 use crate::reference::{CachedReference, Reference};
 use crate::traversal::regions::AssemblyRegion;
@@ -119,12 +120,58 @@ impl<'a> RegionCaller<'a> {
         })
     }
 
-    /// Call the somatic variants of an active region
+    /// Call the somatic variants of an active region.  When training data's non-artifacts are reverted germline
+    /// variants, the region is called again after reverting one of its germline variants, whose datum comes from that
+    /// second calling, while everything else comes from the first.
     pub fn call(&mut self, job: RegionJob) -> Result<RegionResult> {
-        let RegionJob { mut region, resources } = job;
+        let RegionJob { region, resources } = job;
         if !region.is_active || region.reads.is_empty() {
             return Ok(RegionResult::default());
         }
+        if !self.featurizer.as_ref().is_some_and(PermutectFeaturizer::reverts_germline) {
+            return self.call_reads(region, &resources, NonArtifacts::AsTheyAre);
+        }
+        let original = region.clone();
+        let mut result = self.call_reads(region, &resources, NonArtifacts::LeftOut)?;
+        let germline = result.dataset_records.take_germline();
+        if let Some((reverted, allele)) = self.revert_germline_allele(original, &germline)? {
+            let second = self.call_reads(reverted, &resources, NonArtifacts::Reverted(&allele))?;
+            result.dataset_records.add_reverted(second.dataset_records);
+        }
+        Ok(result)
+    }
+
+    /// The region with one of its germline alleles, chosen at random, reverted in most of the fragments that carry it,
+    /// unless none can be reverted
+    fn revert_germline_allele(
+        &mut self,
+        mut region: AssemblyRegion,
+        germline: &[GermlineAllele],
+    ) -> Result<Option<(AssemblyRegion, GermlineAllele)>> {
+        let revertible: Vec<&GermlineAllele> = germline.iter().filter(|allele| allele.is_revertible()).collect();
+        if revertible.is_empty() {
+            return Ok(None);
+        }
+        // a random generator for each region, so that the reversion doesn't depend on the order of the regions
+        let span = region.span;
+        let mut random = fastrand::Rng::with_seed(((span.contig as u64) << 40) ^ span.start as u64);
+        let allele = revertible[random.usize(..revertible.len())].clone();
+        let interval = allele.reference_interval(self.contigs.length(allele.contig));
+        let reference = self.reference.bases(&interval)?.to_vec();
+        let featurizer = self.featurizer.as_ref().expect("reverting germline variants makes training data");
+        let (is_normal, unreverted) = (featurizer.is_normal(), featurizer.unreverted_germline_fraction());
+        let reversion =
+            revert_allele(&mut region.reads, &allele, &reference, interval.start, is_normal, unreverted, &mut random);
+        Ok(reversion.map(|_| (region, allele)))
+    }
+
+    /// Call the somatic variants of an active region's reads, with the given non-artifacts in its training data
+    fn call_reads(
+        &mut self,
+        mut region: AssemblyRegion,
+        resources: &RegionResources,
+        non_artifacts: NonArtifacts,
+    ) -> Result<RegionResult> {
         // overlapping mates share PCR errors, so each gets half the PCR quality, adding up to the PCR quality
         let half_pcr_snv_qual = self.args.activity.pcr_snv_qual / 2;
         let half_pcr_indel_qual = self.args.activity.pcr_indel_qual / 2;
@@ -171,7 +218,7 @@ impl<'a> RegionCaller<'a> {
             reference_start,
             active_span,
             contig_length,
-            &resources,
+            resources,
         );
         let (reference, reference_window) = (untrimmed.padded_span_reference(), untrimmed.region().padded_span);
         for genotyped in &mut region_calls.calls {
@@ -180,7 +227,9 @@ impl<'a> RegionCaller<'a> {
         let dataset_records = self
             .featurizer
             .as_ref()
-            .map(|featurizer| featurizer.region_records(&region_calls, reference, reference_window, &resources))
+            .map(|featurizer| {
+                featurizer.region_records(&region_calls, reference, reference_window, resources, non_artifacts)
+            })
             .unwrap_or_default();
         let calls = region_calls.calls.into_iter().map(|genotyped| genotyped.call).collect();
         Ok(RegionResult { calls, dataset_records })

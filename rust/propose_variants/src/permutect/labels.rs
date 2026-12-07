@@ -102,6 +102,25 @@ pub fn training_label(evidence: &AlleleEvidence) -> PendingLabel {
     if non_artifact { PendingLabel::NonArtifact { otherwise } } else { PendingLabel::Settled(otherwise) }
 }
 
+/// The pending label of an alt allele of training data whose non-artifacts are reverted germline variants
+/// ([`super::revert`]): a non-artifact at its own allele fraction gets its other label instead
+pub fn without_non_artifact(label: PendingLabel) -> PendingLabel {
+    match label {
+        PendingLabel::NonArtifact { otherwise } => PendingLabel::Settled(otherwise),
+        label => label,
+    }
+}
+
+/// The pending label of a germline allele reverted in most of its fragments: a non-artifact, unless too little of it is
+/// left to tell it from a sequencing error, the same requirement as for artifacts
+pub fn reverted_label(evidence: &AlleleEvidence) -> PendingLabel {
+    if evidence.tumor_log_odds < TLOD_THRESHOLD {
+        PendingLabel::Settled(None)
+    } else {
+        PendingLabel::NonArtifact { otherwise: None }
+    }
+}
+
 /// The label of an alt allele of test data: whether it's in the truth, if there is one
 pub fn test_label(in_truth: Option<bool>) -> Label {
     match in_truth {
@@ -117,16 +136,23 @@ pub fn test_label(in_truth: Option<bool>) -> Label {
 pub struct TrainingBalance {
     non_artifacts_per_artifact: usize,
     unmatched_artifacts: [usize; 3],
+    /// whether non-artifacts keep a random number of their alt reads, which reverted germline variants don't need
+    downsample_non_artifacts: bool,
     random: fastrand::Rng,
 }
 
 impl TrainingBalance {
-    pub fn new(non_artifacts_per_artifact: usize) -> Self {
-        Self { non_artifacts_per_artifact, unmatched_artifacts: [0; 3], random: fastrand::Rng::with_seed(0) }
+    pub fn new(non_artifacts_per_artifact: usize, downsample_non_artifacts: bool) -> Self {
+        Self {
+            non_artifacts_per_artifact,
+            unmatched_artifacts: [0; 3],
+            downsample_non_artifacts,
+            random: fastrand::Rng::with_seed(0),
+        }
     }
 
-    /// Settle the label of the next alt allele of training data, which is left out if `None`, and, for a non-artifact,
-    /// the number of its alt reads to keep
+    /// Settle the label of the next alt allele of training data, which is left out if `None`, and, for a non-artifact
+    /// whose alt reads are downsampled, the number of its alt reads to keep
     pub fn settle(&mut self, label: PendingLabel, variant_type: VariantType) -> (Option<Label>, Option<usize>) {
         let unmatched = &mut self.unmatched_artifacts[variant_type as usize];
         match label {
@@ -143,8 +169,9 @@ impl TrainingBalance {
             PendingLabel::ProbableArtifact { low_allele_fraction: false } => (Some(Label::Unlabeled), None),
             PendingLabel::NonArtifact { .. } if *unmatched > 0 => {
                 *unmatched -= 1;
-                let alt_count = self.random.i32(NON_ARTIFACT_ALT_COUNTS);
-                (Some(Label::Variant), Some(alt_count as usize))
+                let alt_count =
+                    self.downsample_non_artifacts.then(|| self.random.i32(NON_ARTIFACT_ALT_COUNTS) as usize);
+                (Some(Label::Variant), alt_count)
             }
             PendingLabel::NonArtifact { otherwise } => (otherwise, None),
         }
@@ -299,7 +326,7 @@ mod tests {
 
     #[test]
     fn balancing_non_artifacts_against_artifacts() {
-        let mut balance = TrainingBalance::new(2);
+        let mut balance = TrainingBalance::new(2, true);
         let artifact = PendingLabel::ProbableArtifact { low_allele_fraction: true };
         let non_artifact = PendingLabel::NonArtifact { otherwise: Some(Label::Unlabeled) };
         // without an artifact awaiting it, a non-artifact gets its other label
@@ -320,8 +347,26 @@ mod tests {
     }
 
     #[test]
+    fn reverted_germline_variants() {
+        // their non-artifacts keep all their alt reads
+        let mut balance = TrainingBalance::new(1, false);
+        let artifact = PendingLabel::ProbableArtifact { low_allele_fraction: true };
+        let non_artifact = PendingLabel::NonArtifact { otherwise: None };
+        balance.settle(artifact, VariantType::Snv);
+        assert_eq!(balance.settle(non_artifact, VariantType::Snv), (Some(Label::Variant), None));
+        // germline variants at their own allele fractions aren't non-artifacts
+        assert_eq!(without_non_artifact(non_artifact), PendingLabel::Settled(None));
+        let in_pon = PendingLabel::NonArtifact { otherwise: Some(Label::Artifact) };
+        assert_eq!(without_non_artifact(in_pon), PendingLabel::Settled(Some(Label::Artifact)));
+        assert_eq!(without_non_artifact(artifact), artifact);
+        // a reverted allele is a non-artifact unless it's too weak, whatever its allele fraction
+        assert_eq!(reverted_label(&evidence(0.05, 0.5, 5.0)), non_artifact);
+        assert_eq!(reverted_label(&evidence(0.05, 0.5, 2.0)), PendingLabel::Settled(None));
+    }
+
+    #[test]
     fn artifacts_are_left_out_when_too_many_await_non_artifacts() {
-        let mut balance = TrainingBalance::new(UNMATCHED_CAPACITY / 2);
+        let mut balance = TrainingBalance::new(UNMATCHED_CAPACITY / 2, true);
         let artifact = PendingLabel::ProbableArtifact { low_allele_fraction: true };
         assert_eq!(balance.settle(artifact, VariantType::Snv).0, Some(Label::Artifact));
         assert_eq!(balance.settle(artifact, VariantType::Snv).0, Some(Label::Artifact));

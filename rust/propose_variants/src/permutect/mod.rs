@@ -10,6 +10,7 @@
 pub mod featurize;
 pub mod labels;
 pub mod record;
+pub mod revert;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -33,9 +34,10 @@ use crate::variant::VariantCall;
 use featurize::{CONTEXT_LENGTH, ReadVector, assembly_complexity, downsample, featurize_read, reference_context};
 use labels::{
     AlleleEvidence, MAX_NON_ARTIFACT_ALT_COUNT, PendingLabel, TrainingBalance, VariantType, alt_alleles_in_truth,
-    test_label, training_label,
+    reverted_label, test_label, training_label, without_non_artifact,
 };
 use record::{DatasetRecord, Label};
+use revert::GermlineAllele;
 
 /// The names of the tables beside each dataset
 const CONTIGS_TABLE: &str = "contigs.table";
@@ -74,6 +76,20 @@ pub struct PermutectArgs {
     #[arg(long, default_value_t = 1)]
     pub permutect_non_artifact_ratio: usize,
 
+    /// Make the non-artifacts of Permutect training data from germline variants at low allele fractions: revert a
+    /// germline variant's alt allele to the reference in a random majority of the fragments that carry it, then call
+    /// its region again, so that its features come from a low allele fraction, as a somatic variant's do, rather than
+    /// from a germline allele fraction with alt reads dropped afterwards.  Each region reverts at most one germline
+    /// variant, and germline variants that aren't reverted aren't non-artifacts.
+    #[arg(long)]
+    pub permutect_revert_germline: bool,
+
+    /// With --permutect-revert-germline, the probability that a region's chosen germline variant keeps all its
+    /// fragments, rather than a log-uniformly random fraction in [0.02, 0.5] of those that cover it, so that the
+    /// non-artifacts span all allele fractions, as somatic variants do
+    #[arg(long, default_value_t = 0.33)]
+    pub permutect_unreverted_germline_fraction: f64,
+
     /// The type of Permutect dataset, which depends on the sequencing technology.  The only type is GATK's ILLUMINA,
     /// of paired reads, so the option is hidden and kept for GATK command lines.
     #[arg(long, hide = true, ignore_case = true, value_parser = ["ILLUMINA"], default_value = "ILLUMINA")]
@@ -86,8 +102,23 @@ pub struct PermutectFeaturizer {
     test: bool,
     max_ref_count: usize,
     max_alt_count: usize,
+    /// whether training data's non-artifacts are reverted germline variants
+    revert_germline: bool,
+    /// the probability that a reverted germline variant keeps all its fragments
+    unreverted_germline_fraction: f64,
     /// whether each sample, in sample order, is a normal
     is_normal: Vec<bool>,
+}
+
+/// Which non-artifacts a region's training data have
+#[derive(Clone, Copy, Debug)]
+pub enum NonArtifacts<'a> {
+    /// the non-artifacts as labeled, whose alt reads are downsampled when they are written
+    AsTheyAre,
+    /// none: the germline alleles that would be non-artifacts are listed, to revert one of them instead
+    LeftOut,
+    /// only a germline allele reverted in most of its fragments, if it's still called, and no other data
+    Reverted(&'a GermlineAllele),
 }
 
 /// The Permutect data of a region's calls, in order, for the writer
@@ -95,6 +126,21 @@ pub struct PermutectFeaturizer {
 pub struct RegionRecords {
     training: Vec<PendingRecord>,
     test: Vec<DatasetRecord>,
+    /// the germline alleles left out of the training data, to revert one of them
+    germline: Vec<GermlineAllele>,
+}
+
+impl RegionRecords {
+    /// The germline alleles left out of the training data, to revert one of them
+    pub fn take_germline(&mut self) -> Vec<GermlineAllele> {
+        std::mem::take(&mut self.germline)
+    }
+
+    /// Add the training data of the region called again with a germline allele reverted, in order of position
+    pub fn add_reverted(&mut self, reverted: RegionRecords) {
+        self.training.extend(reverted.training);
+        self.training.sort_by_key(|pending| pending.record.position);
+    }
 }
 
 /// A record of training data whose label and, for a non-artifact, number of alt reads await the data before it
@@ -117,19 +163,39 @@ impl PermutectFeaturizer {
             test,
             max_ref_count: args.permutect_ref_downsample,
             max_alt_count: args.permutect_alt_downsample,
+            revert_germline: args.permutect_revert_germline,
+            unreverted_germline_fraction: args.permutect_unreverted_germline_fraction,
             is_normal,
         })
     }
 
+    /// Whether training data's non-artifacts are reverted germline variants
+    pub fn reverts_germline(&self) -> bool {
+        self.training && self.revert_germline
+    }
+
+    /// The probability that a reverted germline variant keeps all its fragments
+    pub fn unreverted_germline_fraction(&self) -> f64 {
+        self.unreverted_germline_fraction
+    }
+
+    /// Whether each sample, in sample order, is a normal
+    pub fn is_normal(&self) -> &[bool] {
+        &self.is_normal
+    }
+
     /// The data of a region's annotated calls, given the reference bases of the region's padded span, which is
     /// `reference_window`, and the region's resources, whose truth variants, if there is a truth VCF, label the data.
-    /// The reads of the calls' likelihoods must be those of the region's fragments.
+    /// The reads of the calls' likelihoods must be those of the region's fragments.  Training data have the given
+    /// non-artifacts, and with a reverted germline allele there are no test data, since the region's first calling made
+    /// them.
     pub fn region_records(
         &self,
         region: &RegionCalls,
         reference: &[u8],
         reference_window: Interval,
         resources: &RegionResources,
+        non_artifacts: NonArtifacts,
     ) -> RegionRecords {
         let mut records = RegionRecords::default();
         if region.calls.is_empty() {
@@ -142,17 +208,35 @@ impl PermutectFeaturizer {
             let context = reference_context(reference, reference_window.start, call.start);
             if self.training {
                 let in_truth = alleles_in_truth(call, resources.training_truth.as_deref());
+                let is_reverted = match non_artifacts {
+                    NonArtifacts::Reverted(allele) => alleles_in_truth(call, Some(&[allele.as_variant()])),
+                    _ => vec![None; in_truth.len()],
+                };
                 let labels: Vec<PendingLabel> = in_truth
                     .iter()
                     .enumerate()
-                    .map(|(n, &in_truth)| training_label(&summary.evidence(n, in_truth)))
+                    .map(|(n, &in_truth)| {
+                        let evidence = summary.evidence(n, in_truth);
+                        match non_artifacts {
+                            NonArtifacts::AsTheyAre => training_label(&evidence),
+                            NonArtifacts::LeftOut => {
+                                let label = training_label(&evidence);
+                                if matches!(label, PendingLabel::NonArtifact { .. }) {
+                                    records.germline.push(GermlineAllele::of(genotyped, n));
+                                }
+                                without_non_artifact(label)
+                            }
+                            NonArtifacts::Reverted(_) if is_reverted[n] == Some(true) => reverted_label(&evidence),
+                            NonArtifacts::Reverted(_) => PendingLabel::Settled(None),
+                        }
+                    })
                     .collect();
                 for (n, record) in self.call_records(genotyped, &haplotypes, &summary, &labels, context) {
                     let variant_type = VariantType::of(&record.ref_allele, &record.alt_allele);
                     records.training.push(PendingRecord { record, label: labels[n], variant_type });
                 }
             }
-            if self.test {
+            if self.test && !matches!(non_artifacts, NonArtifacts::Reverted(_)) {
                 let labels: Vec<Label> =
                     alleles_in_truth(call, resources.test_truth.as_deref()).into_iter().map(test_label).collect();
                 let pending: Vec<PendingLabel> =
@@ -402,7 +486,7 @@ impl PermutectWriter {
         Ok((training.is_some() || test.is_some()).then(|| Self {
             training: training.map(|file| TrainingDataset {
                 file,
-                balance: TrainingBalance::new(args.permutect_non_artifact_ratio),
+                balance: TrainingBalance::new(args.permutect_non_artifact_ratio, !args.permutect_revert_germline),
                 random: fastrand::Rng::with_seed(0),
             }),
             test,
@@ -606,7 +690,7 @@ mod tests {
         let region = region(false);
         let window = Interval::new(0, 1, 60);
         let resources = RegionResources { test_truth: Some(vec![truth_variant(b"T")]), ..Default::default() };
-        let records = featurizer.region_records(&region, &reference(), window, &resources);
+        let records = featurizer.region_records(&region, &reference(), window, &resources, NonArtifacts::AsTheyAre);
         assert!(records.training.is_empty());
         let [record] = records.test.as_slice() else { panic!("one record") };
 
@@ -655,9 +739,15 @@ mod tests {
 
         // without the allele in the truth, it's an artifact, and without truth it's unlabeled
         let resources = RegionResources { test_truth: Some(vec![truth_variant(b"G")]), ..Default::default() };
-        let records = featurizer.region_records(&region, &reference(), window, &resources);
+        let records = featurizer.region_records(&region, &reference(), window, &resources, NonArtifacts::AsTheyAre);
         assert_eq!(records.test[0].label, Label::Artifact);
-        let records = featurizer.region_records(&region, &reference(), window, &RegionResources::default());
+        let records = featurizer.region_records(
+            &region,
+            &reference(),
+            window,
+            &RegionResources::default(),
+            NonArtifacts::AsTheyAre,
+        );
         assert_eq!(records.test[0].label, Label::Unlabeled);
     }
 
@@ -671,9 +761,21 @@ mod tests {
         let featurizer = PermutectFeaturizer::new(&args, vec![true, false]).unwrap();
         let window = Interval::new(0, 1, 60);
         // a rare allele at 40% allele fraction is neither an artifact nor germline, unless it's in the panel of normals
-        let records = featurizer.region_records(&region(false), &reference(), window, &RegionResources::default());
+        let records = featurizer.region_records(
+            &region(false),
+            &reference(),
+            window,
+            &RegionResources::default(),
+            NonArtifacts::AsTheyAre,
+        );
         assert!(records.training.is_empty() && records.test.is_empty());
-        let records = featurizer.region_records(&region(true), &reference(), window, &RegionResources::default());
+        let records = featurizer.region_records(
+            &region(true),
+            &reference(),
+            window,
+            &RegionResources::default(),
+            NonArtifacts::AsTheyAre,
+        );
         let [pending] = records.training.as_slice() else { panic!("one record") };
         assert_eq!(pending.label, PendingLabel::Settled(Some(Label::Artifact)));
         assert_eq!((pending.record.ref_reads.len(), pending.record.alt_reads.len()), (2, 2));
