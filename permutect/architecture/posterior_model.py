@@ -9,6 +9,7 @@ from tqdm.autonotebook import tqdm
 from tqdm.autonotebook import trange
 
 from permutect import constants
+from permutect.architecture.posterior_model_priors import DEFAULT_CONTEXT_DEPENDENT_ARTIFACT_PRIORS
 from permutect.architecture.posterior_model_priors import NUM_PRIOR_STRATA
 from permutect.architecture.posterior_model_priors import PosteriorModelPriors
 from permutect.architecture.posterior_model_priors import prior_strata_b
@@ -106,13 +107,18 @@ class EStepTotals:
         self.counts_vs = torch.zeros((len(Variation), NUM_PRIOR_STRATA), device=device)
         self.somatic_snv_totals_rrra = PosteriorModelPriors.initialize_snv_context_totals_rrra(device=device)
         self.snv_context_totals_rrra = PosteriorModelPriors.initialize_snv_context_totals_rrra(device=device)
+        self.artifact_snv_totals_rrra = PosteriorModelPriors.initialize_snv_context_totals_rrra(device=device)
         self.log_evidence = torch.zeros((), device=device)
         self.count = 0
 
     def record(self, batch: Batch, log_posteriors_bc: Tensor):
         posteriors_bc = torch.softmax(log_posteriors_bc, dim=-1).detach()
         PosteriorModelPriors.increment_somatic_snv_context_totals_rrra(
-            self.somatic_snv_totals_rrra, self.snv_context_totals_rrra, batch, posteriors_bc
+            self.somatic_snv_totals_rrra,
+            self.snv_context_totals_rrra,
+            batch,
+            posteriors_bc,
+            self.artifact_snv_totals_rrra,
         )
         self.posterior_totals_vc.index_add_(dim=0, index=batch.get(Data.VARIANT_TYPE), source=posteriors_bc)
         cells_b = batch.get(Data.VARIANT_TYPE).long() * NUM_PRIOR_STRATA + prior_strata_b(batch)
@@ -130,6 +136,7 @@ class EStepTotals:
             ignored_to_non_ignored_ratio,
             posterior_totals_vsc=self.posterior_totals_vsc,
             counts_vs=self.counts_vs,
+            artifact_snv_totals_rrra=self.artifact_snv_totals_rrra,
         )
 
     def mean_log_evidence(self) -> float:
@@ -148,6 +155,7 @@ class PosteriorModel(torch.nn.Module):
         germline_model: GermlineModel = None,
         read_orientation_model: ReadOrientationModel = None,
         slippage_model: SlippageModel = None,
+        context_dependent_artifact_priors: bool = DEFAULT_CONTEXT_DEPENDENT_ARTIFACT_PRIORS,
     ):
         """
         :param germline_model: from segment_pileups, for germline likelihoods.  Without one, the MAF is 1/2
@@ -155,6 +163,8 @@ class PosteriorModel(torch.nn.Module):
         :param read_orientation_model: from learn_read_orientation_model, for the likelihood of an SNV's alt reads from
         damage, which is part of SEQ_ERROR's likelihood.  Without one, SEQ_ERROR's likelihood is Mutect2's alone.
         :param slippage_model: which variants can be slippage and their likelihoods, by default as in FilterMutectCalls
+        :param context_dependent_artifact_priors: whether SNV artifacts' prior depends on the substitution and its
+        flanking bases, learned like the somatic SNV priors, rather than one prior for all SNVs
         """
         super(PosteriorModel, self).__init__()
 
@@ -170,6 +180,7 @@ class PosteriorModel(torch.nn.Module):
             no_germline_mode,
             self._device,
             slippage_model,
+            context_dependent_artifact_priors=context_dependent_artifact_priors,
         )
         # subtracted from the finite artifact logits of each variant type: the germline het calibration
         self.artifact_logit_shifts_v = Buffer(torch.zeros(len(Variation), device=self._device))
@@ -461,6 +472,9 @@ class PosteriorModel(torch.nn.Module):
         context_prior_fig, context_prior_ax = self.priors.make_context_priors_plot()
         summary_writer.add_figure("log priors", prior_fig, step)
         summary_writer.add_figure("log SNV priors", context_prior_fig, step)
+        if self.priors.use_context_dependent_artifact_priors:
+            artifact_prior_fig, _ = self.priors.make_context_priors_plot(self.priors.artifact_snv_log_priors_rrra)
+            summary_writer.add_figure("log artifact SNV priors", artifact_prior_fig, step)
 
         # normal artifact joint tumor-normal spectra
         # na_fig, na_axes = plt.subplots(1, len(Variation), sharex='all', sharey='all', squeeze=False)

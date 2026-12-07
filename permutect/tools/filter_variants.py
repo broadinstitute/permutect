@@ -18,6 +18,7 @@ from permutect.architecture.posterior_model import DEFAULT_NUM_SPECTRUM_WARMUP_S
 from permutect.architecture.posterior_model import DEFAULT_SPECTRUM_CONVERGENCE_THRESHOLD
 from permutect.architecture.posterior_model import DEFAULT_SPECTRUM_LEARNING_RATE
 from permutect.architecture.posterior_model import PosteriorModel
+from permutect.architecture.posterior_model_priors import DEFAULT_CONTEXT_DEPENDENT_ARTIFACT_PRIORS
 from permutect.data import plain_text_data
 from permutect.data.batch import Batch
 from permutect.data.batches_on_device import batches_on_device
@@ -236,6 +237,12 @@ def parse_arguments(argv=None):
         "somatic, artifact, and sequencing error.  This is useful for certain validation where "
         "pseudo-somatic events are created by mixing germline events at varying fractions",
     )
+    parser.add_argument(
+        "--" + constants.NO_CONTEXT_DEPENDENT_ARTIFACT_PRIORS_NAME,
+        action="store_true",
+        help="flag for one artifact prior for all SNVs, rather than SNV artifact priors that depend on the substitution "
+        "and its flanking bases, learned per sample like the somatic SNV priors",
+    )
     add_num_processes_to_parser(parser)
     return parser.parse_args(argv)
 
@@ -296,6 +303,7 @@ def main_without_parsing(args):
         germline_mode=getattr(args, constants.GERMLINE_MODE_NAME),
         recall_weight=getattr(args, constants.RECALL_WEIGHT_NAME),
         no_germline_mode=getattr(args, constants.NO_GERMLINE_MODE_NAME),
+        context_dependent_artifact_priors=not getattr(args, constants.NO_CONTEXT_DEPENDENT_ARTIFACT_PRIORS_NAME),
         germline_model=load_germline_model(getattr(args, constants.GERMLINE_MODEL_NAME)),
         read_orientation_model=load_read_orientation_model(
             getattr(args, constants.READ_ORIENTATION_MODEL_NAME), getattr(args, constants.INPUT_NAME)
@@ -324,6 +332,7 @@ def make_filtered_vcf(
     germline_mode: bool = False,
     recall_weight: float = 1.0,
     no_germline_mode: bool = False,
+    context_dependent_artifact_priors: bool = DEFAULT_CONTEXT_DEPENDENT_ARTIFACT_PRIORS,
     germline_model: GermlineModel = None,
     read_orientation_model: ReadOrientationModel = None,
     slippage_model: SlippageModel = None,
@@ -392,6 +401,7 @@ def make_filtered_vcf(
         no_germline_mode=no_germline_mode,
         device=device,
         germline_model=germline_model,
+        context_dependent_artifact_priors=context_dependent_artifact_priors,
         read_orientation_model=read_orientation_model,
         slippage_model=slippage_model,
     )

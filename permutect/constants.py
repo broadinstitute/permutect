@@ -69,6 +69,7 @@ SLIPPAGE_MODEL_NAME = "slippage_model"
 DECOUPLE_TUMOR_AND_NORMAL_SLIPPAGE_NAME = "decouple_tumor_and_normal_slippage"
 GERMLINE_MODE_NAME = "germline_mode"
 NO_GERMLINE_MODE_NAME = "no_germline_mode"
+NO_CONTEXT_DEPENDENT_ARTIFACT_PRIORS_NAME = "no_context_dependent_artifact_priors"
 RECALL_WEIGHT_NAME = "recall_weight"
 
 # arguments for segment_pileups

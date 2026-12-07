@@ -3,6 +3,7 @@ import io
 import math
 import random
 import re
+from collections import defaultdict
 from types import SimpleNamespace
 
 import cyvcf2
@@ -15,6 +16,7 @@ from permutect import constants
 from permutect.architecture.artifact_model import ArtifactModel
 from permutect.architecture.artifact_model import load_model
 from permutect.architecture.posterior_model import PosteriorModel
+from permutect.architecture.posterior_model_priors import NUM_PRIOR_STRATA
 from permutect.data.batch import Batch
 from permutect.data.compact_posterior_data import CompactPosteriorData
 from permutect.data.datum import Data
@@ -438,6 +440,33 @@ def test_filtering_with_a_learned_slippage_model(tmp_path):
         else:
             assert not possible
     assert num_learned > 0 and num_filter_mutect_calls > 0
+
+
+def test_filtering_with_context_dependent_artifact_priors(tmp_path):
+    pre_filtered_vcf = run_pre_permutect_filtering(MUTECT2_SEQC2_WES_VCF, HG38_CHR20_REFERENCE)
+    args = {
+        constants.INPUT_NAME: pre_filtered_vcf.name,
+        constants.TEST_DATASET_NAME: SEQC2_WES_PLAIN_TEXT_DATA,
+        constants.CONTIGS_TABLE_NAME: HG38_CONTIGS_TABLE,
+        constants.OUTPUT_NAME: str(tmp_path / "output.vcf"),
+        constants.TENSORBOARD_DIR_NAME: str(tmp_path / "tensorboard"),
+        constants.SPECTRUM_BATCH_SIZE_NAME: "256",
+    }
+    filter_variants.main_without_parsing(parse_filtering_arguments(args))
+
+    # the artifact log prior before the softmax normalization, in which the sequencing error log prior is 0, varies
+    # among SNVs with their contexts, but each indel type has one per stratum of the priors
+    # (the VCF rounds each log prior to 3 decimals)
+    artifact_log_priors = defaultdict(list)
+    for v in cyvcf2.VCF(args[constants.OUTPUT_NAME]):
+        log_priors = v.INFO.get(filter_variants.LOG_PRIOR_INFO_KEY)
+        if log_priors is not None:
+            artifact_log_priors[find_variant_type(v)].append(log_priors[Call.ARTIFACT] - log_priors[Call.SEQ_ERROR])
+    assert len({round(log_prior, 1) for log_prior in artifact_log_priors[Variation.SNV]}) > NUM_PRIOR_STRATA
+    for variant_type in INDEL_VARIATIONS:
+        # distinct values, counting those within the VCF's rounding of each other as one
+        values = sorted(artifact_log_priors[variant_type])
+        assert sum(b - a > 0.01 for a, b in zip(values, values[1:])) + 1 <= NUM_PRIOR_STRATA
 
 
 def contig_index_to_name_map(contigs_table) -> dict[int, str]:
