@@ -8,7 +8,9 @@ from tqdm.autonotebook import tqdm
 from tqdm.autonotebook import trange
 
 from permutect import constants
+from permutect.architecture.posterior_model_priors import NUM_PRIOR_STRATA
 from permutect.architecture.posterior_model_priors import PosteriorModelPriors
+from permutect.architecture.posterior_model_priors import prior_strata_b
 from permutect.architecture.spectra.posterior_model_spectra import PosteriorModelSpectra
 from permutect.data.batch import Batch
 from permutect.data.batch import BatchIndices
@@ -78,6 +80,9 @@ class EStepTotals:
     def __init__(self, device):
         # posterior totals by variant type and call, and the somatic SNV posteriors and SNVs by context and alt base
         self.posterior_totals_vc = torch.zeros((len(Variation), len(Call)), device=device)
+        # the same and the numbers of variants in each stratum of the priors, by variant type
+        self.posterior_totals_vsc = torch.zeros((len(Variation), NUM_PRIOR_STRATA, len(Call)), device=device)
+        self.counts_vs = torch.zeros((len(Variation), NUM_PRIOR_STRATA), device=device)
         self.somatic_snv_totals_rrra = PosteriorModelPriors.initialize_snv_context_totals_rrra(device=device)
         self.snv_context_totals_rrra = PosteriorModelPriors.initialize_snv_context_totals_rrra(device=device)
         self.log_evidence = torch.zeros((), device=device)
@@ -89,6 +94,10 @@ class EStepTotals:
             self.somatic_snv_totals_rrra, self.snv_context_totals_rrra, batch, posteriors_bc
         )
         self.posterior_totals_vc.index_add_(dim=0, index=batch.get(Data.VARIANT_TYPE), source=posteriors_bc)
+        cells_b = batch.get(Data.VARIANT_TYPE).long() * NUM_PRIOR_STRATA + prior_strata_b(batch)
+        self.posterior_totals_vsc.view(-1, len(Call)).index_add_(dim=0, index=cells_b, source=posteriors_bc)
+        ones_b = torch.ones(cells_b.shape, dtype=self.counts_vs.dtype, device=self.counts_vs.device)
+        self.counts_vs.view(-1).index_add_(dim=0, index=cells_b, source=ones_b)
         self.log_evidence += torch.logsumexp(log_posteriors_bc.detach(), dim=1).sum()
         self.count += batch.size()
 
@@ -98,6 +107,8 @@ class EStepTotals:
             self.somatic_snv_totals_rrra,
             self.snv_context_totals_rrra,
             ignored_to_non_ignored_ratio,
+            posterior_totals_vsc=self.posterior_totals_vsc,
+            counts_vs=self.counts_vs,
         )
 
     def mean_log_evidence(self) -> float:

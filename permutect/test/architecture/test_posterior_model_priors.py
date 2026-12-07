@@ -4,13 +4,17 @@ import numpy as np
 import pytest
 import torch
 
+from permutect.architecture.posterior_model_priors import NUM_PRIOR_STRATA
 from permutect.architecture.posterior_model_priors import PosteriorModelPriors
+from permutect.architecture.posterior_model_priors import allele_lengths_b
 from permutect.architecture.posterior_model_priors import context_dependent_snv_log_rates_sc
 from permutect.architecture.posterior_model_priors import convert_rrra_tensor_to_sc
+from permutect.architecture.posterior_model_priors import prior_strata_b
 from permutect.data.batch import Batch
 from permutect.data.datum import RAW_READS_ARRAY_DTYPE
 from permutect.data.datum import Data
 from permutect.data.datum import Datum
+from permutect.utils.allele_utils import bases_as_base5_int
 from permutect.utils.enums import Call
 from permutect.utils.enums import Variation
 
@@ -197,3 +201,105 @@ def test_the_m_step_learns_snv_priors_per_alt_allele_like_the_context_dependent_
         # an indel has one alt allele per site
         indel_log_prior = priors.log_priors_vc[Variation.INSERTION, call].item()
         assert indel_log_prior - snv_log_prior == pytest.approx(math.log(3), abs=1e-5)
+
+
+def test_prior_strata_are_common_and_rare_population_allele_frequencies():
+    assert prior_strata_b(make_batch([1e-6, 5e-5, 2e-4, 0.3])).tolist() == [0, 0, 1, 1]
+
+
+def test_allele_lengths_are_the_numbers_of_encoded_bases():
+    alleles = ["", "A", "T", "GATTACA", "T" * 12, "A" * 13, "C" * 40]
+    base5_b = torch.tensor([bases_as_base5_int(allele) for allele in alleles])
+    # an allele of more than 13 bases is truncated to 13
+    assert allele_lengths_b(base5_b).tolist() == [0, 1, 1, 7, 12, 13, 13]
+
+
+# a homopolymer of 12 bases, as in test_str_indels_have_a_minimum_germline_allele_frequency
+STR = {Data.REPEAT_UNIT_LENGTH: 1, Data.REPEAT_LENGTH: 12, Data.REPEAT_COUNT_CHANGE: -1}
+
+
+@pytest.mark.parametrize(
+    "variant_type, ref, alt, values, expected_length_stratum",
+    [
+        (Variation.SNV, "A", "C", {}, 0),
+        (Variation.DELETION, "AC", "A", {}, 0),
+        (Variation.BIG_DELETION, "ACGTAC", "A", {}, 0),
+        (Variation.BIG_INSERTION, "A", "ACGTAC", {}, 0),
+        (Variation.BIG_DELETION, "ACGTACG", "A", {}, 1),
+        (Variation.BIG_INSERTION, "A", "ACGTACGTAC", {}, 1),
+        (Variation.BIG_DELETION, "ACGTACGTACG", "A", {}, 2),
+        # alleles of more than 13 bases are truncated, so that a long deletion still counts as 12 bases
+        (Variation.BIG_DELETION, "ACGT" * 10, "A", {}, 2),
+        # STR indels are in the strata of other indels of their lengths
+        (Variation.DELETION, "AA", "A", STR, 0),
+        (Variation.BIG_DELETION, "ACGTACGTACG", "A", STR, 2),
+    ],
+)
+def test_prior_strata_of_indel_lengths(variant_type, ref, alt, values, expected_length_stratum):
+    alleles = {Data.REF_ALLELE_AS_BASE_5: bases_as_base5_int(ref), Data.ALT_ALLELE_AS_BASE_5: bases_as_base5_int(alt)}
+    batch = make_batch([1e-6, 0.3], {Data.VARIANT_TYPE: variant_type} | alleles | values)
+    base = 2 * expected_length_stratum
+    assert prior_strata_b(batch).tolist() == [base, base + 1]
+
+
+def stratified_m_step(totals_vsc: torch.Tensor, counts_vs: torch.Tensor) -> PosteriorModelPriors:
+    priors = PosteriorModelPriors(variant_log_prior=-10, artifact_log_prior=-10, no_germline_mode=False, device="cpu")
+    priors.disable_context_dependent_snv_priors()
+    totals_rrra = PosteriorModelPriors.initialize_snv_context_totals_rrra()
+    priors.update_priors_m_step(
+        totals_vsc.sum(dim=1), totals_rrra, totals_rrra, 1000, posterior_totals_vsc=totals_vsc, counts_vs=counts_vs
+    )
+    return priors
+
+
+def test_strata_with_the_same_mix_of_calls_get_no_prior_offsets():
+    # each stratum's totals are proportional to its number of variants
+    counts_vs = (100.0 * torch.arange(1, NUM_PRIOR_STRATA + 1)).expand(len(Variation), NUM_PRIOR_STRATA)
+    totals_vsc = counts_vs[:, :, None] * torch.rand(len(Call))
+    priors = stratified_m_step(totals_vsc, counts_vs)
+    torch.testing.assert_close(
+        priors.log_prior_offsets_vsc, torch.zeros_like(priors.log_prior_offsets_vsc), atol=1e-4, rtol=0
+    )
+
+
+def test_prior_offsets_follow_each_stratums_rates():
+    # common variants (stratum 1) are half the data but hold nearly all the artifacts, and the rare ones (stratum 0) all
+    # the somatic variants, so that a common artifact's log prior rises, a rare one's falls, and the reverse for somatic
+    # variants.  The other strata are empty.
+    counts_vs = torch.zeros((len(Variation), NUM_PRIOR_STRATA))
+    counts_vs[:, :2] = 1000.0
+    totals_vsc = torch.zeros(len(Variation), NUM_PRIOR_STRATA, len(Call))
+    totals_vsc[:, 0, Call.SEQ_ERROR], totals_vsc[:, 1, Call.SEQ_ERROR] = 900, 100
+    totals_vsc[:, 0, Call.SOMATIC], totals_vsc[:, 0, Call.ARTIFACT], totals_vsc[:, 1, Call.ARTIFACT] = 100, 10, 900
+    priors = stratified_m_step(totals_vsc, counts_vs)
+    offsets_vsc = priors.log_prior_offsets_vsc
+    assert torch.all(offsets_vsc[:, 1, Call.ARTIFACT] > 0) and torch.all(offsets_vsc[:, 0, Call.ARTIFACT] < 0)
+    assert torch.all(offsets_vsc[:, 0, Call.SOMATIC] > 0) and torch.all(offsets_vsc[:, 1, Call.SOMATIC] < 0)
+    # nor do empty strata
+    assert torch.all(offsets_vsc[:, 2:] == 0)
+    # calls whose priors aren't learned get no offsets
+    for call in set(Call) - {Call.SOMATIC, Call.ARTIFACT, Call.NORMAL_ARTIFACT}:
+        assert torch.all(offsets_vsc[:, :, call] == 0)
+    # each stratum's rate, the stratum's total over its share of the sites, all sites being 1001 times the variants
+    rare_rate = 10 / (10 + 1001 * 2000 / 2)
+    overall_rate = 910 / (910 + 1001 * 2000)
+    expected = math.log(rare_rate) - math.log(overall_rate)
+    assert offsets_vsc[Variation.INSERTION, 0, Call.ARTIFACT].item() == pytest.approx(expected, rel=1e-3)
+
+    # the log priors of each variant get its stratum's offsets
+    batch = make_batch([1e-6, 0.3], {Data.VARIANT_TYPE: Variation.INSERTION})
+    log_priors_bc = priors.log_priors_bc(batch)
+    artifact_minus_seq_error_b = log_priors_bc[:, Call.ARTIFACT] - log_priors_bc[:, Call.SEQ_ERROR]
+    base = priors.log_priors_vc[Variation.INSERTION, Call.ARTIFACT].item()
+    for stratum in range(2):
+        expected = base + offsets_vsc[Variation.INSERTION, stratum, Call.ARTIFACT].item()
+        assert artifact_minus_seq_error_b[stratum].item() == pytest.approx(expected, abs=1e-4)
+
+
+def test_the_m_step_without_strata_leaves_the_offsets():
+    priors = PosteriorModelPriors(variant_log_prior=-10, artifact_log_prior=-10, no_germline_mode=False, device="cpu")
+    with torch.no_grad():
+        priors.log_prior_offsets_vsc.fill_(0.5)
+    totals_rrra = PosteriorModelPriors.initialize_snv_context_totals_rrra()
+    priors.update_priors_m_step(torch.ones(len(Variation), len(Call)), totals_rrra, totals_rrra, 10)
+    assert torch.all(priors.log_prior_offsets_vsc == 0.5)

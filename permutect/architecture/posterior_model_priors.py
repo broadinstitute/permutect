@@ -17,6 +17,7 @@ from permutect.misc_utils import resolve_device
 from permutect.slippage.slippage_model import SlippageModel
 from permutect.slippage.slippage_model import StrAnnotations
 from permutect.slippage.slippage_model import str_indels_b
+from permutect.utils.allele_utils import MAX_NUM_BASES_FOR_ENCODING
 from permutect.utils.array_utils import add_at_index
 from permutect.utils.array_utils import index_tensor
 from permutect.utils.enums import Call
@@ -32,6 +33,20 @@ OVERALL_RATE_PRIOR_BETA = 1e6
 # so a germline STR allele is often missing from the population resource, or rarer there than in the sample's ancestry.
 # In SEQC2 tumor-only calls, the germline model's lower prior had let slippage, or nothing, explain germline STR indels.
 LOG_MIN_STR_INDEL_ALLELE_FREQUENCY = math.log(1e-3)
+# The somatic, artifact and normal artifact priors are learned separately for the variants more frequent than this in the
+# population and for the rest.  Artifacts, eg of mapping, are concentrated at common germline sites, so that a prior
+# learned from both strata would be too high for an artifact at a rare site, where somatic variants are.
+LOG_COMMON_POPULATION_ALLELE_FREQUENCY = math.log(1e-4)
+# They are likewise learned separately for indels of different lengths, in bases inserted or deleted, the ranges having
+# these lower bounds besides 1, a variant type of its own: 2-5, 6-9 and 10 or more bases.  Artifacts are mostly short
+# indels, while somatic indels can be long, eg the microhomology-mediated deletions of homologous-recombination-deficient
+# tumors.  In the SEQC2 exomes these got the short indels' artifact prior and were called ARTIFACT.  Datasets keep only
+# the first MAX_NUM_BASES_FOR_ENCODING bases of each allele, so longer indels all count as that many bases less one.
+PRIOR_STRATA_INDEL_LENGTHS = (6, 10)
+assert max(PRIOR_STRATA_INDEL_LENGTHS) < MAX_NUM_BASES_FOR_ENCODING
+NUM_INDEL_LENGTH_STRATA = len(PRIOR_STRATA_INDEL_LENGTHS) + 1
+NUM_PRIOR_STRATA = 2 * NUM_INDEL_LENGTH_STRATA
+STRATIFIED_CALLS = (Call.SOMATIC, Call.ARTIFACT, Call.NORMAL_ARTIFACT)
 
 
 def get_ref_contexts_and_alt_bases(batch: Batch) -> tuple[Tensor, Tensor, Tensor, Tensor]:
@@ -56,6 +71,51 @@ def str_annotations(batch: Batch) -> StrAnnotations:
     """the variants' types, the STR annotations that filter_variants sets, contigs and positions"""
     fields = (Data.REPEAT_UNIT_LENGTH, Data.REPEAT_LENGTH, Data.REPEAT_COUNT_CHANGE, Data.CONTIG, Data.POSITION)
     return StrAnnotations(batch.get(Data.VARIANT_TYPE), *(batch.get(field) for field in fields))
+
+
+def allele_lengths_b(base5_alleles_b: Tensor) -> Tensor:
+    """
+    the numbers of bases of alleles encoded by bases_as_base5_int, whose digits are 1 to 4, so that an allele of n bases
+    is at least 5^(n - 1) and less than 5^n
+    """
+    powers_n = 5 ** torch.arange(MAX_NUM_BASES_FOR_ENCODING, device=base5_alleles_b.device)
+    return torch.sum(base5_alleles_b.long()[:, None] >= powers_n, dim=-1)
+
+
+def prior_strata_b(batch: Batch) -> Tensor:
+    """
+    each variant's stratum of the priors: 1 if it is common in the population, otherwise 0, plus twice the index of its
+    range of PRIOR_STRATA_INDEL_LENGTHS, 0 for indels shorter than all of them and for substitutions
+    """
+    strata_b = (batch.get(Data.LOG_ALLELE_FREQUENCY) > LOG_COMMON_POPULATION_ALLELE_FREQUENCY).long()
+    ref_lengths_b, alt_lengths_b = (
+        allele_lengths_b(batch.get(field)) for field in (Data.REF_ALLELE_AS_BASE_5, Data.ALT_ALLELE_AS_BASE_5)
+    )
+    indel_lengths_b = torch.abs(ref_lengths_b - alt_lengths_b).to(strata_b.device)
+    for length in PRIOR_STRATA_INDEL_LENGTHS:
+        strata_b = strata_b + 2 * (indel_lengths_b >= length).long()
+    return strata_b
+
+
+def stratum_log_prior_offsets_vsc(
+    posterior_totals_vc: Tensor, posterior_totals_vsc: Tensor, counts_vs: Tensor, overall_total: float
+) -> Tensor:
+    """
+    The offsets of the log priors of each variant type 'v' in each stratum 's' of prior_strata_b, for each call 'c', from
+    the posterior totals of the E step overall and in each stratum, and each stratum's number of variants.  Each stratum
+    of a variant type gets the share of its sites, ignored ones included, that it has of its variants, and the offset of
+    each of the STRATIFIED_CALLS is the log of its rate in the stratum minus the log of its rate overall, as the M step
+    learns them.  Strata with the same mix of calls get no offsets.  Rates are of at least 0.001 variants.
+    """
+    totals_vsc = torch.clamp(posterior_totals_vsc, min=1e-3)
+    totals_v1c = torch.clamp(posterior_totals_vc, min=1e-3)[:, None, :]
+    shares_vs = overall_total * counts_vs / torch.clamp(counts_vs.sum(dim=1, keepdim=True), min=1)
+    offsets_vsc = torch.log(totals_vsc / (totals_vsc + shares_vs[:, :, None])) - torch.log(
+        totals_v1c / (totals_v1c + overall_total)
+    )
+    stratified_c = torch.zeros(len(Call), dtype=torch.bool, device=offsets_vsc.device)
+    stratified_c[list(STRATIFIED_CALLS)] = True
+    return torch.where((counts_vs[:, :, None] > 0) & stratified_c, offsets_vsc, 0)
 
 
 def convert_rrra_tensor_to_sc(input_rrra: torch.Tensor) -> torch.Tensor:
@@ -146,6 +206,8 @@ class PosteriorModelPriors(nn.Module):
     learn_read_orientation_model learns, so its stored value is also zero and is replaced in log_priors_bc.
     The slippage prior is zero for the same reason as the sequencing error prior: slippage can always happen in a long
     enough STR.  It is IMPOSSIBLE_LOG_PROB for a variant that can't be slippage.
+    The somatic, artifact and normal artifact priors of each variant type also have offsets in each stratum of
+    prior_strata_b, of common and rare variants and of indel lengths, which the M step learns.
     """
 
     def __init__(
@@ -177,6 +239,11 @@ class PosteriorModelPriors(nn.Module):
         # context and substitution dependent (the 3 r's stand for ref context, the 'a' is for alt base)
         # we have 5 values just in case there is a D in the ref context (an indel next to a SNV, perhaps)
         self.somatic_snv_log_priors_rrra = Parameter(variant_log_prior * torch.ones((5, 5, 5, 5), device=self._device))
+
+        # the offsets of the log priors of each variant type in each stratum of prior_strata_b, zero until the M step
+        self.log_prior_offsets_vsc = Buffer(
+            torch.zeros((len(Variation), NUM_PRIOR_STRATA, len(Call)), device=self._device)
+        )
 
         # a buffer so that it moves with the module; not persistent because it is a constant
         self.NONTRIVIAL_CONTEXTS_rrra = Buffer(torch.ones((5, 5, 5, 5), device=self._device), persistent=False)
@@ -241,6 +308,7 @@ class PosteriorModelPriors(nn.Module):
             log_priors_bc[:, Call.SOMATIC] = torch.where(
                 is_snv_b, self.somatic_snv_log_priors(batch), log_priors_bc[:, Call.SOMATIC]
             )
+        log_priors_bc = log_priors_bc + self.log_prior_offsets_vsc[variant_types_b, prior_strata_b(batch)]
         return torch.nn.functional.log_softmax(log_priors_bc, dim=-1)
 
     def update_priors_m_step(
@@ -249,7 +317,13 @@ class PosteriorModelPriors(nn.Module):
         somatic_snv_totals_rrra,
         snv_context_totals_rrra,
         ignored_to_non_ignored_ratio,
+        posterior_totals_vsc: Tensor = None,
+        counts_vs: Tensor = None,
     ):
+        """
+        :param posterior_totals_vsc, counts_vs: the E step's posterior totals and numbers of variants in each stratum of
+            prior_strata_b of each variant type, for the strata's offsets, which are left as they are without them
+        """
         # update the priors in an EM-style M step.  We'll need the counts of each call type vs variant type
         # We need to correct for all the sites that didn't enter the training data, sites with neither somatic variants
         # nor artifacts.  For example, suppose our entire test dataset in a million-base genome consists of a single
@@ -271,6 +345,10 @@ class PosteriorModelPriors(nn.Module):
             self.log_priors_vc[:, Call.GERMLINE] = constants.IMPOSSIBLE_LOG_PROB if self.no_germline_mode else 0
             self.log_priors_vc[:, Call.CONTAMINATION] = 0
             self.log_priors_vc[:, Call.SLIPPAGE] = 0
+            if posterior_totals_vsc is not None:
+                self.log_prior_offsets_vsc.copy_(
+                    stratum_log_prior_offsets_vsc(posterior_totals_vc, posterior_totals_vsc, counts_vs, overall_total)
+                )
 
         if self.use_context_dependent_snv_priors:
             # indices 's' for the 4x3=12 substitutions, A->C = 0, A->G = 1. . .T->G = 11, and 'c' for the 4x4=16 pairs
