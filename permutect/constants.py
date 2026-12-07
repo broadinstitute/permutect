@@ -43,6 +43,9 @@ SPECTRUM_LEARNING_RATE_NAME = "spectrum_learning_rate"
 SPECTRUM_BATCH_SIZE_NAME = "spectrum_batch_size"
 NUM_SPECTRUM_WARMUP_STEPS_NAME = "num_spectrum_warmup_steps"
 SPECTRUM_CONVERGENCE_THRESHOLD_NAME = "spectrum_convergence_threshold"
+GERMLINE_HET_LOGIT_REFERENCE_NAME = "germline_het_logit_reference"
+MIN_GERMLINE_HETS_NAME = "min_germline_hets"
+MIN_GERMLINE_HET_LOGIT_SHIFT_NAME = "min_germline_het_logit_shift"
 
 # miscellaneous
 DATASET_EDIT_TYPE_NAME = "dataset_edit"

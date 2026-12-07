@@ -3,6 +3,7 @@ import math
 import torch
 from matplotlib import pyplot as plt
 from torch import Tensor
+from torch.nn.parameter import Buffer
 from torch.utils.tensorboard import SummaryWriter
 from tqdm.autonotebook import tqdm
 from tqdm.autonotebook import trange
@@ -41,6 +42,26 @@ DEFAULT_NUM_SPECTRUM_WARMUP_STEPS = 300
 DEFAULT_SPECTRUM_CONVERGENCE_THRESHOLD = 1e-4
 # the L-BFGS iterations on the spectra in each EM iteration, a generalized EM's partial maximization
 LBFGS_ITERATIONS_PER_EM_ITERATION = 5
+
+# The germline het calibration of the artifact logits, which the posteriors take as log likelihood ratios of ARTIFACT to
+# SOMATIC.  How much more artifact-like the artifact model finds a sample's real variants than its training data's
+# depends on the sample, eg about 2 nats in FFPE and some other SEQC2 samples, and the EM can't learn such a shift, which
+# is the same as a higher artifact prior.  Germline hets, which are never artifacts, measure it: the shift is their
+# median logit minus that of germline hets for a calibrated model.  Germline hets are variants at least this common in
+# the population...
+GERMLINE_HET_LOG_MIN_POPULATION_ALLELE_FREQUENCY = math.log(0.01)
+# ...with tumor allele fractions strictly between these...
+GERMLINE_HET_ALLELE_FRACTION_RANGE = (0.3, 0.7)
+# ...and germline posteriors above this, since common sites at those allele fractions have many artifacts too
+GERMLINE_HET_MIN_GERMLINE_POSTERIOR = 0.9
+DEFAULT_GERMLINE_HET_LOGIT_REFERENCE = -2.5
+DEFAULT_MIN_GERMLINE_HETS = 100
+# shifts below this are raised to it.  By default the hets only lower the logits: raising them where the hets' median is
+# below the reference, as in exomes, whose hets are deep, called more real variants artifacts.
+DEFAULT_MIN_GERMLINE_HET_LOGIT_SHIFT = 0.0
+# the median comes from a histogram of the hets' logits, which stays on the device
+LOGIT_HISTOGRAM_RANGE = (-30.0, 30.0)
+LOGIT_HISTOGRAM_BINS = 6000
 
 
 def best_error_probability_threshold(error_probs, recall_weight: float = 1.0) -> float:
@@ -150,6 +171,8 @@ class PosteriorModel(torch.nn.Module):
             self._device,
             slippage_model,
         )
+        # subtracted from the finite artifact logits of each variant type: the germline het calibration
+        self.artifact_logit_shifts_v = Buffer(torch.zeros(len(Variation), device=self._device))
 
         self.to(device=self._device, dtype=self._dtype)
 
@@ -199,7 +222,8 @@ class PosteriorModel(torch.nn.Module):
         # can only be an artifact or a normal artifact.  Since both get the same logit, any finite value works for them.
         artifact_logits_b = batch.get(Data.CACHED_ARTIFACT_LOGIT)
         known_artifacts_b = torch.isposinf(artifact_logits_b)
-        artifact_logits_b = torch.where(known_artifacts_b, 0, artifact_logits_b)
+        shifts_b = self.artifact_logit_shifts_v[batch.get(Data.VARIANT_TYPE).long()]
+        artifact_logits_b = torch.where(known_artifacts_b, 0, artifact_logits_b - shifts_b)
         log_posteriors_bc[:, Call.ARTIFACT] += artifact_logits_b
         log_posteriors_bc[:, Call.NORMAL_ARTIFACT] += artifact_logits_b
         # slippage, like any sequencing error, gets no artifact logit: its reads look like a non-artifact's
@@ -210,20 +234,112 @@ class PosteriorModel(torch.nn.Module):
                 known_artifacts_b, constants.IMPOSSIBLE_LOG_PROB, log_posteriors_bc[:, call]
             )
 
-        # TODO: HACK / EXPERIMENT: make it impossible to call an artifact when the artifact logits are negative
-        log_posteriors_bc[:, Call.ARTIFACT] = torch.where(
-            batch.get(Data.CACHED_ARTIFACT_LOGIT) < 0,
-            constants.IMPOSSIBLE_LOG_PROB,
-            log_posteriors_bc[:, Call.ARTIFACT],
-        )
-        # TODO: END OF HACK / EXPERIMENT
-
         return log_priors_bc, spectra_log_lks_bc, normal_log_lks_bc, log_posteriors_bc
 
     def log_relative_posteriors_bc(self, batch: Batch) -> Tensor:
         return self.log_posterior_and_ingredients(batch)[-1]
 
     def learn_priors_and_spectra(
+        self,
+        posterior_loader,
+        num_iterations,
+        ignored_to_non_ignored_ratio: float,
+        summary_writer: SummaryWriter = None,
+        learning_rate: float = DEFAULT_SPECTRUM_LEARNING_RATE,
+        num_warmup_steps: int = DEFAULT_NUM_SPECTRUM_WARMUP_STEPS,
+        convergence_threshold: float = DEFAULT_SPECTRUM_CONVERGENCE_THRESHOLD,
+        full_pass_loader=None,
+        germline_het_logit_reference: float = DEFAULT_GERMLINE_HET_LOGIT_REFERENCE,
+        min_germline_hets: int = DEFAULT_MIN_GERMLINE_HETS,
+        min_germline_het_logit_shift: float = DEFAULT_MIN_GERMLINE_HET_LOGIT_SHIFT,
+    ) -> tuple[int, bool]:
+        """
+        Fit the spectra and priors (fit_priors_and_spectra, whose arguments these are) with unshifted artifact logits,
+        then calibrate the logits with the germline hets (germline_het_logit_shifts_v) and, if that shifts any, fit
+        again from there with the shifted logits.
+
+        :return: the number of EM iterations of the last fit and whether it converged
+        """
+        with torch.no_grad():
+            self.artifact_logit_shifts_v.zero_()
+        fit_args = (posterior_loader, num_iterations, ignored_to_non_ignored_ratio, summary_writer, learning_rate)
+        fit_kwargs = dict(
+            num_warmup_steps=num_warmup_steps,
+            convergence_threshold=convergence_threshold,
+            full_pass_loader=full_pass_loader,
+        )
+        result = self.fit_priors_and_spectra(*fit_args, **fit_kwargs)
+
+        shifts_v, num_hets_g = self.germline_het_logit_shifts_v(
+            posterior_loader if full_pass_loader is None else full_pass_loader,
+            germline_het_logit_reference,
+            min_germline_hets,
+            min_germline_het_logit_shift,
+        )
+        snv_shift, other_shift = shifts_v[Variation.SNV].item(), shifts_v[Variation.INSERTION].item()
+        print(
+            f"Germline het calibration: artifact logits of SNVs shifted by {snv_shift:+.2f} ({num_hets_g[0]} hets), of "
+            f"other variants by {other_shift:+.2f} ({num_hets_g[1]} hets)"
+        )
+        if summary_writer is not None:
+            summary_writer.add_scalar("germline het artifact logit shift, SNVs", snv_shift)
+            summary_writer.add_scalar("germline het artifact logit shift, other variants", other_shift)
+        if snv_shift != 0 or other_shift != 0:
+            with torch.no_grad():
+                self.artifact_logit_shifts_v.copy_(shifts_v)
+            result = self.fit_priors_and_spectra(*fit_args, **fit_kwargs)
+        return result
+
+    @torch.no_grad()
+    def germline_het_logit_shifts_v(
+        self, loader, reference: float, min_hets: int, min_shift: float = DEFAULT_MIN_GERMLINE_HET_LOGIT_SHIFT
+    ) -> tuple[Tensor, list[int]]:
+        """
+        The germline het calibration of the artifact logits, given the current posteriors: the shift of the logits of
+        SNVs, and of all other variant types, is the median logit of their germline hets minus the reference median, at
+        least min_shift, or 0 with fewer than min_hets hets.  Germline hets are variants that the posteriors find
+        germline and that are common in the population, with tumor allele fractions near 1/2 (GERMLINE_HET_*).
+
+        :return: the shift of each variant type, and the numbers of SNV and other hets
+        """
+        low, high = LOGIT_HISTOGRAM_RANGE
+        bin_width = (high - low) / LOGIT_HISTOGRAM_BINS
+        min_fraction, max_fraction = GERMLINE_HET_ALLELE_FRACTION_RANGE
+        # histograms of the logits of SNV hets (row 0) and other hets (row 1)
+        histograms_gl = torch.zeros((2, LOGIT_HISTOGRAM_BINS), device=self._device)
+        for batch in batches_on_device(loader, device=self._device):
+            logits_b = batch.get(Data.CACHED_ARTIFACT_LOGIT)
+            finite_b = torch.isfinite(logits_b)
+            allele_fractions_b = batch.get(Data.ORIGINAL_ALT_COUNT) / torch.clamp(batch.get(Data.ORIGINAL_DEPTH), min=1)
+            germline_b = self.posterior_probabilities_bc(batch)[:, Call.GERMLINE]
+            hets_b = (
+                finite_b
+                & (batch.get(Data.LOG_ALLELE_FREQUENCY) > GERMLINE_HET_LOG_MIN_POPULATION_ALLELE_FREQUENCY)
+                & (allele_fractions_b > min_fraction)
+                & (allele_fractions_b < max_fraction)
+                & (germline_b > GERMLINE_HET_MIN_GERMLINE_POSTERIOR)
+            )
+            bins_b = torch.clamp(
+                ((torch.where(finite_b, logits_b, 0) - low) / bin_width).long(), 0, LOGIT_HISTOGRAM_BINS - 1
+            )
+            groups_b = (batch.get(Data.VARIANT_TYPE) != Variation.SNV).long()
+            histograms_gl.view(-1).index_add_(
+                dim=0, index=groups_b * LOGIT_HISTOGRAM_BINS + bins_b, source=hets_b.to(histograms_gl.dtype)
+            )
+
+        cumulative_gl = torch.cumsum(histograms_gl, dim=1).cpu()
+        num_hets_g = [round(cumulative_l[-1].item()) for cumulative_l in cumulative_gl]
+        shifts_g = []
+        for cumulative_l, num_hets in zip(cumulative_gl, num_hets_g):
+            if num_hets < max(min_hets, 1):
+                shifts_g.append(0.0)
+            else:
+                median_bin = torch.searchsorted(cumulative_l, num_hets / 2).item()
+                shifts_g.append(max(low + (median_bin + 0.5) * bin_width - reference, min_shift))
+        shifts_v = torch.tensor([shifts_g[0] if v == Variation.SNV else shifts_g[1] for v in Variation])
+        return shifts_v.to(device=self._device, dtype=self.artifact_logit_shifts_v.dtype), num_hets_g
+
+    def fit_priors_and_spectra(
         self,
         posterior_loader,
         num_iterations,

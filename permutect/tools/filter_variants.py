@@ -11,6 +11,9 @@ from permutect import constants
 from permutect.architecture.artifact_model import ArtifactModel
 from permutect.architecture.artifact_model import load_model
 from permutect.architecture.feature_clustering import component_name
+from permutect.architecture.posterior_model import DEFAULT_GERMLINE_HET_LOGIT_REFERENCE
+from permutect.architecture.posterior_model import DEFAULT_MIN_GERMLINE_HET_LOGIT_SHIFT
+from permutect.architecture.posterior_model import DEFAULT_MIN_GERMLINE_HETS
 from permutect.architecture.posterior_model import DEFAULT_NUM_SPECTRUM_WARMUP_STEPS
 from permutect.architecture.posterior_model import DEFAULT_SPECTRUM_CONVERGENCE_THRESHOLD
 from permutect.architecture.posterior_model import DEFAULT_SPECTRUM_LEARNING_RATE
@@ -136,6 +139,26 @@ def parse_arguments(argv=None):
         default=DEFAULT_SPECTRUM_CONVERGENCE_THRESHOLD,
         help="fitting allele fraction spectra and priors stops when an EM iteration changes the mean log evidence per "
         "variant by less than this",
+    )
+    parser.add_argument(
+        "--" + constants.GERMLINE_HET_LOGIT_REFERENCE_NAME,
+        type=float,
+        default=DEFAULT_GERMLINE_HET_LOGIT_REFERENCE,
+        help="the median artifact logit of germline hets for a calibrated artifact model.  After fitting the allele "
+        "fraction spectra and priors, the artifact logits of SNVs, and of other variants, are shifted by the median logit "
+        "of their germline hets minus this, and the spectra and priors are fit again",
+    )
+    parser.add_argument(
+        "--" + constants.MIN_GERMLINE_HETS_NAME,
+        type=int,
+        default=DEFAULT_MIN_GERMLINE_HETS,
+        help="the fewest germline hets of SNVs, or of other variants, that shift their artifact logits",
+    )
+    parser.add_argument(
+        "--" + constants.MIN_GERMLINE_HET_LOGIT_SHIFT_NAME,
+        type=float,
+        default=DEFAULT_MIN_GERMLINE_HET_LOGIT_SHIFT,
+        help="the least shift of the artifact logits by germline hets.  The default, 0, lets the hets only lower the logits",
     )
     parser.add_argument(
         "--" + constants.SPECTRUM_BATCH_SIZE_NAME,
@@ -265,6 +288,9 @@ def main_without_parsing(args):
         spectrum_batch_size=getattr(args, constants.SPECTRUM_BATCH_SIZE_NAME),
         num_spectrum_warmup_steps=getattr(args, constants.NUM_SPECTRUM_WARMUP_STEPS_NAME),
         spectrum_convergence_threshold=getattr(args, constants.SPECTRUM_CONVERGENCE_THRESHOLD_NAME),
+        germline_het_logit_reference=getattr(args, constants.GERMLINE_HET_LOGIT_REFERENCE_NAME),
+        min_germline_hets=getattr(args, constants.MIN_GERMLINE_HETS_NAME),
+        min_germline_het_logit_shift=getattr(args, constants.MIN_GERMLINE_HET_LOGIT_SHIFT_NAME),
         tensorboard_dir=getattr(args, constants.TENSORBOARD_DIR_NAME),
         genomic_span=getattr(args, constants.GENOMIC_SPAN_NAME),
         germline_mode=getattr(args, constants.GERMLINE_MODE_NAME),
@@ -305,6 +331,9 @@ def make_filtered_vcf(
     spectrum_batch_size: int = None,
     num_spectrum_warmup_steps: int = DEFAULT_NUM_SPECTRUM_WARMUP_STEPS,
     spectrum_convergence_threshold: float = DEFAULT_SPECTRUM_CONVERGENCE_THRESHOLD,
+    germline_het_logit_reference: float = DEFAULT_GERMLINE_HET_LOGIT_REFERENCE,
+    min_germline_hets: int = DEFAULT_MIN_GERMLINE_HETS,
+    min_germline_het_logit_shift: float = DEFAULT_MIN_GERMLINE_HET_LOGIT_SHIFT,
 ):
     """
     :param num_processes: the number of processes that read and normalize chunks of the plain text test dataset at once
@@ -313,6 +342,9 @@ def make_filtered_vcf(
     :param num_spectrum_iterations, spectrum_learning_rate, num_spectrum_warmup_steps, spectrum_convergence_threshold:
         the maximum number of EM iterations, the warm start's learning rate and minimum number of steps, and the
         convergence threshold of PosteriorModel.learn_priors_and_spectra
+    :param germline_het_logit_reference, min_germline_hets, min_germline_het_logit_shift: the reference median logit of
+        germline hets, the fewest hets that shift the artifact logits, and the least shift, in
+        PosteriorModel.learn_priors_and_spectra
     """
     # the same random choices in every run, such as the order of the data in fitting the spectra
     seed_random_number_generators()
@@ -392,6 +424,9 @@ def make_filtered_vcf(
         num_warmup_steps=num_spectrum_warmup_steps,
         convergence_threshold=spectrum_convergence_threshold,
         full_pass_loader=posterior_batches.in_order(FULL_PASS_BATCH_SIZE),
+        germline_het_logit_reference=germline_het_logit_reference,
+        min_germline_hets=min_germline_hets,
+        min_germline_het_logit_shift=min_germline_het_logit_shift,
     )
 
     print("Calculating optimal logit threshold")

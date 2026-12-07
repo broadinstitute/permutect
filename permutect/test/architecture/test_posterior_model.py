@@ -48,8 +48,8 @@ def make_posterior_model(device) -> PosteriorModel:
 
 
 def test_impossible_calls_use_the_shared_impossible_log_prob(monkeypatch):
-    # no-germline mode, known artifacts, negative artifact logits and normal artifacts without normal alt reads all rule
-    # out calls with constants.IMPOSSIBLE_LOG_PROB, so that changing it changes every one of them
+    # no-germline mode, known artifacts and normal artifacts without normal alt reads all rule out calls with
+    # constants.IMPOSSIBLE_LOG_PROB, so that changing it changes every one of them
     impossible = -5000.0
     monkeypatch.setattr(constants, "IMPOSSIBLE_LOG_PROB", impossible)
     model = PosteriorModel(variant_log_prior=-10, artifact_log_prior=-10, no_germline_mode=True, device="cpu")
@@ -62,9 +62,6 @@ def test_impossible_calls_use_the_shared_impossible_log_prob(monkeypatch):
     assert normal_log_lks_bc[0, Call.NORMAL_ARTIFACT].item() == impossible
     for call in set(Call) - {Call.ARTIFACT, Call.NORMAL_ARTIFACT}:
         assert log_posteriors_bc[0, call].item() == impossible
-
-    negative_artifact_logit = make_batch([0.01], values | {Data.CACHED_ARTIFACT_LOGIT: -1})
-    assert model.log_relative_posteriors_bc(negative_artifact_logit)[0, Call.ARTIFACT].item() == impossible
 
     model.priors.disable_context_dependent_snv_priors()
     totals_rrra = PosteriorModelPriors.initialize_snv_context_totals_rrra()
@@ -594,3 +591,85 @@ def test_learned_posteriors_copy_no_python_values_to_the_device(monkeypatch):
     with permutect_device_tensors(monkeypatch) as devices:
         model.log_relative_posteriors_bc(batch)
     assert devices == []
+
+
+def test_a_negative_artifact_logit_leaves_an_artifact_possible():
+    # the artifact logit is a log likelihood ratio: a negative one makes an artifact less likely, not impossible
+    model = make_posterior_model("cpu")
+    log_posteriors_bc = model.log_relative_posteriors_bc(
+        make_batch([1e-6], PLAUSIBLE_VALUES | {Data.CACHED_ARTIFACT_LOGIT: -1})
+    )
+    without_logit_bc = model.log_relative_posteriors_bc(make_batch([1e-6], PLAUSIBLE_VALUES))
+    difference = log_posteriors_bc[0, Call.ARTIFACT] - without_logit_bc[0, Call.ARTIFACT]
+    assert difference.item() == pytest.approx(-1, abs=1e-5)
+
+
+def test_artifact_logit_shifts_apply_to_finite_logits_of_their_variant_type():
+    model = make_posterior_model("cpu")
+    batch = make_batch(
+        [1e-6] * 3,
+        PLAUSIBLE_VALUES | {Data.CACHED_ARTIFACT_LOGIT: 1.0},
+    )
+    batch.int_tensor[:, Data.VARIANT_TYPE.idx] = torch.tensor([Variation.SNV, Variation.INSERTION, Variation.SNV])
+    batch.float_tensor[2, Data.CACHED_ARTIFACT_LOGIT.idx] = math.inf
+    before_bc = model.log_relative_posteriors_bc(batch)
+    with torch.no_grad():
+        model.artifact_logit_shifts_v[Variation.SNV] = 2.0
+    after_bc = model.log_relative_posteriors_bc(batch)
+    for call in (Call.ARTIFACT, Call.NORMAL_ARTIFACT):
+        assert (after_bc[0, call] - before_bc[0, call]).item() == pytest.approx(-2, abs=1e-5)
+        assert after_bc[1, call].item() == pytest.approx(before_bc[1, call].item(), abs=1e-5)
+        # a known artifact's infinite logit doesn't move
+        assert after_bc[2, call].item() == pytest.approx(before_bc[2, call].item(), abs=1e-5)
+
+
+def germline_het_batch(logits, variant_type=Variation.SNV, alt_count=15, allele_frequency=0.3) -> Batch:
+    """tumor-only variants at depth 30, common in the population, that the posteriors find germline at 15 alt reads"""
+    values = {
+        Data.ORIGINAL_DEPTH: 30,
+        Data.ORIGINAL_ALT_COUNT: alt_count,
+        Data.MAF: 0.5,
+        Data.SEQ_ERROR_LOG_LK: -50,
+        Data.VARIANT_TYPE: variant_type,
+    }
+    batch = make_batch([allele_frequency] * len(logits), values)
+    batch.float_tensor[:, Data.CACHED_ARTIFACT_LOGIT.idx] = torch.tensor(logits, dtype=torch.float32)
+    return batch
+
+
+def test_germline_het_logit_shifts_are_the_hets_median_minus_the_reference():
+    model = make_posterior_model("cpu")
+    hets = germline_het_batch([-1.0, 0.0, 1.0, 2.0, 3.0])
+    assert torch.all(model.posterior_probabilities_bc(hets)[:, Call.GERMLINE] > 0.9)
+    # not hets: a low allele fraction, a rare variant, a known artifact, and too few indel hets
+    loader = [
+        hets,
+        germline_het_batch([10.0] * 5, alt_count=3),
+        germline_het_batch([10.0] * 5, allele_frequency=1e-6),
+        germline_het_batch([math.inf] * 5),
+        germline_het_batch([5.0] * 2, variant_type=Variation.DELETION),
+    ]
+    shifts_v, num_hets_g = model.germline_het_logit_shifts_v(loader, reference=-2.5, min_hets=3)
+    assert num_hets_g == [5, 2]
+    for variant_type in Variation:
+        expected = 1.0 + 2.5 if variant_type == Variation.SNV else 0.0
+        assert shifts_v[variant_type].item() == pytest.approx(expected, abs=0.01)
+
+    # a floor on the shift
+    shifts_v, _ = model.germline_het_logit_shifts_v(loader, reference=2.0, min_hets=3, min_shift=0)
+    assert shifts_v[Variation.SNV].item() == 0
+
+
+def test_learning_fits_again_only_if_the_germline_hets_shift_the_logits(monkeypatch):
+    def num_fits(loader, min_hets) -> int:
+        model = make_posterior_model("cpu")
+        fits = []
+        fit = model.fit_priors_and_spectra
+        monkeypatch.setattr(model, "fit_priors_and_spectra", lambda *a, **k: fits.append(1) or fit(*a, **k))
+        model.learn_priors_and_spectra(loader, 2, 10, num_warmup_steps=1, min_germline_hets=min_hets)
+        return len(fits), model.artifact_logit_shifts_v[Variation.SNV].item()
+
+    loader = [germline_het_batch([0.0, 0.0, 1.0])]
+    assert num_fits(loader, min_hets=1)[0] == 2
+    assert num_fits(loader, min_hets=1)[1] != 0
+    assert num_fits(loader, min_hets=100) == (1, 0.0)
