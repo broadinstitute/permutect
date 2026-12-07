@@ -177,3 +177,23 @@ def test_the_m_step_puts_the_context_dependent_rates_in_the_snv_priors():
     sites_sc = convert_rrra_tensor_to_sc(snvs_rrra) + 1000 * totals_vc.sum().item() / 64
     expected_sc = context_dependent_snv_log_rates_sc(convert_rrra_tensor_to_sc(somatic_rrra), sites_sc)
     torch.testing.assert_close(convert_rrra_tensor_to_sc(priors.somatic_snv_log_priors_rrra), expected_sc.float())
+
+
+def test_the_m_step_learns_snv_priors_per_alt_allele_like_the_context_dependent_somatic_priors():
+    # somatic SNVs spread evenly over the 192 substitutions and contexts, so that every context-dependent somatic SNV
+    # prior is the overall somatic rate per site and alt allele, and the same posterior totals for every call and type
+    priors = PosteriorModelPriors(variant_log_prior=-10, artifact_log_prior=-10, no_germline_mode=False, device="cpu")
+    totals_vc = torch.zeros(len(Variation), len(Call))
+    totals_vc[:, [Call.SOMATIC, Call.ARTIFACT, Call.NORMAL_ARTIFACT]] = 19200.0
+    somatic_rrra = 100 * priors.NONTRIVIAL_CONTEXTS_rrra
+    snvs_rrra = 300 * priors.NONTRIVIAL_CONTEXTS_rrra
+    priors.update_priors_m_step(totals_vc, somatic_rrra, snvs_rrra, ignored_to_non_ignored_ratio=1e6)
+
+    somatic_snv_log_priors = priors.somatic_snv_log_priors_rrra[priors.NONTRIVIAL_CONTEXTS_rrra.bool()]
+    for call in (Call.SOMATIC, Call.ARTIFACT, Call.NORMAL_ARTIFACT):
+        snv_log_prior = priors.log_priors_vc[Variation.SNV, call].item()
+        expected = torch.full_like(somatic_snv_log_priors, snv_log_prior)
+        torch.testing.assert_close(somatic_snv_log_priors, expected, rtol=0, atol=1e-3)
+        # an indel has one alt allele per site
+        indel_log_prior = priors.log_priors_vc[Variation.INSERTION, call].item()
+        assert indel_log_prior - snv_log_prior == pytest.approx(math.log(3), abs=1e-5)
