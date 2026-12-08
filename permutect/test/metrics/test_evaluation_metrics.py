@@ -231,10 +231,12 @@ class FakeArtifactModel:
     def __init__(self, device=torch.device("cpu")):
         self._device = device
         self.batch_devices = set()
+        self.num_batches = 0
         self.feature_clustering = FeatureClustering(feature_dimension=4, num_artifact_clusters=2)
 
     def calculate_features(self, batch):
         self.batch_devices.add(batch.get_reads_re().device)
+        self.num_batches += 1
         ref_counts_b, alt_counts_b = batch.get(Data.REF_COUNT), batch.get(Data.ALT_COUNT)
         ref_bre = RaggedSets(torch.randn(int(ref_counts_b.sum()), 4), ref_counts_b)
         alt_bre = RaggedSets(torch.randn(int(alt_counts_b.sum()), 4), alt_counts_b)
@@ -254,6 +256,13 @@ def test_training_projections_use_the_same_metadata_as_filter_variants():
         labels, correctness = {row[0] for row in data_rows}, {row[1] for row in data_rows}
         assert labels == {label.name for label in Label}, tag
         assert correctness == {EmbeddingMetrics.UNKNOWN}, tag
+
+
+def test_embeddings_stop_at_the_batch_that_reaches_the_most_data():
+    model = FakeArtifactModel()
+    batches = [Batch([make_datum(label, source=0) for label in Label for _ in range(5)]) for _ in range(4)]
+    record_embeddings(model, batches, EmbeddingRecorder(), max_data=20)
+    assert model.num_batches == 2  # of 15 data each
 
 
 TWIN_LABELS = ("model artifact", "model variant", "model unlabeled")

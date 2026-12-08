@@ -364,16 +364,28 @@ def simulate_alt_means(
     return simulated_means_be, [component_name(component) for component in components_b.tolist()]
 
 
+# the most training data whose embeddings are recorded after training: enough for the projections' samples of up to
+# NUM_DATA_FOR_TENSORBOARD_PROJECTION data per group and for the clustering fit, without a pass over the whole shard,
+# which took 6 of 62 minutes of a 4-GPU training
+MAX_DATA_FOR_EMBEDDINGS = 200_000
+
+
 # after training for visualizing clustering etc of base model embeddings
 @torch.no_grad()
-def record_embeddings(model: ArtifactModel, loader, summary_writer: SummaryWriter):
+def record_embeddings(
+    model: ArtifactModel, loader, summary_writer: SummaryWriter, max_data: int = MAX_DATA_FOR_EMBEDDINGS
+):
+    """
+    record the embeddings of the loader's batches, in its shuffled order, up to the first that reaches max_data data
+    """
     embedding_metrics = EmbeddingMetrics()
     ref_alt_seq_metrics = EmbeddingMetrics()
     clustering = model.feature_clustering
     clustering_fit_metrics = FeatureClusteringFitMetrics(clustering.num_artifact_clusters)
 
+    num_data = 0
     batch: Batch
-    for batch in tqdm(batches_on_device(loader, device=model._device), mininterval=60, total=len(loader)):
+    for batch in tqdm(batches_on_device(loader, device=model._device), mininterval=60):
         ref_bre, alt_bre, ref_alt_seq_embeddings_be = model.calculate_features(batch)
 
         alt_means_be = alt_bre.means_over_sets().cpu()
@@ -399,6 +411,9 @@ def record_embeddings(model: ArtifactModel, loader, summary_writer: SummaryWrite
             simulated_sources=simulated_sources,
         )
         ref_alt_seq_metrics.record_batch(labels, variant_types, alt_counts, ref_alt_seq_embeddings_be)
+        num_data += batch.size()
+        if num_data >= max_data:
+            break
     embedding_metrics.output_to_summary_writer(summary_writer)
     ref_alt_seq_metrics.output_to_summary_writer(summary_writer, prefix="ref and alt allele context")
     summary_writer.add_figure("feature clustering fit", clustering_fit_metrics.make_figure(clustering))
