@@ -142,6 +142,16 @@ Additionally, the SEQC2 cell line was prepared in FFPE conditions with different
   \label{fig:seqc2-purity}
 \end{figure*}
 
+\subsection*{GIAB HG008}
+[TODO: describe the GIAB HG008 evaluation (Figure~\ref{fig:giab-hg008}).]
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/giab-hg008.pdf}
+  \caption{\textbf{\reporttitle{giab-hg008}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on GIAB's HG008 pair: the pancreatic ductal adenocarcinoma cell line HG008-T with normal duodenal tissue of the same individual, sequenced by two centers (BCM and NYGC; PCR-free whole genomes on NovaSeq 6000).  The truth set is NIST's draft somatic benchmark V0.4, which covers clonal variants only, so real subclonal calls count as false positives.  43\% of its evaluated indels add to or remove from a germline indel in a poly-A/T run.  \reportmissing{giab-hg008}}
+  \label{fig:giab-hg008}
+\end{figure*}
+
 \subsection*{Computational Resources}
 We compared the cost and the memory of each caller's complete Terra workflow, per pair (Figures~\ref{fig:cost} and~\ref{fig:memory}).
 
