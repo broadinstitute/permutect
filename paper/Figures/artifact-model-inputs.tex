@@ -1,0 +1,79 @@
+% The artifact model's bottom layers (Methods, "Artifact Model: bottom layers"): a shared MLP embeds every read, an MLP
+% embeds the info vector, a 1-D CNN embeds the ref and alt haplotypes, and the info and haplotype embeddings are appended
+% to every read's embedding.  TikZ, \input from Permutect.tex; one column wide.
+\begin{tikzpicture}[x=1cm, y=1cm, font=\sffamily\scriptsize,
+    vec/.style={draw=black!55, line width=0.3pt, minimum height=0.2cm, inner sep=0pt},
+    net/.style={draw=black!70, line width=0.4pt, rounded corners=1.5pt, fill=black!4, align=center, inner sep=1.5pt},
+    flow/.style={-{Stealth[length=1.4mm]}, line width=0.4pt, black!70},
+    base/.style={draw=black!45, line width=0.3pt, minimum width=0.23cm, minimum height=0.25cm, inner sep=0pt,
+                 font=\ttfamily\scriptsize}]
+  \definecolor{refc}{HTML}{2A78D6}
+  \definecolor{altc}{HTML}{EB6834}
+  \definecolor{infoc}{HTML}{1BAF7A}
+  \definecolor{hapc}{HTML}{EDA100}
+
+  % ---------------------------------------------------------------- reads: input feature vectors -> shared MLP -> embeddings
+  % rows of ref reads r_1 ... r_N and alt reads a_1 ... a_M
+  \foreach \y/\who/\c in {0/{$\mathbf{r}_1$}/refc, -0.32/{$\mathbf{r}_2$}/refc, -0.96/{$\mathbf{r}_N$}/refc,
+                          -1.44/{$\mathbf{a}_1$}/altc, -2.08/{$\mathbf{a}_M$}/altc} {
+    \node[anchor=east] at (0.55, \y) {\who};
+    \draw[vec, fill=\c!22] (0.6, \y - 0.1) rectangle (2.3, \y + 0.1);
+    \foreach \k in {1, ..., 7} \draw[black!30, line width=0.2pt] (0.6 + 0.2125 * \k, \y - 0.1) -- ++(0, 0.2);
+    \draw[flow] (2.35, \y) -- (2.75, \y);
+    \draw[flow] (3.85, \y) -- (4.25, \y);
+    % the read's embedding, then the info and haplotype embeddings appended to it
+    \draw[vec, fill=\c!75] (4.3, \y - 0.1) rectangle (5.2, \y + 0.1);
+    \draw[vec, fill=infoc!75] (5.2, \y - 0.1) rectangle (5.75, \y + 0.1);
+    \draw[vec, fill=hapc!75] (5.75, \y - 0.1) rectangle (6.15, \y + 0.1);
+  }
+  \foreach \y in {-0.62, -1.74} {
+    \node at (0.35, \y) {$\vdots$};
+    \node at (1.45, \y) {$\vdots$};
+    \node at (4.75, \y) {$\vdots$};
+  }
+  \node[net, minimum width=1.1cm, minimum height=2.45cm] (mlpread) at (3.3, -1.04)
+    {MLP$_\mathrm{read}$\\[1pt]\tiny shared by\\[-1pt]\tiny all reads};
+  % labels of the concatenated reads
+  \node[anchor=west] at (6.2, 0) {$\mathbf{r}_1^{(2)}$};
+  \node[anchor=west] at (6.2, -1.44) {$\mathbf{a}_1^{(2)}$};
+  % what the segments are, above the first row
+  \node[anchor=south, inner sep=1pt] at (4.75, 0.12) {$\mathbf{r}_i^{(1)}$, $\mathbf{a}_i^{(1)}$};
+  \node[anchor=south, inner sep=1pt, black!60] at (1.45, 0.12) {read features};
+
+  % ---------------------------------------------------------------- the variant's info vector -> MLP -> embedding
+  \node[anchor=east] at (0.55, -2.8) {$\mathbf{e}$};
+  \draw[vec, fill=infoc!22] (0.6, -2.9) rectangle (2.3, -2.7);
+  \foreach \k in {1, ..., 7} \draw[black!30, line width=0.2pt] (0.6 + 0.2125 * \k, -2.9) -- ++(0, 0.2);
+  \node[anchor=north, inner sep=1.5pt, black!60] at (1.45, -2.92) {variant (info) features};
+  \node[net, minimum width=1.1cm] (mlpinfo) at (3.3, -2.8) {MLP$_\mathrm{info}$};
+  \draw[flow] (2.35, -2.8) -- (mlpinfo.west);
+  \draw[vec, fill=infoc!75] (5.2, -2.9) rectangle (5.75, -2.7);
+  \draw[flow] (mlpinfo.east) -- (5.15, -2.8);
+  \node[anchor=north, inner sep=1.5pt] at (5.475, -2.9) {$\mathbf{e}^{(1)}$};
+
+  % ---------------------------------------------------------------- the ref and alt haplotypes -> CNN -> embedding
+  % the insertion example of the text: reference ACGTGCA, insertion T -> TT; D is the deletion channel
+  \foreach \b [count=\k from 0] in {A, C, G, T, D, G, C} \node[base] at (0.82 + 0.24 * \k, -3.45) {\b};
+  \foreach \b [count=\k from 0] in {A, C, G, T, T, G, C} \node[base] at (0.82 + 0.24 * \k, -3.75) {\b};
+  % the inserted base, a deletion (D) in the ref haplotype
+  \node[base, fill=hapc!35] at (0.82 + 0.24 * 4, -3.45) {D};
+  \node[base, fill=hapc!35] at (0.82 + 0.24 * 4, -3.75) {T};
+  \node[anchor=east] at (0.68, -3.45) {ref};
+  \node[anchor=east] at (0.68, -3.75) {alt};
+  \node[inner sep=0pt] at (2.5, -3.6) {$\cdots$};
+  \node[anchor=north, inner sep=1.5pt, black!60, align=center] at (1.55, -3.9)
+    {haplotypes $\mathbf{h}$ (21 bases, one-hot)};
+  \node[net, minimum width=1.1cm] (cnn) at (3.3, -3.6) {CNN$_\mathrm{hap}$};
+  \draw[flow] (2.62, -3.6) -- (cnn.west);
+  \draw[vec, fill=hapc!75] (5.75, -3.7) rectangle (6.15, -3.5);
+  \draw[flow] (cnn.east) -- (5.7, -3.6);
+  \node[anchor=north, inner sep=1.5pt] at (5.95, -3.7) {$\mathbf{h}^{(1)}$};
+
+  % ---------------------------------------------------------------- appended to every read
+  \draw[flow, densely dashed] (5.475, -2.65) -- (5.475, -2.23);
+  \draw[flow, densely dashed] (5.95, -3.45) -- (5.95, -2.23);
+  \node[anchor=west, align=left, black!70] at (6.2, -2.65) {appended\\[-1pt]to every\\[-1pt]read};
+  % on to the gated MLP blocks
+  \draw[decorate, decoration={brace, amplitude=3pt}, black!60, line width=0.4pt] (6.85, 0.1) -- (6.85, -2.18);
+  \node[anchor=west, align=left, black!70] at (6.95, -1.04) {to the\\[-1pt]gated\\[-1pt]MLP\\[-1pt]blocks};
+\end{tikzpicture}

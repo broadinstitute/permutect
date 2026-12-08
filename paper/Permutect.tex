@@ -2,6 +2,8 @@
 \usepackage{blindtext}
 \usepackage{epigraph} 
 \usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, decorations.pathreplacing}
 % versions and figure captions from the caller-comparison report, replaced with its figures in Figures/report/ each
 % time the report is regenerated for a Permutect release (by paper_figures.py in the report's folder)
 \input{Figures/report/report-values}
@@ -215,8 +217,8 @@ The artifact model (see Figure \ref{fig:artifact}) starts with the sets of ref a
 
 \begin{figure}[h]
     \centering
-    \includegraphics[width=\columnwidth]{Figures/independent-part.png}
-    \caption{Processing haplotypes context, variant features, and read vectors before gated MLP inter-read attention.}
+    \input{Figures/artifact-model-inputs}
+    \caption{Processing the reads, the variant's info vector, and its haplotypes before the gated MLP blocks.  One MLP embeds every ref read $\mathbf{r}_i$ and alt read $\mathbf{a}_i$, a second MLP embeds the info vector $\mathbf{e}$, and a one-dimensional CNN embeds the one-hot ref and alt haplotypes $\mathbf{h}$ (shown for the insertion example of the text, with D the deletion channel).  The info and haplotype embeddings are appended to every read's embedding, giving the sets $\{\mathbf{r}_i^{(2)}\}$ and $\{\mathbf{a}_i^{(2)}\}$ that the gated MLP blocks take as input.}
     \label{fig:before_sets}
 \end{figure}
 
