@@ -99,12 +99,12 @@ Our simulated data includes the popular DREAM challenge WGS tumor-normal pairs\c
   \label{fig:synthetic}
 \end{figure*}
 
-% Put this where you want the figure
-\begin{figure}[htbp]
-  \dummyfig{Placeholder: DREAM challenge results here}
-  \caption{Several sub-figures for DREAM challenges 1, 2, 3, and 4 tumor-only and tumor-normal calls.  Separate plots for SNV/indel, WES/WGS.  x-axis is tool, y-axis is sensitivity, precision, $F_1$.}
-  \label{fig:placeholder}
-\end{figure}
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/dream.pdf}
+  \caption{\textbf{\reporttitle{dream}.} Recall, precision, and $F_1$ score per pair of SNV and indel calls, tumor-normal and tumor-only, on the four DREAM challenge in silico tumor--normal pairs (whole genomes; DREAM 1 and 2 have no truth indels).  Caveat: BAMSurgeon, which spiked the somatic variants into these tumors, does not respect mates: at spiked-in indels it often edits only one read of an overlapping read pair, so that one mate carries the indel while the other spans the site as reference.  Real tumors do not show this pattern, which resembles an artifact, so these pairs can penalize callers that use fragment-level evidence.  \reportmissing{dream}}
+  \label{fig:dream}
+\end{figure*}
 
 
 \subsection*{SEQC2 sample}
