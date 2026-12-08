@@ -1,9 +1,16 @@
 name: Mutect2 port
 
-# Lints, builds and tests propose_variants, the Rust port of GATK Mutect2 in rust/propose_variants, when a push changes
-# it or its pixi toolchain.  The other workflows ignore changes only to it.
+# Lints, builds and tests propose_variants, the Rust port of GATK Mutect2 in rust/propose_variants, when a push or a pull
+# request changes it or its pixi toolchain, except that pushes to a branch with an open pull request do nothing, because
+# the pull_request run covers the same commit (as in ci.yml).  The other workflows ignore changes only to it.
 on:
   push:
+    paths:
+      - "rust/**"
+      - "pixi.toml"
+      - "pixi.lock"
+      - ".github/workflows/propose_variants.yml"
+  pull_request:
     paths:
       - "rust/**"
       - "pixi.toml"
@@ -12,9 +19,26 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
+  open-pr:
+    runs-on: ubuntu-latest
+    outputs:
+      open_pr: ${{ steps.pr.outputs.open_pr }}
+    steps:
+      - name: Check for an open pull request
+        id: pr
+        if: github.event_name == 'push' && github.ref != 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          num_open=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$GITHUB_REF_NAME" --state open --json number --jq length)
+          echo "open_pr=$([ "$num_open" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
   test:
+    needs: open-pr
+    if: needs.open-pr.outputs.open_pr != 'true'
     runs-on: ubuntu-latest
     env:
       # cc-rs, which compiles htslib, can't find the conda-forge toolchain's ar, which is named by its target
