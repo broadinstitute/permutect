@@ -42,6 +42,25 @@ def test_labeled_weights_balance_the_labels_from_the_start():
     assert balancer.weights_slvra[0, [Label.ARTIFACT, Label.VARIANT], Variation.SNV, 0, 0].tolist() == [1, 1]
 
 
+def test_counts_in_a_non_contiguous_layout_give_the_same_weights():
+    # torch 2.9's einsum gives the downsampler's expected counts, from which training makes its Balancer, a
+    # non-contiguous layout, and batches index the weights through a flattened view
+    counts_slvra = 100 * torch.rand(BatchIndexedTensor.shape_for(num_sources=1))
+    reversed_layout_slvra = counts_slvra.permute(4, 3, 2, 1, 0).contiguous().permute(4, 3, 2, 1, 0)
+    assert torch.equal(reversed_layout_slvra, counts_slvra) and not reversed_layout_slvra.is_contiguous()
+
+    data = [make_datum(0, ref_count=3, alt_count=1) for _ in range(3)]
+    for datum, label in zip(data, (Label.ARTIFACT, Label.VARIANT, Label.UNLABELED)):
+        datum.set(Data.LABEL, label)
+        datum.set(Data.VARIANT_TYPE, Variation.SNV)
+    batch, artifact_probs_b = Batch(data), torch.full((3,), 0.5)
+    weights_b, reversed_layout_weights_b = (
+        Balancer(num_sources=1, device=CPU, counts_slvra=counts).compute_weights(batch, artifact_probs_b)
+        for counts in (counts_slvra, reversed_layout_slvra)
+    )
+    assert torch.equal(weights_b, reversed_layout_weights_b)
+
+
 def test_unlabeled_weights_follow_the_models_recent_artifact_probabilities():
     # unlabeled data called artifacts first with probability 0.1 and then, for longer, 0.9.  Old counts decay, so the
     # weights come to balance the recent probabilities: a non-artifact pseudo-label gets weight (1 + 0.9/0.1)/2 = 5

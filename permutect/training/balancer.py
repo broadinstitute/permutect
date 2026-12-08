@@ -50,11 +50,13 @@ class Balancer(Module):
         self.device = device
         self.num_sources = num_sources
 
-        # not weighted, just the counts of data, which are known before training
+        # not weighted, just the counts of data, which are known before training.  The copy is contiguous whatever the
+        # layout of the given counts (torch 2.9's einsum gives the downsampler's expected counts a non-contiguous one),
+        # because batches index the weights computed from it through a flattened view.
         self.counts_slvra = Buffer(
             BatchIndexedTensor.zeros(num_sources=num_sources)
             if counts_slvra is None
-            else BatchIndexedTensor(counts_slvra.detach().clone())
+            else BatchIndexedTensor(counts_slvra.detach().clone(memory_format=torch.contiguous_format))
         )
 
         # same, but here unlabeled data are probabilistically assigned to artifact or non-artifact based on
