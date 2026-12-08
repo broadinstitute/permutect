@@ -241,10 +241,11 @@ class Datum:
         return self.float_array
 
     def get_ref_reads_re(self) -> np.ndarray:
-        return self.reads_re[: -self.get(Data.ALT_COUNT)]
+        # by the ref count, since counting alt reads from the end fails without any: reads_re[:-0] is empty
+        return self.reads_re[: self.get(Data.REF_COUNT)]
 
     def get_alt_reads_re(self) -> np.ndarray:
-        return self.reads_re[-self.get(Data.ALT_COUNT) :]
+        return self.reads_re[self.get(Data.REF_COUNT) :]
 
     # this is the number of read features in a PyTorch float tensor, after unpacking the compressed binaries
     def num_read_features(self) -> int:

@@ -40,6 +40,13 @@ def make_batch() -> Batch:
     return Batch([make_datum(variant, ref, alt) for variant, (ref, alt) in enumerate(COUNTS)])
 
 
+def test_a_variant_without_alt_reads_keeps_its_ref_reads_with_the_others():
+    counts = [(2, 0), (3, 2)]
+    batch = Batch([make_datum(variant, ref, alt) for variant, (ref, alt) in enumerate(counts)])
+    # [variant, 0 for ref or 1 for alt] of each read
+    assert batch.get_reads_re()[:, :2].tolist() == [[0, 0]] * 2 + [[1, 0]] * 3 + [[1, 1]] * 2
+
+
 def test_downsampled_batch_keeping_every_read_matches_parent():
     parent = make_batch()
     keep_all = torch.ones(parent.size())
