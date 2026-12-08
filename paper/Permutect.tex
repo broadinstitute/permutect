@@ -175,13 +175,13 @@ The artifact model (see Figure \ref{fig:artifact}) starts with the sets of ref a
 \end{figure}
 
 \subsection*{Artifact Model: bottom layers} 
-Before the artifact model processes the set of reads, it transforms each read vector independently (see Figure \ref{fig:before_sets}).  In this paper $\mathrm{MLP}$ denotes a multi-layer perceptron, a stack of linear transformations separated by a non-linear activation function.  We parameterize MLPs by their hidden and output dimensions, eg, $\mathrm{MLP}(10,20,10)$ has hidden layers of sizes 10 and 20 and 10-dimensional output.  We also allow for residual connections, encoded by negative numbers.  For example, suppose we have and MLP $\mathrm{Net} = \mathrm{MLP}(10, -2, 5)$ acting on 7-dimensional input.  Then $\mathrm{Net}$ contains four linear transformations $L_1 : \mathbb{R}_7 \rightarrow \mathbb{R}_{10}$, $L_2 : \mathbb{R}_{10} \rightarrow \mathbb{R}_{10}$, $L_3 : \mathbb{R}_{10} \rightarrow \mathbb{R}_{10}$, and $L_4 : \mathbb{R}_{10} \rightarrow \mathbb{R}_{5}$ as subnetworks, and the action on an input $\mathrm{x} \in \mathbb{R}_7$ is:
+Before the artifact model processes the set of reads, it transforms each read vector independently (see Figure \ref{fig:before_sets}).  In this paper $\mathrm{MLP}$ denotes a multi-layer perceptron, a stack of linear transformations separated by a non-linear activation function.  We parameterize MLPs by their hidden and output dimensions, e.g., $\mathrm{MLP}(10,20,10)$ has hidden layers of sizes 10 and 20 and 10-dimensional output.  We also allow for residual connections, encoded by negative numbers.  For example, suppose we have an MLP $\mathrm{Net} = \mathrm{MLP}(10, -2, 5)$ acting on 7-dimensional input.  Then $\mathrm{Net}$ contains four linear transformations $L_1 : \mathbb{R}^7 \rightarrow \mathbb{R}^{10}$, $L_2 : \mathbb{R}^{10} \rightarrow \mathbb{R}^{10}$, $L_3 : \mathbb{R}^{10} \rightarrow \mathbb{R}^{10}$, and $L_4 : \mathbb{R}^{10} \rightarrow \mathbb{R}^{5}$ as subnetworks, and the action on an input $\mathbf{x} \in \mathbb{R}^7$ is:
 \begin{align}
     \mathbf{x}_1 & = \psi(L_1(\mathbf{x})) \\
-    \mathbf{x}_2 & = \mathbf{x}_1 + \psi(L_3(\psi(L_2(\mathbf{x}_1)))) \\
-    \mathrm{Net}(\mathrm{x}) & = \psi(L_4(\mathbf{x}_2)),    
+    \mathbf{x}_2 & = \mathbf{x}_1 + \alpha L_3(\psi(L_2(\psi(\mathbf{x}_1)))) \\
+    \mathrm{Net}(\mathbf{x}) & = L_4(\mathbf{x}_2),
 \end{align}
-where $\psi$ in a nonlinear activation function.
+where $\psi$ is the SELU activation function and $\alpha$ is a learned scalar, initialized to 0.1 so that each residual block starts close to the identity.
 
 At the bottom of the artifact model, each read vector is transformed independently by an MLP, the info is transformed by a different MLP, and the haplotype data is transformed by a one-dimensional, 10-channel (5 each for ref and alt stacked together) convolutional network.  The output of each is a vector:
 \begin{align}
