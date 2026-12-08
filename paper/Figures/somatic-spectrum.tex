@@ -1,0 +1,66 @@
+% The somatic allele fraction spectrum (Methods, "Posterior Model"): theta ~ sum_k w_k Uniform(c_k f, c_k (1 - f)),
+% n_a ~ Binom(theta, n), for an illustrative mixture of cell fractions c = 1, 0.5, 0.2 with weights 0.5, 0.3, 0.2:
+% (a) the theta density at f = 1/2, point masses at c_k / 2; (b) at f = 0.2, uniforms on [c_k f, c_k (1 - f)];
+% (c) the alt-count distribution at n = 40 for both, computed by ~/claude/permutect-paper/somatic_spectrum_figure.py.
+% pgfplots, \input from Permutect.tex; one column wide.
+\begin{tikzpicture}[font=\sffamily\scriptsize]
+  \definecolor{cfa}{HTML}{2A78D6}
+  \definecolor{cfb}{HTML}{1BAF7A}
+  \definecolor{cfc}{HTML}{EDA100}
+  \definecolor{lowf}{HTML}{EB6834}
+  \pgfplotsset{
+    spectrum/.style={scale only axis, width=2.95cm, height=1.75cm, axis lines=left, xmin=0, xmax=1, ymin=0, ymax=2.05,
+      xtick={0, 0.25, 0.5, 0.75, 1}, xticklabels={0, , 0.5, , 1}, ytick=\empty, clip=false,
+      xlabel={allele fraction $\theta$}, tick label style={font=\scriptsize}, label style={font=\sffamily\scriptsize},
+      title style={font=\sffamily\scriptsize, align=center, inner sep=1pt}, axis line style={black!60}}}
+
+  % (a) no copy-number change: each cell fraction gives a point mass at c_k / 2, drawn with height 3 w_k
+  \begin{axis}[spectrum, name=a, ylabel={density}, title={(a) no copy-number change,\\$f = 1/2$}]
+    \foreach \cf/\w/\col in {1/0.5/cfa, 0.5/0.3/cfb, 0.2/0.2/cfc} {
+      \edef\spectrumshape{\noexpand\draw[-{Stealth[length=1.3mm]}, line width=1.1pt, \col]
+        (axis cs:{\cf / 2}, 0) -- (axis cs:{\cf / 2}, {3 * \w});}
+      \spectrumshape
+    }
+    % each arrow labeled by its cell fraction c_k
+    \node[anchor=south, cfa!80!black, inner sep=1pt] at (axis cs:0.5, 1.5) {$c_k = 1$};
+    \node[anchor=south, cfb!70!black, inner sep=1pt] at (axis cs:0.25, 0.9) {$0.5$};
+    \node[anchor=south, cfc!80!black, inner sep=1pt] at (axis cs:0.1, 0.6) {$0.2$};
+  \end{axis}
+
+  % (b) a copy-number change with minor allele fraction f = 0.2: each cell fraction gives a uniform on
+  % [c_k f, c_k (1 - f)], of height w_k / (c_k (1 - 2f))
+  \begin{axis}[spectrum, name=b, at={($(a.east) + (0.45cm, 0)$)}, anchor=west,
+               title={(b) copy-number change,\\$f = 0.2$}]
+    \foreach \cf/\w/\col in {1/0.5/cfa, 0.5/0.3/cfb, 0.2/0.2/cfc} {
+      \edef\spectrumshape{\noexpand\draw[\col, line width=0.6pt, fill=\col, fill opacity=0.3]
+        (axis cs:{0.2 * \cf}, 0) rectangle (axis cs:{0.8 * \cf}, {\w / (0.6 * \cf)});}
+      \spectrumshape
+    }
+  \end{axis}
+
+  % (c) the alt read count at depth n = 40: the binomial blurs (a)'s point masses into peaks, and (b) is smeared
+  \begin{axis}[name=c, at={($(a.south west) + (0, -1.55cm)$)}, anchor=north west, scale only axis, width=6.85cm,
+               height=1.9cm, axis lines=left, xmin=0, xmax=40, ymin=0, ymax=0.068, clip=false,
+               ytick={0, 0.03, 0.06}, scaled y ticks=false,
+               yticklabel style={/pgf/number format/fixed, /pgf/number format/precision=2},
+               xtick={0, 10, 20, 30, 40}, tick label style={font=\scriptsize}, label style={font=\sffamily\scriptsize},
+               axis line style={black!60}, xlabel={alt reads $n_a$ at depth $n = 40$}, ylabel={$P(n_a \mid n)$},
+               title={(c) the alt read count}, title style={font=\sffamily\scriptsize, inner sep=1pt},
+               legend style={font=\sffamily\scriptsize, draw=none, fill=none, at={(1, 1)}, anchor=north east,
+                             inner sep=1pt, row sep=-1pt}, legend cell align=left]
+    \addplot[black!60, line width=0.8pt, mark=*, mark size=0.7pt] coordinates {
+      (0,0.0030) (1,0.0132) (2,0.0287) (3,0.0412) (4,0.0446) (5,0.0411) (6,0.0372) (7,0.0373) (8,0.0407) (9,0.0441)
+      (10,0.0444) (11,0.0406) (12,0.0343) (13,0.0283) (14,0.0252) (15,0.0268) (16,0.0330) (17,0.0424) (18,0.0524)
+      (19,0.0600) (20,0.0628) (21,0.0597) (22,0.0516) (23,0.0404) (24,0.0286) (25,0.0183) (26,0.0106) (27,0.0055)
+      (28,0.0025) (29,0.0011) (30,0.0004) (31,0.0001) (32,0.0000) (33,0.0000) (34,0.0000) (35,0.0000) (36,0.0000)
+      (37,0.0000) (38,0.0000) (39,0.0000) (40,0.0000)};
+    \addlegendentry{(a), $f = 1/2$}
+    \addplot[lowf, line width=0.8pt, mark=*, mark size=0.7pt] coordinates {
+      (0,0.0079) (1,0.0222) (2,0.0355) (3,0.0441) (4,0.0481) (5,0.0485) (6,0.0469) (7,0.0449) (8,0.0434) (9,0.0427)
+      (10,0.0425) (11,0.0422) (12,0.0415) (13,0.0400) (14,0.0378) (15,0.0351) (16,0.0321) (17,0.0291) (18,0.0264)
+      (19,0.0243) (20,0.0227) (21,0.0216) (22,0.0210) (23,0.0206) (24,0.0204) (25,0.0203) (26,0.0201) (27,0.0198)
+      (28,0.0193) (29,0.0182) (30,0.0166) (31,0.0143) (32,0.0114) (33,0.0083) (34,0.0053) (35,0.0029) (36,0.0014)
+      (37,0.0005) (38,0.0001) (39,0.0000) (40,0.0000)};
+    \addlegendentry{(b), $f = 0.2$}
+  \end{axis}
+\end{tikzpicture}

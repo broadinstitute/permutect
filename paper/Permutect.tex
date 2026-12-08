@@ -4,6 +4,8 @@
 \usepackage{graphicx}
 \usepackage{tikz}
 \usetikzlibrary{arrows.meta, decorations.pathreplacing, calc}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
 % versions and figure captions from the caller-comparison report, replaced with its figures in Figures/report/ each
 % time the report is regenerated for a Permutect release (by paper_figures.py in the report's folder)
 \input{Figures/report/report-values}
@@ -323,10 +325,17 @@ We need to model the spectrum $P(n_a, n_r | \mathrm{call})$ for different call t
 
 The somatic spectrum is a single distribution, not a distinct distribution for each variant type, because it depends only on (sub)clonal cell fractions and copy numbers.  It is impossible to design a perfect somatic allele fraction spectrum without solving the entire problem of tumor heterogeneity.  However, an effective model for the spectrum that accounts for both subclonality and copy number variation is
 \begin{align}
-    \theta &\sim \sum_k w_k \mathrm{Uniform}(c_k f, c_k (1-f)) \\
-    n_a &\sim \mathrm{Binom}(\theta, n),
+    \theta &\sim \sum_k w_k \mathrm{Uniform}(c_k f, c_k (1-f)) \label{eq:somatic-theta} \\
+    n_a &\sim \mathrm{Binom}(\theta, n), \label{eq:somatic-counts}
 \end{align}
-where $f$ is again the minor allele fraction.  In the absence of copy number variation the uniform distributions collapse to delta functions and we simply have a binomial mixture of different cell fractions $c_k$ with weights $w_k$.  The uniform distribution when minor allele fractions are not 1/2 acts to smear out somatic allele fractions when there is copy number variation.  To understand the rationale behind the form chosen, consider a locus with local copy number 5.  Somatic variants could occur on any number of the copies depending on the relative timing of the copy number amplification and the somatic mutation.  Excluding the possibility of a loss of heterozygosity deletion, followed by a homozygous somatic mutation on the remaining copy, followed by an amplification, which would yield a somatic mutation of all five copies, we allow for somatic copy numbers of 1, 2, 3, or 4, which we vaguely model as a uniform distribution between 1/5 and 4/5.  By default there are five cell fractions $c_k$, and the spectrum also includes a fixed background component, with allele fractions uniform between 0 and 1 and weight $10^{-4}$, for somatic variants that fit none of the cell fractions.
+where $f$ is again the minor allele fraction.  In the absence of copy number variation the uniform distributions collapse to delta functions and we simply have a binomial mixture of different cell fractions $c_k$ with weights $w_k$.  The uniform distribution when minor allele fractions are not 1/2 acts to smear out somatic allele fractions when there is copy number variation.  To understand the rationale behind the form chosen, consider a locus with local copy number 5.  Somatic variants could occur on any number of the copies depending on the relative timing of the copy number amplification and the somatic mutation.  Excluding the possibility of a loss of heterozygosity deletion, followed by a homozygous somatic mutation on the remaining copy, followed by an amplification, which would yield a somatic mutation of all five copies, we allow for somatic copy numbers of 1, 2, 3, or 4, which we vaguely model as a uniform distribution between 1/5 and 4/5.  By default there are five cell fractions $c_k$, and the spectrum also includes a fixed background component, with allele fractions uniform between 0 and 1 and weight $10^{-4}$, for somatic variants that fit none of the cell fractions.  Figure~\ref{fig:somatic-spectrum} illustrates the spectrum for three cell fractions at a site without and with a change in copy number, and the distribution of alt read counts that each implies.
+
+\begin{figure}[tbp]
+  \centering
+  \input{Figures/somatic-spectrum}
+  \caption{The somatic allele fraction spectrum (Equations~\ref{eq:somatic-theta} and~\ref{eq:somatic-counts}) for an illustrative mixture of three cell fractions $c_k = 1, 0.5, 0.2$ with weights $w_k = 0.5, 0.3, 0.2$.  (a) Where the local minor allele fraction is $f = 1/2$, each component is a point mass at $c_k/2$ (arrow heights proportional to $w_k$).  (b) Where a copy-number change gives $f = 0.2$, each component spreads uniformly over $[c_k f, c_k(1-f)]$, because the variant may lie on any number of the copies.  (c) The resulting distributions of the alt read count $n_a$ at depth $n = 40$: binomial sampling blurs the point masses of (a) into peaks, and the copy-number change of (b) smears them together.}
+  \label{fig:somatic-spectrum}
+\end{figure}
 
 The adjustable parameters of the posterior model, the priors and spectra shapes for somatic variants and artifacts, are fit anew for each sample to maximize the total log evidence of its candidate variants, $\sum_v \log \sum_{\mathrm{call}} P(\mathrm{call}) P(n_a, n_r | \mathrm{call}) P(\mathrm{reads} | \mathrm{call}, n_a, n_r)$, by expectation-maximization: each iteration updates the priors in closed form and the spectra by a few steps of L-BFGS, after a warm start of the spectra by gradient descent.  [TODO: the preceding sentence is AI-generated and needs to be rewritten.]
 
