@@ -92,12 +92,12 @@ Reliable truth data for somatic mutations is extremely rare.  One can generate s
 
 Our simulated data includes the popular DREAM challenge WGS tumor-normal pairs\cite{dream}, which were made with BAMSurgeon, as well as our own synthetic data that we generated from Illumina HiSeq X and NovaSeq whole genomes and Twist whole exomes sequenced at the Broad Institute.  Whereas the DREAM challenge pairs split the reads from a single normal BAM file and add mutations in silico to one of the halves to form a ``tumor" and ``normal", our simulated tumor and normal come from independently-sequenced replicates of the same normal sample, adding a slight layer of extra realism.  We made our synthetic tumors with our own spike-in tool, which is part of the Permutect repository, rather than with BAMSurgeon.  It mutates every read of a mutant DNA fragment -- both mates and any duplicates -- on a single haplotype, phased where possible with nearby germline heterozygous SNPs, and realigns reads carrying indels with the original aligner and settings.  Each synthetic tumor has up to 4000 SNVs and 1000 indels of up to 50 bases.  To model different tumor purities, allele fractions within each tumor are drawn log-uniformly between 5\% and 50\%.
 
-% Put this where you want the figure
-\begin{figure}[htbp]
-  \dummyfig{Placeholder: Synthetic BAM results here}
-  \caption{Sensitivity, precision, and $F_1$ scores on our synthetic tumors (allele fractions 5\% to 50\%), tumor-only and tumor-normal.  Separate plots for SNV/indel and for HiSeq X WGS, NovaSeq WGS, and Twist WES.  x-axis is tool, y-axis is sensitivity, precision, $F_1$.}
-  \label{fig:placeholder}
-\end{figure}
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/synthetic.pdf}
+  \caption{\textbf{\reporttitle{synthetic}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on synthetic tumors made by spiking 4,000 SNVs and 1,000 indels at allele fractions from 5\% to 50\% into whole genomes of GIAB samples (HiSeq X: HG001--HG004; NovaSeq: HG001--HG003) and ten Twist exomes of HG001, each paired with another sequencing run of the same individual as its normal.  Boxes span the interquartile range of the pairs, with a line at the median and a point per pair; the y axes differ between panels.  \reportmissing{synthetic} [TODO: AI-generated caption; rewrite.]}
+  \label{fig:synthetic}
+\end{figure*}
 
 % Put this where you want the figure
 \begin{figure}[htbp]
