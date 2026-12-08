@@ -346,6 +346,24 @@ class BatchIndexedTensor(Tensor):
         return torch.sum(self, dim=other_dims)
 
 
+def report_data_without_alt_reads(batch: Batch):
+    """
+    Print a batch's data without alt reads, which downsampling can't keep one of.  They shouldn't exist, but a training
+    run once crashed on one, which rerunning didn't reproduce.
+    """
+    without_alts = torch.nonzero(batch.get(Data.ALT_COUNT) == 0).flatten()
+    sources, contigs, positions, ref_counts = (
+        batch.get(field)[without_alts].tolist() for field in (Data.SOURCE, Data.CONTIG, Data.POSITION, Data.REF_COUNT)
+    )
+    described = "; ".join(
+        f"index {i}: source {s}, contig index {c}, position {p}, {r} ref reads"
+        for i, s, c, p, r in zip(without_alts.tolist(), sources, contigs, positions, ref_counts)
+    )
+    print(
+        f"WARNING: {len(without_alts)} of {batch.size()} data in a batch have no alt reads to downsample. {described}"
+    )
+
+
 class DownsampledBatch(Batch):
     """
     wrapper class that downsamples reads on the fly without copying data
@@ -373,18 +391,23 @@ class DownsampledBatch(Batch):
         alt_probs_r = torch.repeat_interleave(alt_fracs_b, dim=0, repeats=old_alt_counts, output_size=old_total_alt)
         keep_ref_mask = torch.zeros(old_total_ref, device=self.device, dtype=torch.int64)
         keep_ref_mask.bernoulli_(p=ref_probs_r)  # fills in-place with Bernoulli samples
-        keep_alt_mask = torch.zeros(old_total_alt, device=self.device, dtype=torch.int64)
-        keep_alt_mask.bernoulli_(p=alt_probs_r)  # fills in-place with Bernoulli samples
+        # one slot more than there are alt reads, for data without any (below)
+        keep_alt_mask = torch.zeros(old_total_alt + 1, device=self.device, dtype=torch.int64)
+        keep_alt_mask[:old_total_alt].bernoulli_(p=alt_probs_r)  # fills in-place with Bernoulli samples
 
         # unlike ref, we need to ensure at least one alt read.  One way to do that is to set one random element from each range of alts
         # to be masked to keep.  If e.g. we have alt counts of 3, 4, 7, 2 in the batch, the cumsums are
         # 3, 7, 14, 16.  A random offset within each group of alts, such as [2, 3, 4, 1], subtracted from the cumsums
         # gives mask indices 0, 3, 9, 14 to set to 1.  torch.randint takes a single upper bound, so the offsets are
         # remainders of large random integers, which are uniform up to a bias of at most 15 in 2^31.
-        offset_b = torch.randint(0, 2**31, (len(old_alt_counts),), device=self.device) % old_alt_counts
+        # A datum without alt reads has none to keep: its offset would divide by zero, and its index would be the
+        # previous datum's last alt read.  Its index is the extra slot instead, which is then dropped.
+        has_alts_b = old_alt_counts > 0
+        offset_b = torch.randint(0, 2**31, (len(old_alt_counts),), device=self.device) % old_alt_counts.clamp(min=1)
         alt_ends = torch.cumsum(old_alt_counts, dim=0)
-        alt_override_idx = alt_ends - offset_b - 1
+        alt_override_idx = torch.where(has_alts_b, alt_ends - offset_b - 1, old_total_alt)
         keep_alt_mask[alt_override_idx] = 1
+        keep_alt_mask = keep_alt_mask[:old_total_alt]
 
         # the alt counts are the sums of the mask within the ranges of each datum
         self.ref_counts = (
@@ -395,9 +418,14 @@ class DownsampledBatch(Batch):
         )
         # randomly assign ref reads to keep
 
-        # the number of kept reads is random, so the CPU waits for the GPU once, here, to size the downsampled reads
-        self.ref_and_alt_totals = tuple(torch.stack((torch.sum(self.ref_counts), torch.sum(self.alt_counts))).tolist())
-        kept_ref, kept_alt = self.ref_and_alt_totals
+        # the number of kept reads is random, so the CPU waits for the GPU once, here, to size the downsampled reads and
+        # to learn whether any data had no alt reads
+        kept_ref, kept_alt, num_without_alts = torch.stack(
+            (torch.sum(self.ref_counts), torch.sum(self.alt_counts), torch.sum(~has_alts_b))
+        ).tolist()
+        self.ref_and_alt_totals = kept_ref, kept_alt
+        if num_without_alts > 0:
+            report_data_without_alt_reads(original_batch)
 
         # a stable sort puts the indices of the kept reads first, in order, without waiting for the GPU like torch.nonzero.
         # reads_re holds all ref reads of the batch followed by all alt reads, so alt indices start after the refs

@@ -110,6 +110,19 @@ def test_each_variant_keeps_a_random_alt_read_of_its_own():
     assert abs((kept_nb[:, 0] == kept_nb[:, 1] % 2).float().mean() - 0.5) < 0.05
 
 
+def test_a_variant_without_alt_reads_leaves_the_others_alt_reads_alone(capsys):
+    # data without alt reads shouldn't exist, but a training run once crashed dividing by zero to choose the alt read to
+    # keep for one.  Keeping the read at the end of its empty range instead would keep the previous variant's last one.
+    counts = [(2, 0), (3, 2), (1, 0), (2, 3)]
+    parent = Batch([make_datum(variant, ref, alt) for variant, (ref, alt) in enumerate(counts)])
+    keep_none = torch.zeros(parent.size())
+    for _ in range(20):
+        downsampled = DownsampledBatch(parent, ref_fracs_b=keep_none, alt_fracs_b=keep_none)
+        assert downsampled.get(Data.ALT_COUNT).tolist() == [0, 1, 0, 1]
+        assert downsampled.get_reads_re()[:, 0].tolist() == [1, 3]  # no ref reads, and one alt read of each of 1 and 3
+    assert "2 of 4 data in a batch have no alt reads" in capsys.readouterr().out
+
+
 def test_downsampling_is_reproducible_from_the_torch_seed():
     parent = make_batch()
     keep_none = torch.zeros(parent.size())

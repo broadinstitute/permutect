@@ -41,8 +41,9 @@ def test_reads_must_match_the_counts():
 
 def test_downsampled_forward_pass_reads_device_data_on_the_cpu_once(monkeypatch):
     # meta tensors have no data, so on the meta device anything that reads GPU data on the CPU, and makes the CPU wait for
-    # the GPU, fails.  Downsampling must read the numbers of kept reads once, to size the downsampled reads, so this
-    # stubs that one read and checks that the forward pass of a downsampled batch makes no others.
+    # the GPU, fails.  Downsampling must read the numbers of kept reads once, to size the downsampled reads, along with
+    # the number of data without alt reads, so this stubs that one read and checks that the forward pass of a
+    # downsampled batch makes no others.
     model = load_model(RELEASE_ARTIFACT_MODEL, device=torch.device("cpu")).to(META)
     batch = Batch(first_data(8)).copy_to(META, dtype=torch.float32)
 
@@ -53,7 +54,7 @@ def test_downsampled_forward_pass_reads_device_data_on_the_cpu_once(monkeypatch)
         if not tensor.is_meta:
             return real_tolist(tensor)
         host_reads.append(tuple(tensor.shape))
-        return [3, 9]  # the numbers of kept ref and alt reads
+        return [3, 9, 0]  # the numbers of kept ref and alt reads, and of data without alt reads
 
     monkeypatch.setattr(torch.Tensor, "tolist", tolist)
     keep_half_b = torch.full((batch.size(),), 0.5, device=META)
@@ -61,7 +62,7 @@ def test_downsampled_forward_pass_reads_device_data_on_the_cpu_once(monkeypatch)
     output = model.compute_batch_output(downsampled)
     model.compute_batch_losses(output, downsampled)
 
-    assert host_reads == [(2,)]
+    assert host_reads == [(3,)]
     assert len(downsampled.get_reads_re()) == 3 + 9
 
 
