@@ -253,13 +253,15 @@ class SlippageData:
 class SlipRateFit:
     """
     The maximum-likelihood slip log odds and Dirichlet-multinomial concentration, the log likelihood per fragment and the
-    number of L-BFGS iterations
+    number of L-BFGS iterations, and whether L-BFGS stopped at its limit on iterations or function evaluations rather
+    than at its tolerances
     """
 
     log_odds_jul: Tensor
     concentration: float
     log_likelihood: float
     num_iterations: int
+    stopped_at_limit: bool
 
 
 def fit_slip_rates(data: SlippageData, max_iterations: int = MAX_ITERATIONS) -> SlipRateFit:
@@ -285,6 +287,8 @@ def fit_slip_rates(data: SlippageData, max_iterations: int = MAX_ITERATIONS) -> 
     with torch.no_grad():
         log_odds_jul, concentration = model(), torch.exp(log_concentration)
         log_likelihood = torch.sum(data.log_likelihoods_s(log_odds_jul, concentration)).item() / num_fragments
-    # L-BFGS keeps its state, including the iteration count, with its first parameter
-    num_iterations = optimizer.state_dict()["state"][0]["n_iter"]
-    return SlipRateFit(log_odds_jul, concentration.item(), log_likelihood, num_iterations)
+    # L-BFGS keeps its state, including the iteration and evaluation counts, with its first parameter
+    state = optimizer.state_dict()["state"][0]
+    num_iterations = state["n_iter"]
+    stopped_at_limit = num_iterations >= max_iterations or state["func_evals"] >= optimizer.param_groups[0]["max_eval"]
+    return SlipRateFit(log_odds_jul, concentration.item(), log_likelihood, num_iterations, stopped_at_limit)

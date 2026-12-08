@@ -129,6 +129,11 @@ def learn_slippage_model(
         f"Fit the slip rates in {fit.num_iterations} L-BFGS iterations: concentration {fit.concentration:.1f}, log "
         f"likelihood {fit.log_likelihood:.6f} per fragment"
     )
+    if fit.stopped_at_limit:
+        print(
+            "WARNING: the slip rate fit stopped at L-BFGS's limit on iterations or function evaluations before meeting "
+            "its tolerances, so it may not have converged"
+        )
     print_slip_rates(fit.log_odds_jul)
     bulk_slip_rates = BulkSlipRates.fit(counts, easy_s)
     print_bulk_slip_rates(bulk_slip_rates, with_tiers=easy_s is not None)
