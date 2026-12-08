@@ -56,6 +56,7 @@ def uint32_from_two_int16s(int16_1, int16_2):
     return BIGGEST_UINT16 * shifted1 + shifted2
 
 
+@enum.unique  # two fields with the same dtype and index would silently be one field
 class Data(enum.Enum):
     # int array elements
     REF_COUNT = (INTEGER_DTYPE, 0)
@@ -106,10 +107,30 @@ class Data(enum.Enum):
         self.idx = idx
 
 
-Data.NUM_SCALAR_INT_ELEMENTS = 16  # in Python 3.11+ can use enum.nonmember
-Data.HAPLOTYPES_START_IDX = 16  # in Python 3.11+ can use enum.nonmember
-Data.NUM_SCALAR_FLOAT_ELEMENTS = 13  # in Python 3.11+ can use enum.nonmember
-Data.INFO_START_IDX = 13  # in Python 3.11+ can use enum.nonmember
+def count_scalar_slots(layout: list[tuple[type, int]], array_dtypes: tuple) -> int:
+    """
+    The number of array slots taken by the fields of a layout of (dtype, index) pairs that are stored in an array of one
+    of array_dtypes, where a uint32 takes two int16 slots, checking that they fill slots 0, 1, 2... without overlaps or
+    gaps.  It raises rather than asserts, since asserts don't run under python -O.
+    """
+    slots = sorted(
+        idx + n
+        for dtype, idx in layout
+        if dtype in array_dtypes
+        for n in range(2 if dtype == LARGE_INTEGER_DTYPE else 1)
+    )
+    if slots != list(range(len(slots))):
+        raise ValueError(f"Data fields of dtypes {array_dtypes} overlap or leave gaps, in slots {slots}")
+    return len(slots)
+
+
+# in Python 3.11+ these can use enum.nonmember
+Data.NUM_SCALAR_INT_ELEMENTS = count_scalar_slots(
+    [(field.dtype, field.idx) for field in Data], (INTEGER_DTYPE, LARGE_INTEGER_DTYPE)
+)
+Data.HAPLOTYPES_START_IDX = Data.NUM_SCALAR_INT_ELEMENTS
+Data.NUM_SCALAR_FLOAT_ELEMENTS = count_scalar_slots([(field.dtype, field.idx) for field in Data], (FLOAT_DTYPE,))
+Data.INFO_START_IDX = Data.NUM_SCALAR_FLOAT_ELEMENTS
 
 # The version of the layout of the int and float arrays, which saved data record, so that data saved with another
 # layout fail to load rather than being misread.  Version 2 added REPEAT_UNIT_LENGTH and REPEAT_LENGTH, which moved the
