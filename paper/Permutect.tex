@@ -143,14 +143,21 @@ Additionally, the SEQC2 cell line was prepared in FFPE conditions with different
 \end{figure*}
 
 \subsection*{Computational Resources}
-We compared Permutect's RAM requirements and runtime against other tools.
+We compared the cost and the memory of each caller's complete Terra workflow, per pair (Figures~\ref{fig:cost} and~\ref{fig:memory}).
 
-% Put this where you want the figure
-\begin{figure}[htbp]
-  \dummyfig{Placeholder: RAM and CPU}
-  \caption{RAM requirements and CPU/GPU time for different tools' pipeline on WGS samples of different depths.  Two plots -- one RAM, one runtime -- each with multiple lines -- one line per tool.  x-axis is average depth 30x, 50x, 100x, 300x; y-axis is RAM in Gb or runtime in hours.}
-  \label{fig:placeholder}
-\end{figure}
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/cost.pdf}
+  \caption{\textbf{\reporttitle{cost}.} Estimated cost per pair of each caller's whole Terra workflow, tumor-normal and tumor-only, by data set, at Google Cloud list prices for VM time, GPUs, and persistent disks; for Permutect it includes candidate generation by \texttt{propose\_variants}.  Boxes span the interquartile range of the pairs, with a line at the median and a point per pair; hollow points are costs extrapolated from partial runs (DeepSomatic on the purity titrations, and the callers run on chromosome 1 only on SMaHT COLO829BLT50).  Logarithmic scale.  \reportmissing{cost}}
+  \label{fig:cost}
+\end{figure*}
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/memory.pdf}
+  \caption{\textbf{\reporttitle{memory}.} The largest memory requested by any task of each caller's Terra workflow, per pair, tumor-normal and tumor-only, by data set.  Terra does not record the memory that tasks actually use, so this is the memory a run must be given rather than its measured peak; Permutect's tasks size their memory from their inputs.  Hollow points are estimates for whole-genome runs of the callers run on chromosome 1 only.  \reportmissing{memory}}
+  \label{fig:memory}
+\end{figure*}
 
 \section*{Methods}
 \subsection*{Labeling training data} 
