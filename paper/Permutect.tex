@@ -114,12 +114,12 @@ The SEQC2 Consortium\cite{seqc2} have meticulously created truth data for a brea
 
 Additionally, the SEQC2 cell line was prepared in FFPE conditions with different digestion times and sequenced.
 
-% Put this where you want the figure
-\begin{figure}[htbp]
-  \dummyfig{Placeholder: SEQC2 results here}
-  \caption{Sensitivity, precision, and $F_1$ scores on the SEQC2 HiSeq X and NovaSeq replicates.  Separate plots for SNV/indel, WES/WGS.  x-axis is tool, y-axis is sensitivity, precision, $F_1$.}
-  \label{fig:placeholder}
-\end{figure}
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-wes-wgs.pdf}
+  \caption{\textbf{\reporttitle{seqc2-wes-wgs}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on SEQC2 HCC1395 replicate tumor--normal pairs: whole exomes (HiSeq 4000 and HiSeq 2500) and whole genomes (HiSeq 4000 and NovaSeq 6000).  Boxes span the interquartile range of the pairs, with a line at the median and a point per pair.  DeepSomatic, which was trained on these samples, is compared with the other callers on chromosome 1 in the supplementary figures.  \reportmissing{seqc2-wes-wgs}}
+  \label{fig:seqc2-wes-wgs}
+\end{figure*}
 
 % Put this where you want the figure
 \begin{figure}[htbp]
