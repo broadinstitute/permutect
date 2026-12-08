@@ -21,5 +21,9 @@ tar = { version = "0.4.46", default-features = false }
 tempfile = "3.27.0"
 url = "2.5.9"
 
+# on Linux, io::stalls sets options on htslib's transfers with the libcurl that rust-htslib's curl feature builds
+[target.'cfg(target_os = "linux")'.dependencies]
+curl-sys = { version = "0.4.91", default-features = false }
+
 [profile.release]
 debug = "line-tables-only"

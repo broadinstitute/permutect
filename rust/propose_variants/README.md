@@ -39,7 +39,9 @@ every sample of an input a normal.  `--alleles given.vcf` force-calls the allele
 `--force-call-filtered-alleles` those of its filtered records too.  `-XL` excludes intervals, in the same forms as `-L`,
 from those to call.  `--scatter-count N --scatter-index i` calls only the i-th, from 0, of N scatters of the intervals
 with nearly equal numbers of bases.  `--linked-de-bruijn-graph` is accepted and does nothing.  Regions are called on
-`--threads` threads; the output doesn't depend on their number.
+`--threads` threads; the output doesn't depend on their number.  Every 5 minutes at most, propose_variants logs how far
+it has got: the end of its latest region, the share of the intervals' bases up to there, and the active regions so
+far, so a run that stops logging has stalled.
 
 ### Reading from buckets
 
@@ -60,6 +62,11 @@ error.  A remote bgzipped VCF needs its index beside it.  `--gcs-project-for-req
 in `GCS_OAUTH_TOKEN`, which it never rereads, so the run must end before that token expires.  A token from the metadata
 server may have as little as 5 minutes left.  htslib's libcurl is built with its own OpenSSL, so unless `CURL_CA_BUNDLE`
 names one, propose_variants points it at the system's certificate bundle.
+
+A read of a remote file that fails is tried again, from the file reopened, for about two minutes.  htslib sets no
+timeout on its transfers, so on Linux propose_variants gives each a low speed limit: a transfer that receives less than
+a byte per second for a minute fails and is tried again, where htslib alone would wait for it forever.  macOS's linker
+can't make this change, so there a stalled read still hangs.
 
 ### Workflow
 
