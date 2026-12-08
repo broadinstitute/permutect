@@ -365,12 +365,34 @@ We acknowledge Giles Hall for suggesting the use of memory-mapped datasets.
 % Supplementary Information %
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \captionsetup*{format=largeformat}
+% every supplementary figure is numbered S1, S2, ...
+\setcounter{figure}{0}
+\renewcommand{\thefigure}{S\arabic{figure}}
 \section{Comparison of BAMSurgeon and spike-in synthetic tumors} \label{note:bamsurgeon}
 [TODO: summarize the BAMSurgeon vs. spike-in comparison.]
 
+\section{Auxiliary tools} \label{note:auxiliary-tools}
+Besides \texttt{propose\_variants} and the artifact and posterior models, the Permutect workflow runs auxiliary tools that estimate the sample-specific quantities that the posterior model needs.
+
+\subsection*{Allele fraction segmentation and contamination: \texttt{segment\_pileups}}
+The germline, somatic, and contamination likelihoods of the posterior model depend on the local minor allele fraction (MAF) of germline heterozygous sites, which departs from 1/2 wherever the tumor has a copy-number change or a loss of heterozygosity, and on the fraction of reads that come from another individual.  \texttt{segment\_pileups} estimates both from the ref and alt read counts of the tumor, and optionally of its matched normal, at common biallelic SNPs, as tabulated by GATK GetPileupSummaries.
+
+It segments the genome with a hidden Markov model whose hidden state at each site is the local MAF, one of a grid of 51 values from 0 to 1/2 (Figure~\ref{fig:segmentation}).  Breakpoints between segments form a Poisson process along each chromosome with rate $\lambda$ per base, so between consecutive sites $\Delta$ bases apart the state is redrawn from a prior distribution $\pi$ over MAFs with probability $1 - e^{-\lambda\Delta}$ and otherwise stays the same.  Because the transition matrix is the identity plus a rank-one matrix, the forward--backward and Viterbi recursions cost $O(K)$ per site for $K$ states rather than $O(K^2)$.
+
+A site's alt count depends on its genotype: homozygous reference, heterozygous, or homozygous alt, with Hardy--Weinberg probabilities given the population allele frequency $q$.  These give alt fractions of 0, $f$ or $1-f$ (the phase being unknown), and 1.  Contamination $c$ mixes in reads from another individual, so that an expected alt fraction $x$ becomes $(1-c)x + cq$, which is further adjusted for reference bias and sequencing error.  The alt count is beta-binomial around this mean, with separate concentrations for homozygous and heterozygous sites, plus a small uniform component for outlier sites such as mismapped segmental duplications.
+
+Expectation-maximization fits the MAF prior $\pi$, the breakpoint rate $\lambda$, and the emission parameters: the error rate, the two concentrations, the reference bias, and the outlier weight.  A sparse Dirichlet prior on $\pi$ prunes MAF states that no segment needs, and adaptive over-relaxation speeds convergence.  The Viterbi path then gives the segments, each with an 80\% interval of its MAF's posterior.
+
+The contamination comes from the segments by the method of GATK CalculateContamination: a genotype model of the sites, using the segments' MAFs, finds homozygous alt sites, and the fraction of their reads that carry the reference allele, beyond sequencing error and divided by the reference allele's population frequency, estimates the contamination.  Since the segmentation itself depends on the contamination, \texttt{segment\_pileups} alternates the two, by default twice, each segmentation starting from the previous one's parameters.  A matched normal is segmented separately, assuming no contamination.  The segments of the tumor and the normal and the contamination go to \texttt{filter\_variants}, which looks up the local MAFs $f$ and $f_N$ of each candidate variant.  [TODO: this section is AI-generated and needs to be rewritten.]
+
+\begin{figure*}[tbp]
+  \centering
+  \input{Figures/segmentation}
+  \caption{How \texttt{segment\_pileups} segments a sample by minor allele fraction.  (a) A simulated chromosome of 1,500 common SNPs at a depth of about 60, with true MAFs of 0.5, 0.33, 0.5, and 0.1 and breakpoints at 35, 62, and 85 Mb, segmented by \texttt{segment\_pileups}'s own code.  Each dot is a site's alt fraction: homozygous sites lie near 0 and 1, and heterozygous sites near $f$ and $1-f$.  The blue lines are the inferred segments' $f$ and $1-f$, which recover the truth: MAFs of 0.50, 0.33, 0.50, and 0.095, with breakpoints at 35.4, 61.8, and 85.1 Mb.  (b) The model: a hidden MAF for each site, which between neighboring sites stays the same or, with a probability that grows with their distance, is redrawn; each site's alt count given its MAF, its population allele frequency, and the contamination; EM and Viterbi; and the alternation with the contamination estimate.}
+  \label{fig:segmentation}
+\end{figure*}
+
 \section{Supplementary figures} \label{note:supplementary-figures}
-\setcounter{figure}{0}
-\renewcommand{\thefigure}{S\arabic{figure}}
 
 \begin{figure*}[tbp]
   \centering
