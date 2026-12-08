@@ -1,5 +1,4 @@
 import os
-import socket
 import tempfile
 
 import torch
@@ -13,22 +12,17 @@ def run_in_process_group(world_size: int, fn, *args) -> list:
     module.
     """
     with tempfile.TemporaryDirectory() as results_dir:
-        port = find_free_port()
-        torch.multiprocessing.spawn(run_rank, args=(world_size, port, results_dir, fn, args), nprocs=world_size)
+        torch.multiprocessing.spawn(run_rank, args=(world_size, results_dir, fn, args), nprocs=world_size)
         return [torch.load(os.path.join(results_dir, f"{rank}.pt"), weights_only=False) for rank in range(world_size)]
 
 
-def find_free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def run_rank(rank: int, world_size: int, port: int, results_dir: str, fn, args):
+def run_rank(rank: int, world_size: int, results_dir: str, fn, args):
     # the environment variables that torchrun sets
     os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(world_size))
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-    dist.init_process_group("gloo")
+    # the processes meet through a file, not a TCP port, which another process could take between our finding it free
+    # and binding it (EADDRINUSE)
+    store_file = os.path.join(results_dir, "process_group_store")
+    dist.init_process_group("gloo", init_method=f"file://{store_file}", rank=rank, world_size=world_size)
     try:
         result = fn(*args)
     finally:
