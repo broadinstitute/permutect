@@ -273,6 +273,8 @@ where $f$ is again the minor allele fraction.  In the absence of copy number var
 
 The adjustable parameters of the posterior model, the priors and spectra shapes for somatic variants and artifacts, are fit anew for each sample to maximize the total log evidence of its candidate variants, $\sum_v \log \sum_{\mathrm{call}} P(\mathrm{call}) P(n_a, n_r | \mathrm{call}) P(\mathrm{reads} | \mathrm{call}, n_a, n_r)$, by expectation-maximization: each iteration updates the priors in closed form and the spectra by a few steps of L-BFGS, after a warm start of the spectra by gradient descent.  [TODO: the preceding sentence is AI-generated and needs to be rewritten.]
 
+After this fit, Permutect checks the calibration of the artifact model on the sample itself.  Germline heterozygous variants are never artifacts, so if their median artifact logit is higher than that of a calibrated model, all logits are shifted down by the difference, separately for SNVs and other variants, and the posterior model is fit again.  This corrects sample-specific miscalibration, for example in FFPE samples, that the fit cannot distinguish from a higher artifact prior.  [TODO: this paragraph is AI-generated and needs to be rewritten.]
+
 Finally, we cannot easily compute $P(n_a, n_r | \mathrm{call})$ and $P(\mathrm{reads} | \mathrm{call}, n_a, n_r)$ for sequencing error calls.  However, their product, or rather the ratio of their product to the corresponding product for somatic calls:
 \begin{equation}
     \log \frac{P(n_a, n_r | \mathrm{somatic}) P(\mathrm{reads} | \mathrm{somatic}, n_a, n_r)}{P(n_a, n_r | \mathrm{seq\,error}) P(\mathrm{reads} | \mathrm{seq\,error}, n_a, n_r)}
