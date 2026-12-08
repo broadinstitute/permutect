@@ -185,15 +185,15 @@ where $\psi$ is the SELU activation function and $\alpha$ is a learned scalar, i
 
 At the bottom of the artifact model, each read vector is transformed independently by an MLP, the info is transformed by a different MLP, and the haplotype data is transformed by a one-dimensional, 10-channel (5 each for ref and alt stacked together) convolutional network.  The output of each is a vector:
 \begin{align}
-    \mathbf{r}_i^{(1)} &= \mathrm{MLP}_\mathrm{ref} (\mathbf{r}_i) \\
-    \mathbf{a}_i^{(1)} &= \mathrm{MLP}_\mathrm{alt} (\mathbf{a}_i) \\
+    \mathbf{r}_i^{(1)} &= \mathrm{MLP}_\mathrm{read} (\mathbf{r}_i) \\
+    \mathbf{a}_i^{(1)} &= \mathrm{MLP}_\mathrm{read} (\mathbf{a}_i) \\
     \mathbf{e}^{(1)} &= \mathrm{MLP}_\mathrm{info} (\mathbf{e}) \\
-    \mathbf{s}^{(1)} &= \mathrm{CNN}_\mathrm{hap} (\mathbf{s}).
+    \mathbf{h}^{(1)} &= \mathrm{CNN}_\mathrm{hap} (\mathbf{h}).
 \end{align}
 The haplotype and info vectors are then concatenated onto each ref and alt read, independently, to obtain new sets of reads:
 \begin{align}
-    \mathbf{r}_i^{(2)} &= \mathrm{Concat}\left( \mathbf{r}_i^{(1)}, \mathbf{e}^{(1)}, \mathbf{s}^{(1)} \right) \\
-    \mathbf{a}_i^{(2)} &= \mathrm{Concat}\left( \mathbf{a}_i^{(1)}, \mathbf{e}^{(1)}, \mathbf{s}^{(1)} \right).
+    \mathbf{r}_i^{(2)} &= \mathrm{Concat}\left( \mathbf{r}_i^{(1)}, \mathbf{e}^{(1)}, \mathbf{h}^{(1)} \right) \\
+    \mathbf{a}_i^{(2)} &= \mathrm{Concat}\left( \mathbf{a}_i^{(1)}, \mathbf{e}^{(1)}, \mathbf{h}^{(1)} \right).
 \end{align}
 
 \begin{figure}[h]
