@@ -236,7 +236,11 @@ where $\mathbf{\Sigma}$ is a learned diagonal covariance matrix (the learned rot
 \mathbf{a} \cdot \hat{\mathbf{v}}_k &\sim \mathrm{EMG}(\mu_k, \sigma_k, \lambda_k) \label{eq:art_parallel} \\
 \mathbf{a} - (\mathbf{a} \cdot \hat{\mathbf{v}}_k) \hat{\mathbf{v}}_k &\sim N\left(\mathbf{0}, \tau_k^2 (I - \hat{\mathbf{v}}_k \hat{\mathbf{v}}_k^\top)\right) \label{eq:art_orthogonal}
 \end{align} 
-According to conditional independence, we sum the log-likelihoods of all alt reads given by Equations \ref{eq:nonart}, \ref{eq:art_parallel}, and \ref{eq:art_orthogonal} to obtain the likelihoods for the indicator $\mathbf{z}$, hence the likelihood and the binary logit for the call of artifact versus non-artifact.  In addition to conveniently and efficiently reducing the set of reads to a single binary logit for the variant as a whole, this generative approach automatically encodes a correct probabilistic treatment of different quantities of evidence and numbers of supporting reads.  Permutect is more confident of predictions based on more reads.  This is worth stressing: a trained Permutect model is not only accurate, its predictions are well-calibrated and its degree of confidence can be trusted.
+According to conditional independence, we sum the log-likelihoods of all alt reads given by Equations \ref{eq:nonart}, \ref{eq:art_parallel}, and \ref{eq:art_orthogonal} to obtain the likelihoods for the indicator $\mathbf{z}$.  The artifact types have learned mixture weights $\pi_k$, so the logit for the call of artifact versus non-artifact is
+\begin{equation}
+\ell = \log \sum_{k=1}^{K} \pi_k \prod_i p_k(\mathbf{a}_i) - \sum_i \log p_0(\mathbf{a}_i), \label{eq:artifact_logit}
+\end{equation}
+where $p_0$ and $p_k$ are the non-artifact and type-$k$ artifact densities above and $i$ runs over alt reads.  To keep extreme logits from destabilizing training, Permutect outputs $20 \tanh(\ell / 20)$.  In addition to conveniently and efficiently reducing the set of reads to a single binary logit for the variant as a whole, this generative approach automatically encodes a correct probabilistic treatment of different quantities of evidence and numbers of supporting reads.  Permutect is more confident of predictions based on more reads.  This is worth stressing: a trained Permutect model is not only accurate, its predictions are well-calibrated and its degree of confidence can be trusted.
 
 
 \section*{Training the artifact model}
