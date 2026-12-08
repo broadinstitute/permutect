@@ -284,6 +284,13 @@ def test_fitting_stops_once_the_evidence_stops_changing():
     )
 
 
+def test_fitting_leaves_no_gradients_on_the_priors():
+    # the M step sets the priors, so gradients on them would only pile up, with nothing to use or clear them
+    model = make_posterior_model("cpu")
+    model.learn_priors_and_spectra(posterior_loader(2), 2, 10, num_warmup_steps=1, convergence_threshold=0)
+    assert all(parameter.grad is None for parameter in model.priors.parameters())
+
+
 def test_calculating_thresholds_keeps_no_autograd_graphs(monkeypatch):
     # the error probabilities of every batch are kept until the thresholds are found, and with gradients each would keep
     # its batch's autograd graph

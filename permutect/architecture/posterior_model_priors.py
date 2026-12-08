@@ -248,7 +248,9 @@ class PosteriorModelPriors(nn.Module):
 
         # pre-softmax priors of different call types [log P(variant), log P(artifact), log P(seq error)] for each variant type
         # although these vectors are defined for all variant types, somatic SNVs are handled separately
-        self.log_priors_vc = torch.nn.Parameter(torch.zeros(len(Variation), len(Call)))
+        # The priors are frozen Parameters: the M step sets them, so gradients would pile up with nothing to use or clear
+        # them.
+        self.log_priors_vc = Parameter(torch.zeros(len(Variation), len(Call)), requires_grad=False)
         with torch.no_grad():
             self.log_priors_vc[:, Call.SOMATIC] = variant_log_prior
             self.log_priors_vc[:, Call.ARTIFACT] = artifact_log_prior
@@ -257,10 +259,12 @@ class PosteriorModelPriors(nn.Module):
 
         # context and substitution dependent (the 3 r's stand for ref context, the 'a' is for alt base)
         # we have 5 values just in case there is a D in the ref context (an indel next to a SNV, perhaps)
-        self.somatic_snv_log_priors_rrra = Parameter(variant_log_prior * torch.ones((5, 5, 5, 5), device=self._device))
+        self.somatic_snv_log_priors_rrra = Parameter(
+            variant_log_prior * torch.ones((5, 5, 5, 5), device=self._device), requires_grad=False
+        )
         self.use_context_dependent_artifact_priors = context_dependent_artifact_priors
         self.artifact_snv_log_priors_rrra = Parameter(
-            artifact_log_prior * torch.ones((5, 5, 5, 5), device=self._device)
+            artifact_log_prior * torch.ones((5, 5, 5, 5), device=self._device), requires_grad=False
         )
 
         # the offsets of the log priors of each variant type in each stratum of prior_strata_b, zero until the M step
