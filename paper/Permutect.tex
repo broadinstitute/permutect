@@ -227,13 +227,6 @@ The artifact model composes several of these gated MLP blocks to obtain final tr
     \left( \left\{ \mathbf{r}_i^\prime  \right\}, \left\{ \mathbf{a}_i^\prime  \right\} \right) = \mathrm{gMLP} \circ \dots \circ \mathrm{gMLP} \left( \left\{ \mathbf{r}_i^{(2)}  \right\}, \left\{ \mathbf{a}_i^{(2)} \right\} \right).
 \end{equation}
 
-\begin{figure}[h]
-    \centering
-    \includegraphics[width=0.5\textwidth]{Figures/set-pooling.png}
-    \caption{Pooling a set of transformed reads into a single representation vector for the candidate variant.}
-    \label{fig:pooling}
-\end{figure}
-
 At this point we have transformed sets of ref and alt reads in a permutation-invariant manner, but we still need to reduce the set of transformed reads into a scalar.  Permutect achieves this with a generative likelihood model that assumes reads are conditionally i.i.d. given a discrete variable indicating different varieties of artifacts.  Each potential variant has a one-hot indicator variable $\mathbf{z}$ such that $z_0 = 1$ for non-artifacts and $z_k = 1$ for artifacts of type $k = 1, 2 \ldots K$.  If $z_0 = 1$, alt reads are assumed to follow an origin-centered normal distribution:
 \begin{equation}
 \mathbf{a} \sim N(\mathbf{0}, \mathbf{\Sigma}), \label{eq:nonart}
