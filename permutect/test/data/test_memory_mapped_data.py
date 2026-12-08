@@ -4,6 +4,7 @@ import itertools
 import math
 import os
 import pickle
+import random
 import shutil
 import tarfile
 from collections import defaultdict
@@ -160,11 +161,24 @@ def test_reads_dataset_gives_each_datum_its_reads(monkeypatch):
     data = [make_datum(index, num_reads) for index, num_reads in enumerate(read_counts)]
     dataset = ReadsDataset(MemoryMappedData.from_generator(data, estimated_num_data=7, estimated_num_reads=13))
     # load the data into RAM in three chunks, as when they don't all fit
-    memory = SimpleNamespace(available=4 * dataset.memory_mapped_data.num_bytes(), percent=50.0)
+    memory = SimpleNamespace(total=4 * dataset.memory_mapped_data.num_bytes(), percent=50.0)
     monkeypatch.setattr(psutil, "virtual_memory", lambda: memory)
 
     iterated = sorted(dataset, key=lambda datum: datum.get(Data.POSITION))
     assert_same_data(MemoryMappedData.from_generator(iterated, 7, 13), data)
+
+
+def test_reads_dataset_order_does_not_depend_on_free_memory(monkeypatch):
+    data = [make_datum(index, num_reads) for index, num_reads in enumerate([2, 0, 3, 1, 4, 2, 1, 3])]
+    dataset = ReadsDataset(MemoryMappedData.from_generator(data, estimated_num_data=8, estimated_num_reads=16))
+    num_bytes = dataset.memory_mapped_data.num_bytes()
+    orders = []
+    for available in (num_bytes, 100 * num_bytes):
+        memory = SimpleNamespace(total=4 * num_bytes, available=available, percent=50.0)
+        monkeypatch.setattr(psutil, "virtual_memory", lambda: memory)
+        random.seed(0)
+        orders.append([datum.get(Data.POSITION) for datum in dataset])
+    assert orders[0] == orders[1]
 
 
 def test_reads_dataset_counts_its_data(monkeypatch):
@@ -274,7 +288,7 @@ def test_reads_dataset_shards_share_the_memory(monkeypatch, capsys):
     # as many chunks as all the data in a single process
     data = [make_datum(index, num_reads) for index, num_reads in enumerate([2, 0, 3, 1, 4, 2, 1, 3])]
     memory_mapped_data = MemoryMappedData.from_generator(data, estimated_num_data=8, estimated_num_reads=16)
-    memory = SimpleNamespace(available=4 * memory_mapped_data.num_bytes(), percent=50.0)
+    memory = SimpleNamespace(total=4 * memory_mapped_data.num_bytes(), percent=50.0)
     monkeypatch.setattr(psutil, "virtual_memory", lambda: memory)
 
     iterate_as_worker(ReadsDataset(memory_mapped_data), 0, 1, monkeypatch)
@@ -391,7 +405,7 @@ def test_reads_dataset_selects_its_folds_without_copying(num_folds, folds_to_use
     dataset = ReadsDataset(memory_mapped_data, num_folds, folds_to_use)
     assert dataset.memory_mapped_data is memory_mapped_data
 
-    memory = SimpleNamespace(available=memory_mapped_data.num_bytes(), percent=50.0)
+    memory = SimpleNamespace(total=memory_mapped_data.num_bytes(), percent=50.0)
     monkeypatch.setattr(psutil, "virtual_memory", lambda: memory)
     iterated = sorted(dataset, key=lambda datum: datum.get(Data.POSITION))
     expected = [datum for index, datum in enumerate(data) if folds_to_use is None or index % num_folds in folds_to_use]
