@@ -246,8 +246,8 @@ The haplotype and info vectors are then concatenated onto each ref and alt read,
 
 \begin{figure}[h]
     \centering
-    \includegraphics[width=\columnwidth]{Figures/sets-part.png}
-    \caption{Symmetric gated MLP block for attention between ref and alt reads.  For clarity, only one transformed ref read and one alt read are shown in the output.  [TODO: redraw to match the equations: remove the $\beta_{xy}$ arrow, relabel $\beta_{xx}, \beta_{yy}, \beta_{yx}$ as $\beta_x, \beta_y, \gamma$, show the gates' $1+$ and the output projections, and fix the $v_{x3}$ label.]}
+    \input{Figures/gated-mlp-block}
+    \caption{One symmetric gated MLP block.  The stacked plates stand for every ref read $\mathbf{x}_i$ and every alt read $\mathbf{y}_i$, each processed identically.  The $\mathbf{v}$ vectors are averaged over all reads of each kind into the mean fields $\bar{\mathbf{v}}_x$, which includes the learned pseudo-read $w\boldsymbol{\rho}$, and $\bar{\mathbf{v}}_y$.  Each read's gate $\mathbf{g}$ combines its own $\mathbf{v}$ with the mean fields through the learned scalars $\alpha$, $\beta$, and $\gamma$; only the ref mean field reaches the alt reads' gates.  The gated $\mathbf{u}$ is projected back to the input dimension and added to the read.}
     \label{fig:gated_mlp}
 \end{figure}
 
