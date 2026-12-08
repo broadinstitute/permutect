@@ -243,7 +243,7 @@ According to conditional independence, we sum the log-likelihoods of all alt rea
 where $p_0$ and $p_k$ are the non-artifact and type-$k$ artifact densities above and $i$ runs over alt reads.  To keep extreme logits from destabilizing training, Permutect outputs $20 \tanh(\ell / 20)$.  In addition to conveniently and efficiently reducing the set of reads to a single binary logit for the variant as a whole, this generative approach automatically encodes a correct probabilistic treatment of different quantities of evidence and numbers of supporting reads.  Permutect is more confident of predictions based on more reads.  This is worth stressing: a trained Permutect model is not only accurate, its predictions are well-calibrated and its degree of confidence can be trusted.
 
 
-\section*{Training the artifact model}
+\subsection*{Training the artifact model}
 For labeled data the artifact model is trained with the usual cross-entropy loss function.  Unlabeled data are given an entropy-minimization loss function that promotes clustering:
 \begin{equation}
     \mathrm{entropy}(\mathrm{logit}) = -p \log(p) - (1-p) \log(1-p),
