@@ -135,12 +135,12 @@ Additionally, the SEQC2 cell line was prepared in FFPE conditions with different
   \label{fig:seqc2-ffpe-wgs}
 \end{figure*}
 
-% Put this where you want the figure
-\begin{figure}[htbp]
-  \dummyfig{Placeholder: SEQC2 tumor purity titration}
-  \caption{Sensitivity, precision, and $F_1$ scores on the SEQC2 tumor purity titration: tumor (HCC1395) and normal (HCC1395BL) DNA mixed at tumor:normal ratios of 1:0, 3:1, 1:1, 1:4, 1:9, and 1:19 (100\% to 5\% tumor), sequenced to 100x WGS and subsampled to 50x and 30x.  Separate plots for SNV/indel and for each depth.  x-axis is tool (with multiple bars per tool for the tumor:normal ratios), y-axis is sensitivity, precision, $F_1$.}
-  \label{fig:placeholder}
-\end{figure}
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-purity.pdf}
+  \caption{\textbf{\reporttitle{seqc2-purity}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on the SEQC2 tumor purity titration: HCC1395 tumor DNA mixed with its matched normal, HCC1395BL, at tumor:normal ratios of 1:0, 3:1, 1:1, 1:4, 1:9, and 1:19 (100\% to 5\% tumor), sequenced to 100x (PCR-free whole genomes), each paired with the pure normal.  The truth set is the full SEQC2 truth set, so dilution lowers every caller's recall.  The same titration subsampled to 50x and 30x, and DeepSomatic on chromosome 1, are in the supplementary figures.  \reportmissing{seqc2-purity}}
+  \label{fig:seqc2-purity}
+\end{figure*}
 
 \subsection*{Computational Resources}
 We compared Permutect's RAM requirements and runtime against other tools.
