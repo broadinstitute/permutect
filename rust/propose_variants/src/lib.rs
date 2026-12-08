@@ -18,6 +18,7 @@ mod likelihoods;
 mod outputs;
 mod permutect;
 mod pipeline;
+mod progress;
 mod read;
 mod reference;
 mod slippage_counts;
@@ -39,6 +40,7 @@ use intervals::{load_intervals, scatter};
 use io::reads::ReadsInputs;
 use io::vcf::VcfWriter;
 use permutect::PermutectWriter;
+use progress::Progress;
 use reference::Reference;
 use traversal::Traversal;
 
@@ -51,6 +53,7 @@ pub fn run(args: ProposeVariantsArgs) -> Result<()> {
     let intervals =
         load_intervals(&args.intervals, &args.exclude_intervals, &contigs, |contig| reference.has_contig(contig))?;
     let intervals = scatter(intervals, args.scatter_count, args.scatter_index)?;
+    let mut progress = Progress::new(&intervals);
     let mut traversal = Traversal::new(inputs, intervals, &args)?;
     let is_normal = traversal.is_normal().to_vec();
     let mut writer = VcfWriter::create(&args.output, &contigs, traversal.samples(), &is_normal)?;
@@ -64,6 +67,7 @@ pub fn run(args: ProposeVariantsArgs) -> Result<()> {
         |caller, job| caller.call(job),
         |submit| {
             traversal.for_each_region(|region| {
+                progress.reached(&region.span, &contigs, active_regions);
                 if !region.is_active {
                     return Ok(());
                 }

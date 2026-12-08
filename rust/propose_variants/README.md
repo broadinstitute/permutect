@@ -39,7 +39,9 @@ every sample of an input a normal.  `--alleles given.vcf` force-calls the allele
 `--force-call-filtered-alleles` those of its filtered records too.  `-XL` excludes intervals, in the same forms as `-L`,
 from those to call.  `--scatter-count N --scatter-index i` calls only the i-th, from 0, of N scatters of the intervals
 with nearly equal numbers of bases.  `--linked-de-bruijn-graph` is accepted and does nothing.  Regions are called on
-`--threads` threads; the output doesn't depend on their number.
+`--threads` threads; the output doesn't depend on their number.  Every 5 minutes at most, propose_variants logs how far
+it has got: the end of its latest region, the share of the intervals' bases up to there, and the active regions so
+far, so a run that stops logging has stalled.
 
 ### Reading from buckets
 
