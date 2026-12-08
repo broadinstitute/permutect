@@ -283,6 +283,8 @@ is essentially the tumor log odds (TLOD) output of \texttt{propose\_variants}.  
 
 A normal artifact is an artifact that appears in both the tumor and the matched normal; like an artifact it receives the artifact model's logit, and its tumor allele fraction is tied to the normal's.  Contamination means that the sample is homozygous for the reference allele and its alt reads come from another individual's DNA, at the contamination fraction estimated during segmentation.  Polymerase slippage is the insertion or deletion of a repeat unit of a short tandem repeat during amplification, whose allele fractions follow a fixed beta-binomial or slip rates learned from a sample sequenced like the tumor.  [TODO: this paragraph is AI-generated and needs to be rewritten.]
 
+Finally, Permutect filters each variant whose probability of not being somatic exceeds a threshold, chosen separately for each variant type to maximize the expected $F_1$ score implied by the posterior probabilities, and names the filter after the variant's most likely non-somatic call.  [TODO: the preceding sentence is AI-generated and needs to be rewritten.]
+
 \begin{acknowledgements}
 We acknowledge Giles Hall for suggesting the use of memory-mapped datasets.
 \end{acknowledgements}
