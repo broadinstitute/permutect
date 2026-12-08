@@ -53,6 +53,7 @@ from permutect.data.datum import FLOAT_DTYPE
 from permutect.data.datum import INTEGER_DTYPE
 from permutect.data.datum import NUMBER_OF_BYTES_IN_PACKED_READ
 from permutect.data.datum import Data
+from permutect.data.datum import allele_key_halves
 from permutect.data.datum import gatk_variant_features
 from permutect.data.datum import get_data_field
 from permutect.data.datum import set_data_field_column
@@ -243,7 +244,7 @@ def read_raw_stacked_data(segments: Iterable[PlainTextSegment], generator: torch
     labels, sources, ref_counts, alt_counts, variant_lines, ref_sequences, info_lines, *last_lines = zip(*records)
     original_counts_lines, seq_error_lines, normal_seq_error_lines = last_lines
     variants = [variant_columns(line, ref_sequence) for line, ref_sequence in zip(variant_lines, ref_sequences)]
-    contigs, positions, variant_types, str_info, haplotypes, ref_base5s, alt_base5s = zip(*variants)
+    contigs, positions, variant_types, str_info, haplotypes, ref_base5s, alt_base5s, allele_keys = zip(*variants)
 
     # each datum's reads, or, for those with more ref or alt reads than the caps, a random choice of its ref reads and
     # of its alt reads.  The rows of the reads of data in between, which are all kept, are kept in runs.
@@ -275,6 +276,7 @@ def read_raw_stacked_data(segments: Iterable[PlainTextSegment], generator: torch
     original_depths, original_alt_counts, original_normal_depths, original_normal_alt_counts = np.array(
         [line.split() for line in original_counts_lines], dtype=np.int64
     ).T
+    allele_keys_high, allele_keys_low = allele_key_halves(np.array(allele_keys, dtype=np.int64))
     fields = {
         Data.REF_COUNT: kept_ref_counts,
         Data.ALT_COUNT: kept_alt_counts,
@@ -289,6 +291,8 @@ def read_raw_stacked_data(segments: Iterable[PlainTextSegment], generator: torch
         Data.POSITION: positions,
         Data.REF_ALLELE_AS_BASE_5: ref_base5s,
         Data.ALT_ALLELE_AS_BASE_5: alt_base5s,
+        Data.ALLELE_KEY_HIGH: allele_keys_high,
+        Data.ALLELE_KEY_LOW: allele_keys_low,
         Data.SEQ_ERROR_LOG_LK: [read_float(line) for line in seq_error_lines],
         Data.NORMAL_SEQ_ERROR_LOG_LK: [read_float(line) for line in normal_seq_error_lines],
     }

@@ -373,10 +373,10 @@ def test_data_saved_in_an_older_layout_fail_to_load(tmp_path):
         MemoryMappedData.load_from_tarfile(old_path)
 
 
-def test_vcf_annotation_of_variants_with_the_same_truncated_alleles(tmp_path):
-    # two long insertions that differ only after the 13 bases to which alleles are truncated have the same keys.  Their
-    # datum gets the values of the later record, and is a known artifact if either record has an artifact filter, as when
-    # the annotations were in dicts
+def test_vcf_annotation_of_long_alleles_and_duplicate_records(tmp_path):
+    # two long insertions at one position that differ only after the 13 bases of each allele that a Datum keeps get the
+    # values of their own records.  A variant's duplicate records give its datum the values of the later record, and make
+    # it a known artifact if either record has an artifact filter, as when the annotations were in dicts.
     insertion = "C" + "AG" * 6
     vcf = tmp_path / "variants.vcf"
     vcf.write_text(
@@ -385,15 +385,22 @@ def test_vcf_annotation_of_variants_with_the_same_truncated_alleles(tmp_path):
         + "\n"
         + vcf_line("C", insertion + "T", pos=100, info="POPAF=5")
         + "\n"
+        + vcf_line("C", "T", pos=200, filters="germline", info="POPAF=3")
+        + "\n"
+        + vcf_line("C", "T", pos=200, info="POPAF=5")
+        + "\n"
     )
-    data = [make_datum_with_alleles(0, 100, "C", insertion + "A")]
-    memory_mapped_data = MemoryMappedData.from_generator(data, estimated_num_data=1, estimated_num_reads=3)
+    variants = [(100, "C", insertion + "A"), (100, "C", insertion + "T"), (200, "C", "T")]
+    data = [make_datum_with_alleles(0, pos, ref, alt) for pos, ref, alt in variants]
+    memory_mapped_data = MemoryMappedData.from_generator(data, estimated_num_data=3, estimated_num_reads=9)
     annotated = memory_mapped_data.make_vcf_annotate_memory_mapped_data(
         str(vcf), {0: "chr1"}, artifact_filters={"germline"}
     )
-    [datum] = list(annotated.generate())
-    assert float(datum.get(Data.LOG_ALLELE_FREQUENCY)) == pytest.approx(-math.log(10) * 5, rel=1e-2)
-    assert math.isinf(float(datum.get(Data.CACHED_ARTIFACT_LOGIT)))
+    annotated_data = list(annotated.generate())
+    log_allele_frequencies = [float(datum.get(Data.LOG_ALLELE_FREQUENCY)) for datum in annotated_data]
+    assert log_allele_frequencies == pytest.approx([-math.log(10) * popaf for popaf in (3, 5, 5)], rel=1e-2)
+    artifacts = [math.isinf(float(datum.get(Data.CACHED_ARTIFACT_LOGIT))) for datum in annotated_data]
+    assert artifacts == [True, False, True]
 
 
 @pytest.mark.parametrize("num_folds, folds_to_use", [(3, [0, 2]), (3, [1]), (1000, [7]), (3, None)])

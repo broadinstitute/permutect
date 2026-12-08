@@ -5,6 +5,7 @@ import enum
 import numpy as np
 import torch
 
+from permutect.utils.allele_utils import allele_key
 from permutect.utils.allele_utils import bases5_as_base_string
 from permutect.utils.allele_utils import bases_as_base5_int
 from permutect.utils.allele_utils import get_ref_and_alt_sequences
@@ -72,6 +73,10 @@ class Data(enum.Enum):
     POSITION = (LARGE_INTEGER_DTYPE, 10)  # NOTE: uint32 takes TWO uint16s!
     REF_ALLELE_AS_BASE_5 = (LARGE_INTEGER_DTYPE, 12)  # NOTE: uint32 takes TWO uint16s!
     ALT_ALLELE_AS_BASE_5 = (LARGE_INTEGER_DTYPE, 14)  # NOTE: uint32 takes TWO uint16s!
+    # the variant's allele_key, of its whole alleles, in two halves of 31 bits (see allele_key_halves): the base-5
+    # alleles above keep only 13 bases, which eg long deletions at one position share
+    ALLELE_KEY_HIGH = (LARGE_INTEGER_DTYPE, 16)
+    ALLELE_KEY_LOW = (LARGE_INTEGER_DTYPE, 18)
     # after this, at the end of the int16 array comes the sub-array containing the ref sequence haplotype
 
     # float array elements
@@ -135,8 +140,18 @@ Data.INFO_START_IDX = Data.NUM_SCALAR_FLOAT_ELEMENTS
 # The version of the layout of the int and float arrays, which saved data record, so that data saved with another
 # layout fail to load rather than being misread.  Version 2 added REPEAT_UNIT_LENGTH and REPEAT_LENGTH, which moved the
 # INFO vector, version 3 likewise added ALT_F1R2_COUNT, ALT_F2R1_COUNT and REPEAT_COUNT_CHANGE, and version 4
-# REF_F1R2_COUNT and REF_F2R1_COUNT.
-DATA_LAYOUT_VERSION = 4
+# REF_F1R2_COUNT and REF_F2R1_COUNT, and version 5 ALLELE_KEY_HIGH and ALLELE_KEY_LOW, which moved the haplotypes.
+DATA_LAYOUT_VERSION = 5
+
+
+def allele_key_halves(key):
+    """the high and low 31 bits of allele keys, which uint32 fields hold, unlike 32 bits (see uint32_to_two_int16s)"""
+    return key >> 31, key & (2**31 - 1)
+
+
+def allele_key_from_halves(high, low):
+    """the allele keys of halves from allele_key_halves: ints, numpy int64 arrays or long tensors"""
+    return (high << 31) | low
 
 
 def get_data_field(int_array, float_array, data_field: Data):
@@ -180,7 +195,8 @@ def set_data_field_column(int_array_ve: np.ndarray, float_array_ve: np.ndarray, 
 def gatk_variant_features(ref_sequence_string: str, ref_allele: str, alt_allele: str) -> tuple:
     """
     What a Datum derives from its variant's alleles and reference context: the STR info that follows GATK's info, the
-    ref and alt haplotypes concatenated, and the trimmed ref and alt alleles as base-5 integers
+    ref and alt haplotypes concatenated, the trimmed ref and alt alleles as base-5 integers, and the allele key, or 0,
+    matching nothing, for alleles that have none
     """
     # note: it is very important to trim here, as early as possible, because truncating to 13 or fewer bases
     # does not commute with trimming!!!  If we are not consistent about trimming first, dataset variants and
@@ -190,7 +206,9 @@ def gatk_variant_features(ref_sequence_string: str, ref_allele: str, alt_allele:
     ref_seq_array = make_1d_sequence_tensor(ref_sequence_string)
     ref_hap, alt_hap = get_ref_and_alt_sequences(ref_seq_array, trimmed_ref, trimmed_alt)
     assert len(ref_hap) == len(ref_seq_array) and len(alt_hap) == len(ref_seq_array)
-    return str_info, np.hstack((ref_hap, alt_hap)), bases_as_base5_int(trimmed_ref), bases_as_base5_int(trimmed_alt)
+    key = allele_key(ref_allele, alt_allele)
+    haplotypes = np.hstack((ref_hap, alt_hap))
+    return str_info, haplotypes, bases_as_base5_int(trimmed_ref), bases_as_base5_int(trimmed_alt), key or 0
 
 
 class Datum:
@@ -241,6 +259,10 @@ class Datum:
 
     def get_alt_allele(self) -> str:
         return bases5_as_base_string(self.get(Data.ALT_ALLELE_AS_BASE_5))
+
+    def get_allele_key(self) -> int:
+        """the allele_key of the variant's whole alleles, which preprocessing stored"""
+        return allele_key_from_halves(self.get(Data.ALLELE_KEY_HIGH), self.get(Data.ALLELE_KEY_LOW))
 
     def get_haplotypes_array_size(self):
         return len(self.int_array) - Data.NUM_SCALAR_INT_ELEMENTS

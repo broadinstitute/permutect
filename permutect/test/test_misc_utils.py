@@ -19,13 +19,13 @@ from permutect.data.datum import INTEGER_DTYPE
 from permutect.data.datum import RAW_READS_ARRAY_DTYPE
 from permutect.data.datum import Data
 from permutect.data.datum import Datum
+from permutect.data.datum import allele_key_halves
 from permutect.data.datum import gatk_variant_features
 from permutect.metrics.evaluation_metrics import EvaluationMetrics
 from permutect.metrics.loss_metrics import AccuracyMetrics
 from permutect.metrics.loss_metrics import LossMetrics
 from permutect.misc_utils import Timer
 from permutect.misc_utils import VcfEditor
-from permutect.misc_utils import allele_key
 from permutect.misc_utils import float_dtype
 from permutect.misc_utils import get_first_numeric_element
 from permutect.misc_utils import get_tumor_sample_index
@@ -38,6 +38,7 @@ from permutect.misc_utils import tumor_alt_orientation_counts
 from permutect.misc_utils import tumor_depths
 from permutect.misc_utils import tumor_ref_orientation_counts
 from permutect.misc_utils import vcf_contig_ranks
+from permutect.utils.allele_utils import allele_key
 from permutect.utils.enums import Epoch
 from permutect.utils.enums import Label
 from permutect.utils.enums import Variation
@@ -76,7 +77,7 @@ def make_datum(contig: int, position: int, ref: str, alt: str) -> Datum:
     # the ref allele goes in the middle of an odd-length reference context, as in GATK data
     flank = "GATCCTAGGATCCTAGGATC"
     ref_sequence = flank + ref + flank[: len(flank) + 1 - len(ref)]
-    str_info, haplotypes, ref_base5, alt_base5 = gatk_variant_features(ref_sequence, ref, alt)
+    str_info, haplotypes, ref_base5, alt_base5, key = gatk_variant_features(ref_sequence, ref, alt)
     int_array = np.zeros(Data.NUM_SCALAR_INT_ELEMENTS + len(haplotypes), dtype=INTEGER_DTYPE)
     int_array[Data.HAPLOTYPES_START_IDX :] = haplotypes
     float_array = np.full(Data.NUM_SCALAR_FLOAT_ELEMENTS + 3 + len(str_info), np.nan, dtype=FLOAT_DTYPE)
@@ -92,6 +93,8 @@ def make_datum(contig: int, position: int, ref: str, alt: str) -> Datum:
         Data.POSITION: position,
         Data.REF_ALLELE_AS_BASE_5: ref_base5,
         Data.ALT_ALLELE_AS_BASE_5: alt_base5,
+        Data.ALLELE_KEY_HIGH: allele_key_halves(key)[0],
+        Data.ALLELE_KEY_LOW: allele_key_halves(key)[1],
         Data.SEQ_ERROR_LOG_LK: 0.0,
         Data.NORMAL_SEQ_ERROR_LOG_LK: 0.0,
     }
@@ -147,17 +150,16 @@ def test_allele_keys():
     assert allele_key("CGG", "TGG") == allele_key("C", "T") and allele_key("ACGT", "AT") == allele_key("ACG", "A")
     assert allele_key("CTT", "CT") == allele_key("CT", "C") != allele_key("C", "C")
 
-    # alleles of 13 bases are kept whole, and longer ones are truncated to 13 bases
+    # alleles are kept whole, however long, unlike the 13 bases of each allele that a Datum keeps
     insertion_13 = "A" + "C" * 12
-    assert allele_key("A", insertion_13 + "G") == allele_key("A", insertion_13) != allele_key("A", insertion_13[:-1])
+    assert allele_key("A", insertion_13 + "G") != allele_key("A", insertion_13) != allele_key("A", insertion_13[:-1])
     long_insertion = "A" + "CGT" * 10
-    assert allele_key("A", long_insertion) == allele_key("A", long_insertion[:13] + "A")
-    assert allele_key(long_insertion, "A") == allele_key(long_insertion[:13] + "A", "A")
+    assert allele_key("A", long_insertion) != allele_key("A", long_insertion[:13] + "A")
+    assert allele_key(long_insertion, "A") != allele_key(long_insertion[:13] + "A", "A")
 
-    # trimming comes before truncation.  Truncating first would give CAAAAAAAAAAAG, which trimming against the ref allele
-    # CG would then shorten to CAAAAAAAAAAA.
-    assert allele_key("CG", "C" + "A" * 11 + "GTG") == allele_key("C", "C" + "A" * 11 + "G")
-    assert allele_key("CG", "C" + "A" * 11 + "GTG") != allele_key("C", "C" + "A" * 11)
+    # long alleles are trimmed too.  Truncated to 13 bases, CAAAAAAAAAAAGT would match CAAAAAAAAAAAG.
+    assert allele_key("CG", "C" + "A" * 11 + "GTG") == allele_key("C", "C" + "A" * 11 + "GT")
+    assert allele_key("CG", "C" + "A" * 11 + "GTG") != allele_key("C", "C" + "A" * 11 + "G")
 
     # alleles with a base other than A, C, G or T, which no datum has, have no key
     assert allele_key("N", "A") is None and allele_key("A", "AN") is None
@@ -170,13 +172,15 @@ MATCHED_VARIANTS = [
     ("chr1", 300, "C", "CTT"),
     ("chr1", 400, "CGG", "TGG"),
     ("chr1", 500, "C", "C" + "AGT" * 6),
-    ("chr1", 600, "CG", "C" + "A" * 11 + "GTG"),  # the datum must also trim before truncating
+    ("chr1", 600, "CG", "C" + "A" * 11 + "GTG"),  # the datum must also trim a long allele
     ("chr1", 700, "CAG", "C"),  # two deletions at one position, eg from a split multiallelic site
     ("chr1", 700, "CA", "C"),
-    ("chr1", 800, "C" + "AGT" * 6, "C"),  # the datum truncates the ref allele of a long deletion
+    ("chr1", 800, "C" + "AGT" * 6, "C"),  # the datum keeps only 13 bases of the ref allele of a long deletion
     ("chr1", 900, "AT", "GC"),  # an MNV
     ("chr1", 900, "AT", "GT"),  # an SNV at the MNV's first base, padded as at a split multiallelic site
     ("chr1", 901, "T", "C"),  # an SNV at the MNV's second base
+    ("chr1", 1000, "C" + "AGT" * 6, "C"),  # two long deletions at one position that share their first 13 bases
+    ("chr1", 1000, "C" + "AGT" * 7, "C"),
     ("chrX", 150_000_000, "C", "T"),
 ]
 
@@ -195,8 +199,7 @@ def test_vcf_and_dataset_keys_agree(tmp_path):
         datum = make_datum(contig_indices[chrom], pos, ref, alt)
         rank = contig_indices[chrom]
         vcf_key = (position_key(rank, v.POS), allele_key(v.REF, v.ALT[0]))
-        datum_alleles = allele_key(datum.get_ref_allele(), datum.get_alt_allele())
-        assert vcf_key == (position_key(rank, datum.get(Data.POSITION)), datum_alleles)
+        assert vcf_key == (position_key(rank, datum.get(Data.POSITION)), datum.get_allele_key())
         keys.append(vcf_key)
     assert len(set(keys)) == len(MATCHED_VARIANTS)
     assert [key for key, _ in keys] == sorted(key for key, _ in keys)
