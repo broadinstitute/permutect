@@ -152,6 +152,23 @@ Additionally, the SEQC2 cell line was prepared in FFPE conditions with different
   \label{fig:giab-hg008}
 \end{figure*}
 
+\subsection*{SMaHT COLO829}
+[TODO: describe the SMaHT COLO829 evaluations (Figures~\ref{fig:smaht-colo829-aviti} and~\ref{fig:smaht-colo829blt50}).]
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/smaht-colo829-aviti.pdf}
+  \caption{\textbf{\reporttitle{smaht-colo829-aviti}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on SMaHT's COLO829 benchmark: the melanoma cell line COLO829 with the lymphoblastoid cell line COLO829BL of the same individual as its normal, sequenced on Element AVITI (PCR-free whole genomes).  The truth set is SMaHT's for the pure tumor.  \reportmissing{smaht-colo829-aviti}}
+  \label{fig:smaht-colo829-aviti}
+\end{figure*}
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/smaht-colo829blt50.pdf}
+  \caption{\textbf{\reporttitle{smaht-colo829blt50}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on SMaHT's COLO829BLT50, a mixture of one part COLO829 cells to 50 parts COLO829BL (about 2\% tumor), sequenced by five centers on NovaSeq X, each paired with the same COLO829BL normal.  The truth set is SMaHT's for the pure tumor, with real mutations of the mixture's cells that it leaves out masked.  Each panel's y axis runs from 0 to just above its tallest bar.  VarNet and DeepSomatic, and Strelka2 on three of the pairs, were run on chromosome 1 only to save cost; those runs are compared in the supplementary figures.  \reportmissing{smaht-colo829blt50}}
+  \label{fig:smaht-colo829blt50}
+\end{figure*}
+
 \subsection*{Computational Resources}
 We compared the cost and the memory of each caller's complete Terra workflow, per pair (Figures~\ref{fig:cost} and~\ref{fig:memory}).
 
