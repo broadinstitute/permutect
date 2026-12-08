@@ -1,0 +1,68 @@
+% learn_read_orientation_model (Supplement, "Auxiliary tools"): (a) why damage to one strand of the original DNA gives
+% alt reads in one read-pair orientation, unlike a real variant; (b) the generative model of a site's reads by
+% orientation.  TikZ, \input from Permutect.tex; full text width.
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+    base/.style={draw=black!45, line width=0.3pt, minimum width=0.3cm, minimum height=0.3cm, inner sep=0pt,
+                 font=\ttfamily\scriptsize},
+    read/.style={line width=1.6pt, -{Stealth[length=1.6mm, width=2.2mm]}},
+    box/.style={draw=black!70, line width=0.4pt, rounded corners=1.5pt, fill=black!4, align=left, inner sep=3pt,
+                execute at begin node={\hyphenpenalty=10000}},
+    flow/.style={-{Stealth[length=1.3mm]}, line width=0.4pt, black!70}]
+  \definecolor{plusc}{HTML}{2A78D6}
+  \definecolor{minusc}{HTML}{8E6BBF}
+  \definecolor{altc}{HTML}{EB6834}
+
+  % ---------------------------------------------------------------- (a) one-strand damage
+  \node[anchor=west, inner sep=1pt] at (-0.1, 0.55) {(a) damage to one strand of the original DNA};
+  % the original fragment: + strand above, - strand below; the C of ACG on the + strand is deaminated
+  \node[anchor=east, plusc!80!black] at (0.95, 0) {+ strand 5$'$};
+  \node[anchor=east, minusc!80!black] at (0.95, -0.36) {$-$ strand 3$'$};
+  \foreach \b [count=\k from 0] in {T, A, C, G, A, T} \node[base, fill=plusc!12] at (1.15 + 0.3 * \k, 0) {\b};
+  \foreach \b [count=\k from 0] in {A, T, G, C, T, A} \node[base, fill=minusc!12] at (1.15 + 0.3 * \k, -0.36) {\b};
+  \node[base, fill=altc!40] at (1.15 + 0.3 * 2, 0) {U};
+  \node[anchor=west, plusc!80!black] at (2.95, 0) {3$'$};
+  \node[anchor=west, minusc!80!black] at (2.95, -0.36) {5$'$};
+  \node[anchor=west, align=left, altc!80!black] at (3.35, -0.18) {C$\to$U on the + strand\\(deamination, eg FFPE)};
+
+  % sequencing: read pairs descended from each strand
+  \draw[flow] (1.9, -0.65) -- (1.9, -1.05);
+  \node[anchor=west, black!60] at (2.05, -0.85) {library preparation and sequencing};
+  % F1R2 pairs: from the + strand, read 1 forward; they read the damaged base as T
+  \foreach \y in {-1.35, -1.6, -1.85} {
+    \draw[read, plusc] (0.5, \y) -- (2.0, \y);
+    \draw[read, plusc!55] (4.1, \y) -- (2.6, \y);
+  }
+  \foreach \y in {-1.35, -1.6} \fill[altc] (1.75, \y) circle (0.075);
+  \node[anchor=west, align=left] at (4.3, -1.6) {F1R2 pairs (read 1 forward): from the\\+ strand, so some read the alt base T};
+  % F2R1 pairs: from the - strand, read 1 reverse; they read the undamaged G as the reference
+  \foreach \y in {-2.3, -2.55, -2.8} {
+    \draw[read, minusc!55] (0.5, \y) -- (2.0, \y);
+    \draw[read, minusc] (4.1, \y) -- (2.6, \y);
+  }
+  \node[anchor=west, align=left] at (4.3, -2.55) {F2R1 pairs (read 1 reverse): from the\\$-$ strand, so none do};
+  \node[anchor=north west, align=left, inner sep=1pt] at (0.4, -3.15)
+    {damage: alt reads in one orientation only, eg 9 of 20 F1R2 reads and 0 of 18 F2R1;\\
+     a real variant: in both, like all the reads, eg 5 of 20 and 4 of 18};
+
+  % ---------------------------------------------------------------- (b) the generative model
+  % each box hangs below the previous one, so that their heights follow their text
+  \node[anchor=west, inner sep=1pt] at (9.6, 0.55) {(b) the model of a site of context $c$ and alt base $x$};
+  \node[box, anchor=north west, text width=7.2cm] (capture) at (9.6, 0.25)
+    {\textbf{capture:} hybrid capture splits the $d$ reads unequally between the strands,
+     $n_1 \sim \mathrm{BetaBinomial}(d)$ F1R2 and $n_2 = d - n_1$ F2R1, by the sample's capture bias};
+  \node[box, anchor=north, text width=7.2cm] (damage) at ($(capture.south) + (0, -0.28)$)
+    {\textbf{damage:} each strand is damaged at its own rate, $r_+$ by $c \to x$ and $r_-$ by
+     $\mathrm{rc}(c) \to \mathrm{rc}(x)$; each of the 192 processes has a beta distribution of rates, with a
+     shared hierarchical prior};
+  \node[box, anchor=north, text width=7.2cm] (genotype) at ($(damage.south) + (0, -0.28)$)
+    {\textbf{genotype:} hom ref, germline het, somatic het, or hom alt, with priors learned for each context and its
+     reverse complement};
+  \node[box, anchor=north, text width=7.2cm] (alt) at ($(genotype.south) + (0, -0.28)$)
+    {\textbf{alt reads:} hom ref: $a_1 \sim \mathrm{Bin}(n_1, r_+)$, $a_2 \sim \mathrm{Bin}(n_2, r_-)$, so damage
+     on one strand puts the alt reads in one orientation; a real variant: $a_1 \sim \mathrm{Bin}(n_1, f)$,
+     $a_2 \sim \mathrm{Bin}(n_2, f)$ with one allele fraction $f$ for both};
+  \foreach \from/\to in {capture/damage, damage/genotype, genotype/alt} \draw[flow] (\from.south) -- (\to.north);
+  \node[anchor=north west, align=left, inner sep=1pt] at ($(alt.south west) + (0, -0.12)$)
+    {EM fits the priors and damage distributions to the sample's counts;\\
+     \texttt{filter\_variants} adds damage to the sequencing-error likelihood};
+\end{tikzpicture}
