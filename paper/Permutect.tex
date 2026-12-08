@@ -117,28 +117,28 @@ Additionally, the SEQC2 cell line was prepared in FFPE conditions with different
 \begin{figure*}[tbp]
   \centering
   \includegraphics[scale=0.98]{Figures/report/seqc2-wes-wgs.pdf}
-  \caption{\textbf{\reporttitle{seqc2-wes-wgs}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on SEQC2 HCC1395 replicate tumor--normal pairs: whole exomes (HiSeq 4000 and HiSeq 2500) and whole genomes (HiSeq 4000 and NovaSeq 6000).  Boxes span the interquartile range of the pairs, with a line at the median and a point per pair.  DeepSomatic, which was trained on these samples, is compared with the other callers on chromosome 1 in the supplementary figures.  \reportmissing{seqc2-wes-wgs}}
+  \caption{\textbf{\reporttitle{seqc2-wes-wgs}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on SEQC2 HCC1395 replicate tumor--normal pairs: whole exomes (HiSeq 4000 and HiSeq 2500) and whole genomes (HiSeq 4000 and NovaSeq 6000).  Boxes span the interquartile range of the pairs, with a line at the median and a point per pair.  DeepSomatic, which was trained on these samples, is compared with the other callers on chromosome 1 in Figure~\ref{fig:seqc2-wes-wgs-chr1}.  \reportmissing{seqc2-wes-wgs}}
   \label{fig:seqc2-wes-wgs}
 \end{figure*}
 
 \begin{figure*}[tbp]
   \centering
   \includegraphics[scale=0.98]{Figures/report/seqc2-ffpe-wes.pdf}
-  \caption{\textbf{\reporttitle{seqc2-ffpe-wes}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on SEQC2 HCC1395 FFPE whole exomes, one tumor--normal pair per digestion time (1, 2, 6, and 24 hours), each tumor paired with a normal of the same digestion time.  The 24-hour tumor is paired with another sequencing center's library of the same normal sample, because the matched normal library contains about 7\% tumor DNA, and is evaluated only where that normal has at least 10 reads.  DeepSomatic is compared on chromosome 1 in the supplementary figures.  \reportmissing{seqc2-ffpe-wes}}
+  \caption{\textbf{\reporttitle{seqc2-ffpe-wes}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on SEQC2 HCC1395 FFPE whole exomes, one tumor--normal pair per digestion time (1, 2, 6, and 24 hours), each tumor paired with a normal of the same digestion time.  The 24-hour tumor is paired with another sequencing center's library of the same normal sample, because the matched normal library contains about 7\% tumor DNA, and is evaluated only where that normal has at least 10 reads.  DeepSomatic is compared on chromosome 1 in Figure~\ref{fig:seqc2-ffpe-wes-chr1}.  \reportmissing{seqc2-ffpe-wes}}
   \label{fig:seqc2-ffpe-wes}
 \end{figure*}
 
 \begin{figure*}[tbp]
   \centering
   \includegraphics[scale=0.98]{Figures/report/seqc2-ffpe-wgs.pdf}
-  \caption{\textbf{\reporttitle{seqc2-ffpe-wgs}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on SEQC2 HCC1395 FFPE whole genomes, one tumor--normal pair per digestion time (1, 2, 6, and 24 hours), each tumor paired with its normal.  DeepSomatic is compared on chromosome 1 in the supplementary figures.  \reportmissing{seqc2-ffpe-wgs}}
+  \caption{\textbf{\reporttitle{seqc2-ffpe-wgs}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on SEQC2 HCC1395 FFPE whole genomes, one tumor--normal pair per digestion time (1, 2, 6, and 24 hours), each tumor paired with its normal.  DeepSomatic is compared on chromosome 1 in Figure~\ref{fig:seqc2-ffpe-wgs-chr1}.  \reportmissing{seqc2-ffpe-wgs}}
   \label{fig:seqc2-ffpe-wgs}
 \end{figure*}
 
 \begin{figure*}[tbp]
   \centering
   \includegraphics[scale=0.98]{Figures/report/seqc2-purity.pdf}
-  \caption{\textbf{\reporttitle{seqc2-purity}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on the SEQC2 tumor purity titration: HCC1395 tumor DNA mixed with its matched normal, HCC1395BL, at tumor:normal ratios of 1:0, 3:1, 1:1, 1:4, 1:9, and 1:19 (100\% to 5\% tumor), sequenced to 100x (PCR-free whole genomes), each paired with the pure normal.  The truth set is the full SEQC2 truth set, so dilution lowers every caller's recall.  The same titration subsampled to 50x and 30x, and DeepSomatic on chromosome 1, are in the supplementary figures.  \reportmissing{seqc2-purity}}
+  \caption{\textbf{\reporttitle{seqc2-purity}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on the SEQC2 tumor purity titration: HCC1395 tumor DNA mixed with its matched normal, HCC1395BL, at tumor:normal ratios of 1:0, 3:1, 1:1, 1:4, 1:9, and 1:19 (100\% to 5\% tumor), sequenced to 100x (PCR-free whole genomes), each paired with the pure normal.  The truth set is the full SEQC2 truth set, so dilution lowers every caller's recall.  DeepSomatic is compared on chromosome 1 in Figure~\ref{fig:seqc2-purity-chr1}, and the same titration subsampled to 50x and 30x is in Figures~\ref{fig:seqc2-purity-50x}--\ref{fig:seqc2-purity-30x-chr1}.  \reportmissing{seqc2-purity}}
   \label{fig:seqc2-purity}
 \end{figure*}
 
@@ -165,7 +165,7 @@ Additionally, the SEQC2 cell line was prepared in FFPE conditions with different
 \begin{figure*}[tbp]
   \centering
   \includegraphics[scale=0.98]{Figures/report/smaht-colo829blt50.pdf}
-  \caption{\textbf{\reporttitle{smaht-colo829blt50}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on SMaHT's COLO829BLT50, a mixture of one part COLO829 cells to 50 parts COLO829BL (about 2\% tumor), sequenced by five centers on NovaSeq X, each paired with the same COLO829BL normal.  The truth set is SMaHT's for the pure tumor, with real mutations of the mixture's cells that it leaves out masked.  Each panel's y axis runs from 0 to just above its tallest bar.  VarNet and DeepSomatic, and Strelka2 on three of the pairs, were run on chromosome 1 only to save cost; those runs are compared in the supplementary figures.  \reportmissing{smaht-colo829blt50}}
+  \caption{\textbf{\reporttitle{smaht-colo829blt50}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on SMaHT's COLO829BLT50, a mixture of one part COLO829 cells to 50 parts COLO829BL (about 2\% tumor), sequenced by five centers on NovaSeq X, each paired with the same COLO829BL normal.  The truth set is SMaHT's for the pure tumor, with real mutations of the mixture's cells that it leaves out masked.  Each panel's y axis runs from 0 to just above its tallest bar.  VarNet and DeepSomatic, and Strelka2 on three of the pairs, were run on chromosome 1 only to save cost; those runs are compared in Figure~\ref{fig:smaht-colo829blt50-chr1}.  \reportmissing{smaht-colo829blt50}}
   \label{fig:smaht-colo829blt50}
 \end{figure*}
 
@@ -347,6 +347,73 @@ We acknowledge Giles Hall for suggesting the use of memory-mapped datasets.
 \captionsetup*{format=largeformat}
 \section{Comparison of BAMSurgeon and spike-in synthetic tumors} \label{note:bamsurgeon}
 [TODO: summarize the BAMSurgeon vs. spike-in comparison.]
+
+\section{Supplementary figures} \label{note:supplementary-figures}
+\setcounter{figure}{0}
+\renewcommand{\thefigure}{S\arabic{figure}}
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-wes-wgs-chr1.pdf}
+  \caption{\textbf{\reporttitle{seqc2-wes-wgs-chr1}.} As Figure~\ref{fig:seqc2-wes-wgs}, on chromosome 1 only, which DeepSomatic's training held out, with DeepSomatic.  \reportmissing{seqc2-wes-wgs-chr1}}
+  \label{fig:seqc2-wes-wgs-chr1}
+\end{figure*}
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-ffpe-wes-chr1.pdf}
+  \caption{\textbf{\reporttitle{seqc2-ffpe-wes-chr1}.} As Figure~\ref{fig:seqc2-ffpe-wes}, on chromosome 1 only, which DeepSomatic's training held out, with DeepSomatic.  \reportmissing{seqc2-ffpe-wes-chr1}}
+  \label{fig:seqc2-ffpe-wes-chr1}
+\end{figure*}
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-ffpe-wgs-chr1.pdf}
+  \caption{\textbf{\reporttitle{seqc2-ffpe-wgs-chr1}.} As Figure~\ref{fig:seqc2-ffpe-wgs}, on chromosome 1 only, which DeepSomatic's training held out, with DeepSomatic.  \reportmissing{seqc2-ffpe-wgs-chr1}}
+  \label{fig:seqc2-ffpe-wgs-chr1}
+\end{figure*}
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-purity-chr1.pdf}
+  \caption{\textbf{\reporttitle{seqc2-purity-chr1}.} As Figure~\ref{fig:seqc2-purity}, on chromosome 1 only, which DeepSomatic's training held out, with DeepSomatic.  DeepSomatic was run on chromosome 1 only on the titrations.  \reportmissing{seqc2-purity-chr1}}
+  \label{fig:seqc2-purity-chr1}
+\end{figure*}
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-purity-50x.pdf}
+  \caption{\textbf{\reporttitle{seqc2-purity-50x}.} As Figure~\ref{fig:seqc2-purity}, with every BAM, the tumors' and the normal's, subsampled to half its reads (about 50x).  \reportmissing{seqc2-purity-50x}}
+  \label{fig:seqc2-purity-50x}
+\end{figure*}
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-purity-50x-chr1.pdf}
+  \caption{\textbf{\reporttitle{seqc2-purity-50x-chr1}.} As Figure~\ref{fig:seqc2-purity-50x}, on chromosome 1 only, with DeepSomatic.  \reportmissing{seqc2-purity-50x-chr1}}
+  \label{fig:seqc2-purity-50x-chr1}
+\end{figure*}
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-purity-30x.pdf}
+  \caption{\textbf{\reporttitle{seqc2-purity-30x}.} As Figure~\ref{fig:seqc2-purity}, with every BAM, the tumors' and the normal's, subsampled to 30\% of its reads (about 30x).  \reportmissing{seqc2-purity-30x}}
+  \label{fig:seqc2-purity-30x}
+\end{figure*}
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-purity-30x-chr1.pdf}
+  \caption{\textbf{\reporttitle{seqc2-purity-30x-chr1}.} As Figure~\ref{fig:seqc2-purity-30x}, on chromosome 1 only, with DeepSomatic.  \reportmissing{seqc2-purity-30x-chr1}}
+  \label{fig:seqc2-purity-30x-chr1}
+\end{figure*}
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/smaht-colo829blt50-chr1.pdf}
+  \caption{\textbf{\reporttitle{smaht-colo829blt50-chr1}.} As Figure~\ref{fig:smaht-colo829blt50}, on chromosome 1 only, with every caller, including those run on chromosome 1 only.  \reportmissing{smaht-colo829blt50-chr1}}
+  \label{fig:smaht-colo829blt50-chr1}
+\end{figure*}
 
 %TC:endignore
 %the command above ignores this section for word count
