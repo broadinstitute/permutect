@@ -281,6 +281,8 @@ Finally, we cannot easily compute $P(n_a, n_r | \mathrm{call})$ and $P(\mathrm{r
 \end{equation}
 is essentially the tumor log odds (TLOD) output of \texttt{propose\_variants}.  Thus we have all the ingredients to compute posterior probabilities for somatic, germline, sequencing error, and artifact calls, allowing joint somatic and germline genotyping.
 
+A normal artifact is an artifact that appears in both the tumor and the matched normal; like an artifact it receives the artifact model's logit, and its tumor allele fraction is tied to the normal's.  Contamination means that the sample is homozygous for the reference allele and its alt reads come from another individual's DNA, at the contamination fraction estimated during segmentation.  Polymerase slippage is the insertion or deletion of a repeat unit of a short tandem repeat during amplification, whose allele fractions follow a fixed beta-binomial or slip rates learned from a sample sequenced like the tumor.  [TODO: this paragraph is AI-generated and needs to be rewritten.]
+
 \begin{acknowledgements}
 We acknowledge Giles Hall for suggesting the use of memory-mapped datasets.
 \end{acknowledgements}
