@@ -27,7 +27,8 @@ def prob_to_logit(prob: float) -> float:
 
 
 def log_binomial_coefficient(n: Tensor, k: Tensor):
-    return (n + 1).lgamma() - (k + 1).lgamma() - ((n - k) + 1).lgamma()
+    # + 1.0, since + 1 keeps an integer dtype and overflows at its largest value, eg an int16 depth of 32,767
+    return torch.lgamma(n + 1.0) - torch.lgamma(k + 1.0) - torch.lgamma(n - k + 1.0)
 
 
 def f_score(precision, recall, beta: float = 1.0):

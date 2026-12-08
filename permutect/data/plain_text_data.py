@@ -83,6 +83,17 @@ def binarize_str_length_column(str_length_column):
     return result
 
 
+def next_nonblank_line(file):
+    """
+    the next line of a file that isn't blank, skipping eg blank lines between concatenated files, or an empty line (str
+    or bytes) at the end of the file
+    """
+    line = file.readline()
+    while line and not line.strip():
+        line = file.readline()
+    return line
+
+
 @dataclass(frozen=True)
 class PlainTextFileIndex:
     """
@@ -98,7 +109,7 @@ class PlainTextFileIndex:
     def of(cls, dataset_file: str, source: int) -> PlainTextFileIndex:
         num_reads, data_offsets = 0, []
         with open(dataset_file, "rb") as file:  # binary, so that tell() gives byte offsets
-            while label_line := file.readline():  # the label line is the first line of each datum
+            while label_line := next_nonblank_line(file):  # the label line is the first line of each datum
                 offset = file.tell() - len(label_line)
                 file.readline()  # skip the contig:position,ref->alt line
                 file.readline()  # skip the reference sequence line
@@ -216,7 +227,7 @@ def read_raw_stacked_data(segments: Iterable[PlainTextSegment], generator: torch
             binary_file.seek(segment.start)
             file = io.TextIOWrapper(binary_file)
             num_from_segment = 0
-            while num_from_segment < segment.num_data and (label := file.readline().strip()):
+            while num_from_segment < segment.num_data and (label := next_nonblank_line(file).strip()):
                 variant_line, ref_sequence, info_line = file.readline(), file.readline().strip(), file.readline()
                 ref_count, alt_count, normal_ref_count, normal_alt_count = map(int, file.readline().split())
                 datum_read_lines = [file.readline() for _ in range(ref_count + alt_count)]

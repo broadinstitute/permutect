@@ -126,6 +126,22 @@ def test_plain_text_data_are_parsed(tmp_path):
     assert get_data_field(second.int_array_ve, None, Data.POSITION).tolist() == [5000]
 
 
+def test_blank_lines_between_and_after_data_are_skipped(tmp_path):
+    # as in files concatenated with blank lines between them, which crashed the index and cut segments short
+    plain_file, blank_lined_file = tmp_path / "plain.dataset", tmp_path / "blank_lined.dataset"
+    plain_file.write_text(PLAIN_TEXT_DATA + PLAIN_TEXT_DATA)
+    blank_lined_file.write_text("\n" + PLAIN_TEXT_DATA + "\n \n" + PLAIN_TEXT_DATA + "\n")
+    plain, blank_lined = (PlainTextFileIndex.of(str(file), source=0) for file in (plain_file, blank_lined_file))
+    assert len(blank_lined) == len(plain) == 4 and blank_lined.num_reads == plain.num_reads
+
+    # including a segment across the blank lines
+    for start, end in ((0, 4), (1, 3), (3, 4)):
+        expected = read_raw_stacked_data([plain.segment(start, end)], torch.Generator().manual_seed(1))
+        actual = read_raw_stacked_data([blank_lined.segment(start, end)], torch.Generator().manual_seed(1))
+        for name in ("int_array_ve", "float_array_ve", "reads_re", "read_offsets"):
+            assert np.array_equal(getattr(actual, name), getattr(expected, name), equal_nan=True), name
+
+
 def test_file_index_finds_each_datum_with_alt_reads():
     # its segments read the same data as a segment of the whole file
     file_index = PlainTextFileIndex.of(SMALL_PLAIN_TEXT_DATA, source=0)

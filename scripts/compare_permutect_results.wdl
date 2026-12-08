@@ -198,8 +198,8 @@ task Compare {
         # indexed, as GATK SelectVariants -disc selected them
         select_discordant() {
             awk -F'\t' 'FNR == NR { if ($0 !~ /^#/) seen[$1 FS $2 FS $4 FS $5]; next }
-                /^#/ || !(($1 FS $2 FS $4 FS $5) in seen)' <(bcftools view "$2") <(bcftools view "$1") \
-                | bcftools view -Oz -o "$3"
+                /^#/ || !(($1 FS $2 FS $4 FS $5) in seen)' <(bcftools view "$2") <(bcftools view --no-version "$1") \
+                | bcftools view --no-version -Oz -o "$3"
             bcftools index -t "$3"
         }
         select_discordant ~{permutect_ffn} ~{other_ffn} ffn_created_by_permutect.vcf.gz

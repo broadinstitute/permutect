@@ -41,8 +41,9 @@ def test_reads_must_match_the_counts():
 
 def test_downsampled_forward_pass_reads_device_data_on_the_cpu_once(monkeypatch):
     # meta tensors have no data, so on the meta device anything that reads GPU data on the CPU, and makes the CPU wait for
-    # the GPU, fails.  Downsampling must read the numbers of kept reads once, to size the downsampled reads, so this
-    # stubs that one read and checks that the forward pass of a downsampled batch makes no others.
+    # the GPU, fails.  Downsampling must read the numbers of kept reads once, to size the downsampled reads, along with
+    # the number of data without alt reads, so this stubs that one read and checks that the forward pass of a
+    # downsampled batch makes no others.
     model = load_model(RELEASE_ARTIFACT_MODEL, device=torch.device("cpu")).to(META)
     batch = Batch(first_data(8)).copy_to(META, dtype=torch.float32)
 
@@ -53,7 +54,7 @@ def test_downsampled_forward_pass_reads_device_data_on_the_cpu_once(monkeypatch)
         if not tensor.is_meta:
             return real_tolist(tensor)
         host_reads.append(tuple(tensor.shape))
-        return [3, 9]  # the numbers of kept ref and alt reads
+        return [3, 9, 0]  # the numbers of kept ref and alt reads, and of data without alt reads
 
     monkeypatch.setattr(torch.Tensor, "tolist", tolist)
     keep_half_b = torch.full((batch.size(),), 0.5, device=META)
@@ -61,7 +62,7 @@ def test_downsampled_forward_pass_reads_device_data_on_the_cpu_once(monkeypatch)
     output = model.compute_batch_output(downsampled)
     model.compute_batch_losses(output, downsampled)
 
-    assert host_reads == [(2,)]
+    assert host_reads == [(3,)]
     assert len(downsampled.get_reads_re()) == 3 + 9
 
 
@@ -82,5 +83,22 @@ def test_batch_without_ref_reads():
         output = model.compute_batch_output(batch_to_check)
         losses = model.compute_batch_losses(output, batch_to_check)
         losses.total_losses_b.sum().backward()
-        assert torch.isfinite(output.ref_features_be).all() and torch.isfinite(losses.total_losses_b).all()
+        assert torch.isfinite(losses.total_losses_b).all()
         assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+        ref_bre, _, _ = model.calculate_features(batch_to_check, with_ref_features=True)
+        assert torch.isfinite(ref_bre.means_over_sets()).all()
+
+
+def test_ref_features_are_computed_only_when_requested():
+    # the reducer runs on ref reads, most of the reads, only for the embeddings, and the alt features don't change
+    model = load_model(RELEASE_ARTIFACT_MODEL, device=torch.device("cpu"))
+    batch = Batch(first_data(16))
+    total_ref, total_alt = batch.ref_and_alt_totals
+    reducer_inputs = []
+    model.reducer.register_forward_hook(lambda module, args, output: reducer_inputs.append(len(args[0])))
+
+    no_ref_bre, alt_bre, _ = model.calculate_features(batch)
+    assert no_ref_bre is None and reducer_inputs == [total_alt]
+    ref_bre, same_alt_bre, _ = model.calculate_features(batch, with_ref_features=True)
+    assert reducer_inputs[1:] == [total_ref, total_alt] and len(ref_bre.flattened_tensor_nf) == total_ref
+    assert torch.equal(same_alt_bre.flattened_tensor_nf, alt_bre.flattened_tensor_nf)

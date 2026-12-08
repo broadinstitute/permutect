@@ -1,15 +1,43 @@
 name: Code checks
 
+# Lints and runs the unit tests for pushes and pull requests, like wdl.yml:
+#   - pull requests run even when their commits were pushed before their branch was (eg through a branch stacked on
+#     them), so that pushing the branch changed no files and ran nothing
+#   - pushes to a branch with an open pull request do nothing, because the pull_request run covers the same commit
 on:
   push:
     # propose_variants, in Rust, has its own workflow, propose_variants.yml
     paths-ignore:
       - "rust/**"
       - ".github/workflows/propose_variants.yml"
+  pull_request:
+    paths-ignore:
+      - "rust/**"
+      - ".github/workflows/propose_variants.yml"
   workflow_call:
 
+permissions:
+  contents: read
+  pull-requests: read
+
 jobs:
+  open-pr:
+    runs-on: ubuntu-latest
+    outputs:
+      open_pr: ${{ steps.pr.outputs.open_pr }}
+    steps:
+      - name: Check for an open pull request
+        id: pr
+        if: github.event_name == 'push' && github.ref != 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          num_open=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$GITHUB_REF_NAME" --state open --json number --jq length)
+          echo "open_pr=$([ "$num_open" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
   lint:
+    needs: open-pr
+    if: needs.open-pr.outputs.open_pr != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
@@ -27,6 +55,8 @@ jobs:
         run: uvx ruff@0.15.4 check permutect/
 
   test:
+    needs: open-pr
+    if: needs.open-pr.outputs.open_pr != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
@@ -40,6 +70,8 @@ jobs:
 
   # the default environment locks an older Python, so also test the newest one permutect supports
   test-py313:
+    needs: open-pr
+    if: needs.open-pr.outputs.open_pr != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2

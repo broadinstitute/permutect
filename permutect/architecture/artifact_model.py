@@ -47,13 +47,11 @@ class BatchOutput:
     def __init__(
         self,
         features_be: Tensor,
-        ref_features_be: Tensor,
         logits_b: Tensor,
         logits_bk: Tensor,
         weights: Tensor,
     ):
         self.features_be = features_be
-        self.ref_features_be = ref_features_be
         self.logits_b = logits_b
         self.artifact_probs_b = torch.sigmoid(logits_b)
         self.logits_bk = logits_bk
@@ -222,7 +220,14 @@ class ArtifactModel(torch.nn.Module):
     # here 'b' is the batch index, 'r' is the flattened read index, and 'e' means an embedding dimension
     # so, for example, "re" means a 2D tensor with all reads in the batch stacked and "bre" means a 3D tensor indexed
     # first by variant within the batch, then the read within the variant
-    def calculate_features(self, batch: Batch) -> tuple[RaggedSets, RaggedSets, Tensor]:
+    def calculate_features(
+        self, batch: Batch, with_ref_features: bool = False
+    ) -> tuple[RaggedSets | None, RaggedSets, Tensor]:
+        """
+        The ragged sets of the reduced and transformed ref and alt reads, and the ref sequence embeddings.  The ref
+        reads' are None unless with_ref_features, since only the tensorboard embeddings use them, and the reducer and
+        transform of ref reads, which are most reads, are a few percent of a forward pass.
+        """
         ref_counts_b, alt_counts_b = batch.get(Data.REF_COUNT), batch.get(Data.ALT_COUNT)
         # the totals are known on the CPU, so slicing the reads and checking them doesn't make the CPU wait for the GPU
         total_ref, total_alt = batch.ref_and_alt_totals
@@ -246,12 +251,10 @@ class ArtifactModel(torch.nn.Module):
         alt_bre = RaggedSets(flattened_tensor_nf=reads_info_seq_re[total_ref:], lengths_b=alt_counts_b)
         transformed_ref_bre, transformed_alt_bre = self.ref_alt_reads_encoder.forward(ref_bre, alt_bre)
 
-        reduced_ref_bre = transformed_ref_bre.apply_elementwise(self.reducer)
-        reduced_alt_bre = transformed_alt_bre.apply_elementwise(self.reducer)
-
-        final_transform = lambda reads_re: self.pre_clustering_transform.transform(reads_re)
-        final_ref_bre = reduced_ref_bre.apply_elementwise(final_transform)
-        final_alt_bre = reduced_alt_bre.apply_elementwise(final_transform)
+        # ref before alt, so that the reducer's dropout draws as it did when it always ran on both
+        final_transform = lambda reads_re: self.pre_clustering_transform.transform(self.reducer(reads_re))
+        final_ref_bre = transformed_ref_bre.apply_elementwise(final_transform) if with_ref_features else None
+        final_alt_bre = transformed_alt_bre.apply_elementwise(final_transform)
 
         return final_ref_bre, final_alt_bre, ref_seq_embeddings_be  # ref seq embeddings are useful later
 
@@ -262,7 +265,7 @@ class ArtifactModel(torch.nn.Module):
 
     # update_balancer=False uses the balancer's weights without counting this batch, eg for validation data
     def compute_batch_output(self, batch: Batch, balancer: Balancer = None, update_balancer: bool = True):
-        ref_bre, alt_bre, _ = self.calculate_features(batch)  # ragged sets of reduced and transformed reads
+        _, alt_bre, _ = self.calculate_features(batch)  # ragged sets of reduced and transformed alt reads
         logits_b, logits_bk = self.feature_clustering.calculate_logits(alt_bre, batch)
 
         artifact_probs_b = torch.sigmoid(logits_b).detach()
@@ -274,7 +277,6 @@ class ArtifactModel(torch.nn.Module):
             weights_b = balancer.compute_weights(batch, artifact_probs_b=artifact_probs_b)
         return BatchOutput(
             features_be=alt_bre.means_over_sets(),
-            ref_features_be=ref_bre.means_over_sets(),
             logits_b=logits_b,
             logits_bk=logits_bk,
             weights=weights_b,
@@ -364,17 +366,29 @@ def simulate_alt_means(
     return simulated_means_be, [component_name(component) for component in components_b.tolist()]
 
 
+# the most training data whose embeddings are recorded after training: enough for the projections' samples of up to
+# NUM_DATA_FOR_TENSORBOARD_PROJECTION data per group and for the clustering fit, without a pass over the whole shard,
+# which took 6 of 62 minutes of a 4-GPU training
+MAX_DATA_FOR_EMBEDDINGS = 200_000
+
+
 # after training for visualizing clustering etc of base model embeddings
 @torch.no_grad()
-def record_embeddings(model: ArtifactModel, loader, summary_writer: SummaryWriter):
+def record_embeddings(
+    model: ArtifactModel, loader, summary_writer: SummaryWriter, max_data: int = MAX_DATA_FOR_EMBEDDINGS
+):
+    """
+    record the embeddings of the loader's batches, in its shuffled order, up to the first that reaches max_data data
+    """
     embedding_metrics = EmbeddingMetrics()
     ref_alt_seq_metrics = EmbeddingMetrics()
     clustering = model.feature_clustering
     clustering_fit_metrics = FeatureClusteringFitMetrics(clustering.num_artifact_clusters)
 
+    num_data = 0
     batch: Batch
-    for batch in tqdm(batches_on_device(loader, device=model._device), mininterval=60, total=len(loader)):
-        ref_bre, alt_bre, ref_alt_seq_embeddings_be = model.calculate_features(batch)
+    for batch in tqdm(batches_on_device(loader, device=model._device), mininterval=60):
+        ref_bre, alt_bre, ref_alt_seq_embeddings_be = model.calculate_features(batch, with_ref_features=True)
 
         alt_means_be = alt_bre.means_over_sets().cpu()
         ref_means_be = ref_bre.means_over_sets().cpu()
@@ -399,6 +413,9 @@ def record_embeddings(model: ArtifactModel, loader, summary_writer: SummaryWrite
             simulated_sources=simulated_sources,
         )
         ref_alt_seq_metrics.record_batch(labels, variant_types, alt_counts, ref_alt_seq_embeddings_be)
+        num_data += batch.size()
+        if num_data >= max_data:
+            break
     embedding_metrics.output_to_summary_writer(summary_writer)
     ref_alt_seq_metrics.output_to_summary_writer(summary_writer, prefix="ref and alt allele context")
     summary_writer.add_figure("feature clustering fit", clustering_fit_metrics.make_figure(clustering))

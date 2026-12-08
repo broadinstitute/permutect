@@ -54,6 +54,17 @@ def test_the_germline_model_is_optional(tmp_path):
     assert learn(tmp_path).has_slip_rates()
 
 
+def test_a_fit_stopped_by_the_iteration_limit_says_so(tmp_path, monkeypatch, capsys):
+    # 4 of the 9 published models stopped at the limit, which the log didn't tell apart from converging
+    warning = "WARNING: the slip rate fit stopped"
+    learn(tmp_path)  # converges in a few hundred iterations
+    assert warning not in capsys.readouterr().out
+    fit = learn_slippage_model.fit_slip_rates
+    monkeypatch.setattr(learn_slippage_model, "fit_slip_rates", lambda data: fit(data, max_iterations=2))
+    learn(tmp_path)
+    assert warning in capsys.readouterr().out
+
+
 def test_counts_may_be_of_the_matched_normal(tmp_path):
     learn(tmp_path, GermlineModel(SampleSegmentation("TUMOR"), SampleSegmentation("NA12878")))
 
