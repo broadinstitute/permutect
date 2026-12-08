@@ -1,0 +1,156 @@
+% learn_slippage_model (Supplement, "Auxiliary tools"): (a) fragments that slip at an STR, and the slip probability that
+% the tumor and normal share in filter_variants; (b) the steps of the model; (c)-(e) from learned models in
+% gs://permutect/slippage-models, by ~/claude/permutect-paper/slippage_figure.py: (c) the tail of the tumor alt count
+% given slippage, (d) learned rates of losing one unit by unit length (SEQC2 HiSeq 4000 WGS), (e) homopolymers by
+% technology.  TikZ and pgfplots, \input from Permutect.tex; full text width.
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+    base/.style={draw=black!45, line width=0.3pt, minimum width=0.26cm, minimum height=0.28cm, inner sep=0pt,
+                 font=\ttfamily\scriptsize},
+    box/.style={draw=black!70, line width=0.4pt, rounded corners=1.5pt, fill=black!4, align=left, inner sep=3pt,
+                execute at begin node={\hyphenpenalty=10000}},
+    flow/.style={-{Stealth[length=1.3mm]}, line width=0.4pt, black!70}]
+  \definecolor{strc}{HTML}{EDA100}
+  \definecolor{altc}{HTML}{EB6834}
+  \definecolor{uonec}{HTML}{2A78D6}
+  \definecolor{utwoc}{HTML}{EB6834}
+  \definecolor{uthreec}{HTML}{1BAF7A}
+  \definecolor{ufourc}{HTML}{EDA100}
+  \definecolor{ufivec}{HTML}{8E6BBF}
+  \definecolor{novac}{HTML}{1B4F8C}
+  \definecolor{avitic}{HTML}{C2408C}
+  \definecolor{ultimac}{HTML}{8A5A2B}
+  \definecolor{easyc}{HTML}{1BAF7A}
+  \definecolor{hardc}{HTML}{EB6834}
+  \pgfplotsset{
+    slip/.style={scale only axis, axis lines=left, axis line style={black!60}, tick label style={font=\scriptsize},
+      label style={font=\sffamily\scriptsize}, title style={font=\sffamily\scriptsize, inner sep=1pt},
+      every axis plot/.append style={line width=0.7pt, mark=*, mark size=0.6pt, mark options={solid}},
+      legend style={font=\sffamily\scriptsize, draw=none, fill=none, inner sep=1pt, row sep=-1pt},
+      legend cell align=left, yminorticks=false},
+    rates/.style={slip, width=6.7cm, height=2.4cm, xmin=6, xmax=31, ymin=1e-5, ymax=1, xtick={10, 15, 20, 25, 30},
+      ytick={1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1}, xlabel={allele length (bases)}, ylabel={$P$(a fragment loses one unit)}}}
+
+  % ---------------------------------------------------------------- (a) slippage at an STR
+  \node[anchor=west, inner sep=1pt] at (-0.1, 0.55) {(a) slippage at an STR, shared by the tumor and the normal};
+  % the reference, a homopolymer of ten A's between a C and a G, and fragments that keep it, lose an A or gain one
+  \node[anchor=east] at (0.95, 0) {reference};
+  \node[anchor=east, align=right] at (0.95, -0.9) {fragments};
+  \foreach \y/\units/\label in {0/10/, -0.45/10/, -0.75/9/{$-1$ unit}, -1.05/10/, -1.35/11/{$+1$ unit}} {
+    \node[base, fill=black!6] at (1.15, \y) {C};
+    \foreach \k in {1, ..., \units} \node[base, fill=strc!25] at (1.15 + 0.26 * \k, \y) {A};
+    \node[base, fill=black!6] at (1.15 + 0.26 * \units + 0.26, \y) {G};
+    \node[anchor=west, altc!80!black] at (4.55, \y) {\label};
+  }
+  % the slip probability theta, shared by the tumor and the normal
+  \node[circle, draw=black!70, line width=0.4pt, fill=strc!15, minimum size=0.5cm, inner sep=0pt] (theta) at (7.45, -0.3)
+    {$\theta$};
+  \node[anchor=south, inner sep=1pt] at (7.45, -0.02) {$\theta \sim \mathrm{Beta}(c\mu, c(1-\mu))$};
+  \node[box, align=center, text width=1.45cm] (normal) at (6.4, -1.2) {normal: $k_n$\\of $n_n$ reads};
+  \node[box, align=center, text width=1.45cm] (tumor) at (8.5, -1.2) {tumor: $k_t$\\of $n_t$ reads};
+  \draw[flow] (theta) -- node[above left, inner sep=1pt] {Bin} (normal.north);
+  \draw[flow] (theta) -- node[above right, inner sep=1pt] {Bin} (tumor.north);
+  \node[anchor=north west, align=left, inner sep=1pt] at (0.4, -1.8)
+    {integrating out $\theta$, \ $P(k_t, k_n) = \mathrm{BB}(k_n \mid n_n, c\mu, c(1-\mu))$\\
+     \hspace{2.05cm}$\times\; \mathrm{BB}(k_t \mid n_t, c\mu + k_n, c(1-\mu) + n_n - k_n)$};
+
+  % ---------------------------------------------------------------- (b) the model
+  % each box hangs below the previous one, so that their heights follow their text
+  \node[anchor=west, inner sep=1pt] at (9.6, 0.55) {(b) the model of a sequencing technology};
+  \node[box, anchor=north west, text width=7.2cm] (counts) at (9.6, 0.25)
+    {\textbf{counts:} for each STR of a unit of 1 to 5 bases, at least 7 bases long, in one sample sequenced with
+     the technology, the fragments that change its length by $\le -4$, $-3$, \ldots, $\ge +4$ units, or by part of a
+     unit, from \texttt{collect\_str\_slippage\_counts}};
+  \node[box, anchor=north, text width=7.2cm] (rates) at ($(counts.south) + (0, -0.28)$)
+    {\textbf{slip rates:} genotype hom ref, het, or hom alt for the STR's most common change, with Hardy--Weinberg
+     priors in its population AF $q$; fragments of the reference allele (all, $f$, $1-f$, or none) and of the alt allele
+     slip by $\pm 1$ or $\pm 2$ units at rates that rise with the allele's length and fall with its unit length;
+     Dirichlet-multinomial counts; maximum likelihood};
+  \node[box, anchor=north, text width=7.2cm] (bulk) at ($(rates.south) + (0, -0.28)$)
+    {\textbf{bulk:} without the hot STRs, which slip far more, a beta-binomial of the fragments that slip by 1 or 2
+     units, of the STRs of each tier (inside or outside easy regions), unit length, and length bin};
+  \node[box, anchor=north, text width=7.2cm] (filter) at ($(bulk.south) + (0, -0.28)$)
+    {\textbf{\texttt{filter\_variants}:} an indel of 1 or 2 units of an STR can be slippage, with $\mu$ and $c$ of (a)
+     from the bulk beta-binomial of the STR's tier, unit length, and length, and $\mu$ split among the slips by the slip
+     rates};
+  \foreach \from/\to in {counts/rates, rates/bulk, bulk/filter} \draw[flow] (\from.south) -- (\to.north);
+
+  % ymode=log goes in each axis's own options: in a style, pgfplots rejects it at \end{axis}
+  % ---------------------------------------------------------------- (c) the tail of slippage's alt count, under (a)
+  % the probability that slippage gives at least k of 60 tumor reads without one A of a homopolymer of ten A's
+  \begin{axis}[slip, name=c, ymode=log, at={(0.95cm, -3.2cm)}, anchor=north west, width=4.4cm, height=2.3cm,
+               xmin=0, xmax=15.5, ymin=1e-8, ymax=1, xtick={1, 5, 10, 15}, ytick={1e-8, 1e-6, 1e-4, 1e-2, 1},
+               xlabel={tumor reads slipped, $k$, of 60}, ylabel={$P$(at least $k \mid$ slippage)},
+               title={(c) a homopolymer of ten A's (HiSeq 4000)},
+               legend style={at={(1.04, 0.5)}, anchor=west, row sep=1pt}]
+    \addplot[easyc] coordinates {
+      (1,0.0488) (2,0.00415) (3,0.000397) (4,3.98e-05) (5,4.06e-06) (6,4.17e-07) (7,4.29e-08)};
+    \addlegendentry{easy STR}
+    \addplot[hardc] coordinates {
+      (1,0.058) (2,0.0288) (3,0.0169) (4,0.0106) (5,0.00691) (6,0.0046) (7,0.0031) (8,0.00211) (9,0.00144)
+      (10,0.000989) (11,0.00068) (12,0.000468) (13,0.000322) (14,0.000221) (15,0.000151)};
+    \addlegendentry{hard STR}
+    \addplot[hardc, dashed] coordinates {
+      (1,0.028) (2,0.00824) (3,0.00298) (4,0.00117) (5,0.000479) (6,0.0002) (7,8.49e-05) (8,3.63e-05) (9,1.55e-05)
+      (10,6.66e-06) (11,2.85e-06) (12,1.21e-06) (13,5.14e-07) (14,2.16e-07) (15,9.03e-08)};
+    \addlegendentry{hard STR, normal 0 of 40}
+    \addplot[black!55, densely dotted] coordinates {
+      (1,0.973) (2,0.874) (3,0.697) (4,0.483) (5,0.291) (6,0.153) (7,0.0713) (8,0.0295) (9,0.011) (10,0.00368)
+      (11,0.00113) (12,0.000316) (13,8.17e-05) (14,1.95e-05) (15,4.33e-06)};
+    \addlegendentry{default rule}
+  \end{axis}
+
+  % ---------------------------------------------------------------- (d), (e) learned slip rates
+  % below (c), whose x label reaches lower than (b)
+  \coordinate (plots) at ($(c.outer south -| 0, 0) + (0, -0.55)$);
+  % (d) the learned rates of losing one unit, by unit length, of the HiSeq 4000 normal
+  \begin{axis}[rates, name=d, ymode=log, at={($(plots) + (0.95cm, 0)$)}, anchor=north west,
+               title={(d) by unit length (HiSeq 4000)},
+               legend columns=-1, legend style={at={(0.5, 1)}, anchor=north,
+                 /tikz/every even column/.append style={column sep=4pt}},
+               legend image code/.code={\draw[#1] plot coordinates {(0cm, 0cm) (0.15cm, 0cm) (0.3cm, 0cm)};}]
+    \addlegendimage{empty legend}\addlegendentry{unit length:}
+    \addplot[uonec] coordinates {
+      (7,0.00121) (8,0.00259) (9,0.00431) (10,0.00815) (11,0.0119) (12,0.0136) (13,0.0136) (14,0.0135) (15,0.0174)
+      (16,0.0174) (17,0.0183) (18,0.0241) (19,0.0244) (20,0.0329) (21,0.0329) (22,0.0329) (23,0.0329) (24,0.0329)
+      (25,0.0325) (26,0.0325) (27,0.0325) (28,0.0325) (29,0.0345) (30,0.0367)};
+    \addlegendentry{1}
+    \addplot[utwoc] coordinates {
+      (8,0.000848) (10,0.00268) (12,0.00491) (14,0.00738) (16,0.00948) (18,0.0132) (20,0.0181) (22,0.0181) (24,0.0181)
+      (26,0.0178) (28,0.0178) (30,0.0205)};
+    \addlegendentry{2}
+    \addplot[uthreec] coordinates {
+      (9,0.000335) (12,0.00184) (15,0.00356) (18,0.00497) (21,0.00793) (24,0.00793) (27,0.0178) (30,0.0206)};
+    \addlegendentry{3}
+    \addplot[ufourc] coordinates {
+      (8,0.000123) (12,0.00116) (16,0.00298) (20,0.00793) (24,0.00793) (28,0.0178)};
+    \addlegendentry{4}
+    \addplot[ufivec] coordinates {
+      (10,0.000236) (15,0.00298) (20,0.00793) (25,0.0178) (30,0.0206)};
+    \addlegendentry{5 bases}
+  \end{axis}
+
+  % (e) the learned rates of losing one unit of homopolymers, by sequencing technology
+  \begin{axis}[rates, name=e, ymode=log, at={($(plots) + (10.5cm, 0)$)}, anchor=north west,
+               title={(e) homopolymers, by technology}, legend style={at={(1, 0)}, anchor=south east}]
+    \addplot[uonec] coordinates {
+      (7,0.00121) (8,0.00259) (9,0.00431) (10,0.00815) (11,0.0119) (12,0.0136) (13,0.0136) (14,0.0135) (15,0.0174)
+      (16,0.0174) (17,0.0183) (18,0.0241) (19,0.0244) (20,0.0329) (21,0.0329) (22,0.0329) (23,0.0329) (24,0.0329)
+      (25,0.0325) (26,0.0325) (27,0.0325) (28,0.0325) (29,0.0345) (30,0.0367)};
+    \addlegendentry{Illumina HiSeq 4000}
+    \addplot[novac] coordinates {
+      (7,0.00146) (8,0.00293) (9,0.00474) (10,0.00934) (11,0.0135) (12,0.0168) (13,0.0168) (14,0.0168) (15,0.0184)
+      (16,0.0184) (17,0.0198) (18,0.0198) (19,0.0321) (20,0.0384) (21,0.0424) (22,0.0424) (23,0.0424) (24,0.0424)
+      (25,0.0421) (26,0.0421) (27,0.0421) (28,0.0421) (29,0.0595) (30,0.0596)};
+    \addlegendentry{Illumina NovaSeq 6000}
+    \addplot[avitic] coordinates {
+      (7,0.00166) (8,0.00277) (9,0.00366) (10,0.00606) (11,0.00871) (12,0.0119) (13,0.013) (14,0.016) (15,0.0208)
+      (16,0.0208) (17,0.0209) (18,0.0269) (19,0.0321) (20,0.0376) (21,0.0415) (22,0.048) (23,0.0479) (24,0.0479)
+      (25,0.0548) (26,0.0548) (27,0.0548) (28,0.0548) (29,0.0547) (30,0.0545)};
+    \addlegendentry{Element AVITI}
+    \addplot[ultimac] coordinates {
+      (7,0.06) (8,0.0746) (9,0.0871) (10,0.114) (11,0.156) (12,0.151) (13,0.149) (14,0.149) (15,0.147) (16,0.147)
+      (17,0.147) (18,0.147) (19,0.147) (20,0.147) (21,0.499) (22,0.459) (23,0.459) (24,0.459) (25,0.441) (26,0.441)
+      (27,0.441) (28,0.441) (29,0.441) (30,0.441)};
+    \addlegendentry{Ultima UG 100}
+  \end{axis}
+\end{tikzpicture}
