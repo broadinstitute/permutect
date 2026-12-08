@@ -279,7 +279,7 @@ Finally, we cannot easily compute $P(n_a, n_r | \mathrm{call})$ and $P(\mathrm{r
 \begin{equation}
     \log \frac{P(n_a, n_r | \mathrm{somatic}) P(\mathrm{reads} | \mathrm{somatic}, n_a, n_r)}{P(n_a, n_r | \mathrm{seq\,error}) P(\mathrm{reads} | \mathrm{seq\,error}, n_a, n_r)}
 \end{equation}
-is essentially the tumor log odds (TLOD) ouput of Mutect2.  Thus we have all the ingredients to compute posterior probabilities for somatic, germline, sequencing error, and artifact calls, allowing joint somatic and germline genotyping.
+is essentially the tumor log odds (TLOD) output of \texttt{propose\_variants}.  Thus we have all the ingredients to compute posterior probabilities for somatic, germline, sequencing error, and artifact calls, allowing joint somatic and germline genotyping.
 
 \begin{acknowledgements}
 We acknowledge Giles Hall for suggesting the use of memory-mapped datasets.
