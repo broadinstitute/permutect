@@ -37,6 +37,7 @@ pub fn is_url(path: &Path) -> bool {
 /// How many times a read of a remote file is tried.  Cloud Storage expects its clients to retry requests that fail
 /// with errors such as HTTP 500, but htslib doesn't, so a read of a remote file that fails is tried again, after waits
 /// that double from FIRST_RETRY_WAIT to at most MAX_RETRY_WAIT, about two minutes in all.
+/// On Linux, a read whose transfer stalls fails too, and is tried again (io/stalls.rs).
 const REMOTE_ATTEMPTS: u32 = 8;
 const FIRST_RETRY_WAIT: Duration = Duration::from_secs(1);
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);

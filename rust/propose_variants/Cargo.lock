@@ -794,6 +794,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "curl-sys",
  "env_logger",
  "fastrand",
  "flate2",

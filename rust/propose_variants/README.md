@@ -61,6 +61,11 @@ in `GCS_OAUTH_TOKEN`, which it never rereads, so the run must end before that to
 server may have as little as 5 minutes left.  htslib's libcurl is built with its own OpenSSL, so unless `CURL_CA_BUNDLE`
 names one, propose_variants points it at the system's certificate bundle.
 
+A read of a remote file that fails is tried again, from the file reopened, for about two minutes.  htslib sets no
+timeout on its transfers, so on Linux propose_variants gives each a low speed limit: a transfer that receives less than
+a byte per second for a minute fails and is tried again, where htslib alone would wait for it forever.  macOS's linker
+can't make this change, so there a stalled read still hangs.
+
 ### Workflow
 
 Permutect's workflow, `scripts/permutect.wdl`, runs propose_variants, on the `PATH` of its docker image, on scatters of
