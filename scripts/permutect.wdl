@@ -533,7 +533,7 @@ task PermutectFiltering {
         tar cvf tensorboard.tar tensorboard/
 
         # compress
-        bcftools view permutect-filtered.vcf -Oz -o permutect-filtered.vcf.gz
+        bcftools view --no-version permutect-filtered.vcf -Oz -o permutect-filtered.vcf.gz
 
         bcftools index -t permutect-filtered.vcf.gz
 
@@ -545,7 +545,7 @@ task PermutectFiltering {
             # the MNV.  Multiallelic records are split first, because atomizing a multiallelic record with an MNV
             # allele gives star alleles.  Other variants are unchanged.
             if [ "~{split_mnvs}" = "true" ]; then
-                bcftools norm -m -any --atomize permutect-filtered.vcf.gz -Oz -o mnvs-split.vcf.gz
+                bcftools norm --no-version -m -any --atomize permutect-filtered.vcf.gz -Oz -o mnvs-split.vcf.gz
                 eval_vcf=mnvs-split.vcf.gz
             fi
 
@@ -616,7 +616,7 @@ task SplitMultiallelics {
     command <<<
         set -euo pipefail
 
-        bcftools norm -m -any -f ~{reference[0]} ~{input_vcf} > output.vcf
+        bcftools norm --no-version -m -any -f ~{reference[0]} ~{input_vcf} > output.vcf
     >>>
 
     runtime {
@@ -1076,7 +1076,7 @@ task MergeProposals {
         set -euo pipefail
 
         # the scatters' bgzipped VCFs, whose records don't overlap and are in order, which bcftools checks
-        bcftools concat -Oz -o merged.vcf.gz ~{sep=" " input_vcfs}
+        bcftools concat --no-version -Oz -o merged.vcf.gz ~{sep=" " input_vcfs}
         bcftools index -t merged.vcf.gz
 
         # propose_variants' stats are its count of callable sites, of which the merged count is the scatters' sum

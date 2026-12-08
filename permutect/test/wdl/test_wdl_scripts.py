@@ -589,7 +589,7 @@ def test_merging_proposals(tmp_path):
     result = run_bash(command, tmp_path, {"bcftools": recorder})
     assert result.returncode == 0, result.stderr.decode()
     assert (tmp_path / "calls.txt").read_text().splitlines() == [
-        "bcftools concat -Oz -o merged.vcf.gz scatter-0.vcf.gz scatter-1.vcf.gz",
+        "bcftools concat --no-version -Oz -o merged.vcf.gz scatter-0.vcf.gz scatter-1.vcf.gz",
         "bcftools index -t merged.vcf.gz",
     ]
     assert (tmp_path / "merged.stats").read_text() == "statistic\tvalue\ncallable\t3000000001\n"
@@ -674,7 +674,7 @@ def test_permutect_filtering_evaluates_the_calls_with_a_truth_vcf(tmp_path, spli
     assert result.returncode == 0, result.stderr.decode()
     calls = (tmp_path / "calls.txt").read_text().splitlines()
 
-    split_command = "bcftools norm -m -any --atomize permutect-filtered.vcf.gz -Oz -o mnvs-split.vcf.gz"
+    split_command = "bcftools norm --no-version -m -any --atomize permutect-filtered.vcf.gz -Oz -o mnvs-split.vcf.gz"
     assert (split_command in calls) == split_mnvs
     words = next(call.split() for call in calls if call.startswith("concordance "))
     assert words[words.index("-truth") + 1] == "truth.vcf.gz"
