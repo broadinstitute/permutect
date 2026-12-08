@@ -23,7 +23,6 @@ dependencies = [
     "cyvcf2>=0.32",
     "intervaltree>=3.1.0",
     "psutil>=5.9.2",
-    "scikit-learn>=1.3.2",
     "dill>=0.3.7",
     "pysam>=0.24.1",
     "seqfold>=0.10.2",
@@ -33,6 +32,8 @@ dependencies = [
 dev = [
     "pytest>=7.4",
     "ruff>=0.14",
+    # the tests' reference distributions
+    "scipy>=1.11",
 ]
 
 [project.scripts]

@@ -45,7 +45,6 @@ from typing import List
 
 import numpy as np
 import torch
-from sklearn.preprocessing import QuantileTransformer
 from tqdm import tqdm
 
 from permutect.data.count_binning import cap_alt_count
@@ -312,15 +311,80 @@ def variant_columns(variant_line: str, ref_sequence: str) -> tuple:
     return contig, position, Variation.get_type(ref_allele, alt_allele), *features
 
 
-def make_read_quantile_transform(raw: StackedData, random_state: int = None):
+# ReadQuantileTransform's bounds: values within this of the extreme quantiles, or beyond, have quantile 0 or 1, and the
+# transformed values are clipped to the standard normal quantiles of it and of 1 minus it, nudged inward
+QUANTILE_BOUNDS_THRESHOLD = 1e-7
+
+
+def standard_normal_quantiles(probabilities: np.ndarray) -> np.ndarray:
+    """
+    The inverse of the standard normal CDF, as float64, as scipy.stats.norm.ppf gives it: in double precision, rounded
+    to single precision for float16 or float32 probabilities, whose scipy.special.ndtri is single precision.  For those
+    it is SciPy's bit for bit; for float64 probabilities torch's ndtri can differ from SciPy's in the last bits, as it
+    does on x86.
+    """
+    probabilities = np.asarray(probabilities)
+    result = torch.special.ndtri(torch.from_numpy(probabilities.astype(np.float64))).numpy()
+    if probabilities.dtype != np.float64:
+        result = result.astype(np.float32).astype(np.float64)
+    return result + 0.0  # -0.0 becomes 0.0
+
+
+NORMAL_QUANTILE_BOUNDS = tuple(
+    standard_normal_quantiles(
+        np.array([QUANTILE_BOUNDS_THRESHOLD - np.spacing(1), 1 - (QUANTILE_BOUNDS_THRESHOLD - np.spacing(1))])
+    ).tolist()
+)
+
+
+class ReadQuantileTransform:
+    """
+    Maps values to the standard normal quantiles of their quantiles among the values it is fit to, a random subsample of
+    at most SUBSAMPLE of them, interpolating between NUM_QUANTILES quantiles.  It is scikit-learn's (1.8 and 1.9)
+    QuantileTransformer(n_quantiles=100, output_distribution="normal") bit for bit, computing in the values' dtype as it
+    did, so that replacing it, which dropped scikit-learn and SciPy, didn't change preprocessing.
+    """
+
+    NUM_QUANTILES = 100
+    SUBSAMPLE = 10_000
+
+    def __init__(self, values: np.ndarray, random_state: int = None):
+        values = np.asarray(values).ravel()
+        if len(values) > self.SUBSAMPLE:
+            indices = np.arange(len(values))
+            np.random.RandomState(random_state).shuffle(indices)
+            values = values[indices[: self.SUBSAMPLE]]
+        self.references = np.linspace(0, 1, max(1, min(self.NUM_QUANTILES, len(values))))
+        self.quantiles = np.nanpercentile(values, self.references * 100)
+
+    def transform(self, values: np.ndarray) -> np.ndarray:
+        """the values' standard normal quantiles, in their shape and dtype"""
+        values = np.asarray(values)
+        quantiles, references = self.quantiles, self.references
+        finite = ~np.isnan(values)
+        # each value's quantile, in the values' dtype: the mean of interpolating upward and downward, which splits the
+        # difference between repeated quantiles
+        probabilities = values.copy()
+        probabilities[finite] = 0.5 * (
+            np.interp(values[finite], quantiles, references)
+            - np.interp(-values[finite], -quantiles[::-1], -references[::-1])
+        )
+        with np.errstate(invalid="ignore"):
+            probabilities[values + QUANTILE_BOUNDS_THRESHOLD > quantiles[-1]] = 1
+            probabilities[values - QUANTILE_BOUNDS_THRESHOLD < quantiles[0]] = 0
+        result = np.clip(standard_normal_quantiles(probabilities), *NORMAL_QUANTILE_BOUNDS)
+        result[~finite] = np.nan
+        return result.astype(values.dtype)
+
+
+def make_read_quantile_transform(raw: StackedData, random_state: int = None) -> ReadQuantileTransform:
     """
     :param random_state: the seed of the random subsample of the reads to which the transform is fit
     """
     # fit to the fragment lengths of the ref reads of every datum, which come first among its reads
     ref_counts, read_starts = get_data_field(raw.int_array_ve, None, Data.REF_COUNT), raw.read_offsets[:-1]
     ref_reads_re = np.vstack([raw.reads_re[start : start + count] for start, count in zip(read_starts, ref_counts)])
-    transform = QuantileTransformer(n_quantiles=100, output_distribution="normal", random_state=random_state)
-    return transform.fit(ref_reads_re[:, 6:7])
+    return ReadQuantileTransform(ref_reads_re[:, 6], random_state)
 
 
 def make_normalized_mmap_data(
