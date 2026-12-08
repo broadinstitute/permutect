@@ -244,11 +244,7 @@ where $p_0$ and $p_k$ are the non-artifact and type-$k$ artifact densities above
 
 
 \subsection*{Training the artifact model}
-For labeled data the artifact model is trained with the usual cross-entropy loss function.  Unlabeled data are given an entropy-minimization loss function that promotes clustering:
-\begin{equation}
-    \mathrm{entropy}(\mathrm{logit}) = -p \log(p) - (1-p) \log(1-p),
-\end{equation}
-where $p = \sigma(\mathrm{logit})$ is the mapping from logits to probabilities via the sigmoid function.
+For labeled data the artifact model is trained with the usual cross-entropy loss function.  For unlabeled data, the generative model includes an outlier pseudo-cluster, a Gaussian with the same shape as the non-artifact Gaussian but twice as wide, and the loss is the cross-entropy for classifying the datum as not an outlier, which pushes unlabeled reads toward the high-density regions of the non-artifact and artifact distributions.  All data also contribute the adversarial loss of a small network that predicts the alt read count from the alt reads' mean embedding, through gradient reversal.  [TODO: the two preceding sentences are AI-generated and need to be rewritten.]
 
 The cross entropy loss is minimized when the output probabilities of the model match the actual artifact probabilities given the covariates.  Since we train on balanced data containing equal amounts of artifacts and non-artifacts, our training data has balanced prior probabilities, and therefore the learned probabilities that a variant is an artifact given the input data is proportional to the likelihood of the input data given that the variant is an artifact.  This observation, that a model trained on balanced data learns not just probabilities but likelihoods, enables the posterior model to use the output of the artifact model, as we shall see below.
 
