@@ -6,6 +6,7 @@ import torch
 from permutect.utils.math_utils import LOGIT_EPS
 from permutect.utils.math_utils import find_factors
 from permutect.utils.math_utils import log1mexp
+from permutect.utils.math_utils import log_binomial_coefficient
 from permutect.utils.math_utils import prob_to_logit
 
 
@@ -35,3 +36,11 @@ def test_log1mexp():
     calc = log1mexp(x.to(torch.float32)).to(torch.float64)
     assert torch.allclose(calc, exact, rtol=1e-5, atol=0)
     assert log1mexp(torch.tensor([0.0])).item() == float("-inf")
+
+
+def test_log_binomial_coefficient_doesnt_overflow_the_largest_int16():
+    # n + 1 wrapped around to -32768, whose lgamma is inf, and so was the average-quality feature at a depth of 32,767
+    n, k = torch.tensor([32767, 10], dtype=torch.int16), torch.tensor([3, 3], dtype=torch.int16)
+    expected = [math.lgamma(32768) - math.lgamma(4) - math.lgamma(32765), math.log(120)]
+    # float32 lgamma of about 300,000 is good to a few hundredths
+    assert log_binomial_coefficient(n, k).tolist() == pytest.approx(expected, abs=0.1)
