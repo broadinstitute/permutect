@@ -121,12 +121,19 @@ Additionally, the SEQC2 cell line was prepared in FFPE conditions with different
   \label{fig:seqc2-wes-wgs}
 \end{figure*}
 
-% Put this where you want the figure
-\begin{figure}[htbp]
-  \dummyfig{Placeholder: SEQC2 FFPE results here}
-  \caption{Sensitivity, precision, and $F_1$ scores on the SEQC2 FFPE digestion time series.  Separate plots for SNV/indel, WES/WGS. x-axis is tool (with multiple bars for tool for digestion times of 1, 2, 6, and 24 hours), y-axis is sensitivity, precision, $F_1$.}
-  \label{fig:placeholder}
-\end{figure}
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-ffpe-wes.pdf}
+  \caption{\textbf{\reporttitle{seqc2-ffpe-wes}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on SEQC2 HCC1395 FFPE whole exomes, one tumor--normal pair per digestion time (1, 2, 6, and 24 hours), each tumor paired with a normal of the same digestion time.  The 24-hour tumor is paired with another sequencing center's library of the same normal sample, because the matched normal library contains about 7\% tumor DNA, and is evaluated only where that normal has at least 10 reads.  DeepSomatic is compared on chromosome 1 in the supplementary figures.  \reportmissing{seqc2-ffpe-wes}}
+  \label{fig:seqc2-ffpe-wes}
+\end{figure*}
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-ffpe-wgs.pdf}
+  \caption{\textbf{\reporttitle{seqc2-ffpe-wgs}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on SEQC2 HCC1395 FFPE whole genomes, one tumor--normal pair per digestion time (1, 2, 6, and 24 hours), each tumor paired with its normal.  DeepSomatic is compared on chromosome 1 in the supplementary figures.  \reportmissing{seqc2-ffpe-wgs}}
+  \label{fig:seqc2-ffpe-wgs}
+\end{figure*}
 
 % Put this where you want the figure
 \begin{figure}[htbp]
