@@ -204,25 +204,21 @@ The haplotype and info vectors are then concatenated onto each ref and alt read,
 \end{figure}
 
 \subsection*{Artifact Model: set layers} 
-Next, the transformed reads are passed through a symmetric version of a gated MLP\cite{gated-mlp} with cross-attention between the alt and ref reads (see Figure \ref{fig:gated_mlp}).  We modify the gated MLP to be permutation-invariant and count-agnostic by restricting attention between reads to act on averages.  That is, each read is influenced only by the averages of functions of alt and ref reads.  Letting $\mathrm{LN}$ denote layer norm, $\mathrm{Lin}$ denote a single-layer linear transformation, and $\psi$ be some nonlinear activation function, one gated MLP block acts on input sets $\left\{ \mathbf{x}_i  \right\}$ and $\left\{ \mathbf{y}_i  \right\}$ as follows:  
+Next, the transformed reads are passed through a symmetric version of a gated MLP\cite{gated-mlp} with cross-attention between the alt and ref reads (see Figure \ref{fig:gated_mlp}).  We modify the gated MLP to be permutation-invariant and count-agnostic by restricting attention between reads to act on averages.  That is, each read is influenced only by the averages of functions of alt and ref reads.  Letting $\mathrm{LN}$ denote layer norm, $\mathrm{Lin}$ denote a single-layer linear transformation, and $\psi$ be some nonlinear activation function, one gated MLP block acts on input sets $\left\{ \mathbf{x}_i  \right\}$ and $\left\{ \mathbf{y}_i  \right\}$ of ref and alt reads, respectively, as follows:
 \begin{align}
-    \mathbf{u}_{x,i} &= \psi(\mathrm{Lin}_1(\mathrm{LN}(\mathbf{r}_i))) \\
-    \mathbf{v}_{x,i} &= \mathrm{LN}(\psi(\mathrm{Lin}_2(\mathrm{LN}(\mathbf{r}_i)))) \\
-    \mathbf{u}_{y,i} &= \psi(\mathrm{Lin}_3^{(n)}(\mathrm{LN}(\mathbf{a}_i^{(n)}))) \\
-    \mathbf{v}_{y,i} &= \mathrm{LN}(\psi(\mathrm{Lin}_4(\mathrm{LN}(\mathbf{a}_i)))).
+    \mathbf{u}_{x,i} &= \psi(\mathrm{Lin}_1(\mathrm{LN}(\mathbf{x}_i))) \\
+    \mathbf{v}_{x,i} &= \mathrm{LN}^\prime(\psi(\mathrm{Lin}_2(\mathrm{LN}(\mathbf{x}_i)))) \\
+    \mathbf{u}_{y,i} &= \psi(\mathrm{Lin}_3(\mathrm{LN}(\mathbf{y}_i))) \\
+    \mathbf{v}_{y,i} &= \mathrm{LN}^\prime(\psi(\mathrm{Lin}_4(\mathrm{LN}(\mathbf{y}_i)))).
 \end{align}
-The mean fields of two of these transformations are used to make gate vectors, which multiply the other two transformed vectors and are added to the inputs residually to obtain the output:
+The mean fields of the $\mathbf{v}$ vectors are used to make gate vectors, which multiply the $\mathbf{u}$ vectors; the results are projected back to the input dimension and added to the inputs residually to obtain the output:
 \begin{align}
-    \mathbf{g}_{x,i} &= \alpha_x \mathbf{v}_{x,i} + 
-    \beta_{xx} \mathbf{\bar{v}}_{x} +
-    \beta_{xy} \mathbf{\bar{v}}_{y} \\
-    \mathbf{g}_{y,i} &= \alpha_y \mathbf{v}_{y,i} + 
-    \beta_{yy} \mathbf{\bar{v}}_{y} +
-    \beta_{yx} \mathbf{\bar{v}}_{x} \\
-    \mathbf{x}_i^\prime &= \mathbf{x}_i + \mathbf{g}_{x,i} \odot \mathbf{u}_{x,i} \\
-    \mathbf{y}_i^\prime &= \mathbf{y}_i + \mathbf{g}_{y,i} \odot \mathbf{u}_{y,i}.
+    \mathbf{g}_{x,i} &= 1 + \alpha_x \mathbf{v}_{x,i} + \beta_x \bar{\mathbf{v}}_{x} \\
+    \mathbf{g}_{y,i} &= 1 + \alpha_y \mathbf{v}_{y,i} + \beta_y \bar{\mathbf{v}}_{y} + \gamma \bar{\mathbf{v}}_{x} \\
+    \mathbf{x}_i^\prime &= \mathbf{x}_i + \mathrm{Lin}_5(\mathbf{g}_{x,i} \odot \mathbf{u}_{x,i}) \\
+    \mathbf{y}_i^\prime &= \mathbf{y}_i + \mathrm{Lin}_6(\mathbf{g}_{y,i} \odot \mathbf{u}_{y,i}),
 \end{align}
-where $\mathbf{\bar{v}}_{x}$ etc denotes the average over all $\mathbf{\bar{v}}_{x,i}$ and $\odot$ is elementwise multiplication.  This entire process defines a gated MLP block:
+where $\bar{\mathbf{v}}_{y}$ is the average of the $\mathbf{v}_{y,i}$; $\bar{\mathbf{v}}_{x} = \left( \sum_i \mathbf{v}_{x,i} + w \boldsymbol{\rho} \right) / (n_x + w)$ is the average of the $\mathbf{v}_{x,i}$ regularized by a learned pseudo-read $\boldsymbol{\rho}$ with learned weight $w$, for variants with few or no ref reads; $\alpha$, $\beta$, and $\gamma$ are learned scalars; $\mathrm{LN}$ and $\mathrm{LN}^\prime$ are layer norms shared by ref and alt reads; $\psi$ is the SELU activation function; and $\odot$ is elementwise multiplication.  This entire process defines a gated MLP block:
 \begin{equation}
     \left( \left\{ \mathbf{x}_i^\prime  \right\}, \left\{ \mathbf{y}_i^\prime  \right\} \right) \equiv \mathrm{gMLP} \left( \left\{ \mathbf{x}_i  \right\}, \left\{ \mathbf{y}_i \right\} \right).
 \end{equation}
