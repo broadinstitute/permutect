@@ -42,7 +42,7 @@
 %TC:break Abstract
 %the command above serves to have a word count for the abstract
 \begin{abstract}
-We present Permutect (Permutation-Invariant Mutect), the successor to Mutect2.  Permutect combines a novel machine learning model of technical error with a probabilistic model of sample-specific biology, Permutect is able to genotype somatic and germline variants despite being trained using only germline data.  By encoding permutation symmetry within a set of reads into its architecture, Permutect can obtain accurate results with very few parameters.
+We present Permutect (Permutation-Invariant Mutect), the successor to Mutect2.  By combining a novel machine learning model of technical error with a probabilistic model of sample-specific biology, Permutect is able to genotype somatic and germline variants despite never seeing a somatic variant in training.  By encoding permutation symmetry within a set of reads into its architecture, Permutect can obtain accurate results with very few parameters.
 
 Compared to other leading somatic variant calling tools, Permutect has a better balance of sensitivity and precision ($F_1$ score), more consistent performance between tumor-only and tumor-normal settings, low computational requirements, and requires extremely little data for training new models.
 \end {abstract}
