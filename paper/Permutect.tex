@@ -3,7 +3,7 @@
 \usepackage{epigraph} 
 \usepackage{graphicx}
 \usepackage{tikz}
-\usetikzlibrary{arrows.meta, decorations.pathreplacing}
+\usetikzlibrary{arrows.meta, decorations.pathreplacing, calc}
 % versions and figure captions from the caller-comparison report, replaced with its figures in Figures/report/ each
 % time the report is regenerated for a Permutect release (by paper_figures.py in the report's folder)
 \input{Figures/report/report-values}
@@ -207,8 +207,8 @@ Finally, most read and info features are discretized into one-hot bins, distance
 
 \begin{figure}[h]
     \centering
-    \includegraphics[width=\columnwidth]{Figures/artifact.png}
-    \caption{Artifact model overall view.  NOTE: this figure comes from an AI tool to turn hand-drawn sketches into diagrams.  IT IS NOT FINAL!!!  [TODO: replace ``Symmetric Pooling'' and the final MLP with the per-read reduction and the generative model of alt-read embeddings.]}
+    \input{Figures/artifact-model-overview}
+    \caption{Overview of the artifact model.  The reads, the info vector, and the haplotypes are embedded, and the info and haplotype embeddings are appended to every read (Figure~\ref{fig:before_sets}).  Gated MLP blocks let every read attend to the mean fields of the ref and alt reads (Figure~\ref{fig:gated_mlp}).  Each alt read is then reduced to a low-dimensional embedding, rotated and translated into a space where the reads of non-artifacts follow a Gaussian at the origin and the reads of each type of artifact deviate along that type's direction, and the log-likelihood ratio of artifact to non-artifact over the alt reads gives the logit.}
     \label{fig:artifact}
 \end{figure}
 
