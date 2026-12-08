@@ -83,5 +83,22 @@ def test_batch_without_ref_reads():
         output = model.compute_batch_output(batch_to_check)
         losses = model.compute_batch_losses(output, batch_to_check)
         losses.total_losses_b.sum().backward()
-        assert torch.isfinite(output.ref_features_be).all() and torch.isfinite(losses.total_losses_b).all()
+        assert torch.isfinite(losses.total_losses_b).all()
         assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+        ref_bre, _, _ = model.calculate_features(batch_to_check, with_ref_features=True)
+        assert torch.isfinite(ref_bre.means_over_sets()).all()
+
+
+def test_ref_features_are_computed_only_when_requested():
+    # the reducer runs on ref reads, most of the reads, only for the embeddings, and the alt features don't change
+    model = load_model(RELEASE_ARTIFACT_MODEL, device=torch.device("cpu"))
+    batch = Batch(first_data(16))
+    total_ref, total_alt = batch.ref_and_alt_totals
+    reducer_inputs = []
+    model.reducer.register_forward_hook(lambda module, args, output: reducer_inputs.append(len(args[0])))
+
+    no_ref_bre, alt_bre, _ = model.calculate_features(batch)
+    assert no_ref_bre is None and reducer_inputs == [total_alt]
+    ref_bre, same_alt_bre, _ = model.calculate_features(batch, with_ref_features=True)
+    assert reducer_inputs[1:] == [total_ref, total_alt] and len(ref_bre.flattened_tensor_nf) == total_ref
+    assert torch.equal(same_alt_bre.flattened_tensor_nf, alt_bre.flattened_tensor_nf)

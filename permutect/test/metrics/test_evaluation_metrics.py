@@ -234,13 +234,13 @@ class FakeArtifactModel:
         self.num_batches = 0
         self.feature_clustering = FeatureClustering(feature_dimension=4, num_artifact_clusters=2)
 
-    def calculate_features(self, batch):
+    def calculate_features(self, batch, with_ref_features=False):
         self.batch_devices.add(batch.get_reads_re().device)
         self.num_batches += 1
         ref_counts_b, alt_counts_b = batch.get(Data.REF_COUNT), batch.get(Data.ALT_COUNT)
         ref_bre = RaggedSets(torch.randn(int(ref_counts_b.sum()), 4), ref_counts_b)
         alt_bre = RaggedSets(torch.randn(int(alt_counts_b.sum()), 4), alt_counts_b)
-        return ref_bre, alt_bre, torch.randn(batch.size(), 4)
+        return ref_bre if with_ref_features else None, alt_bre, torch.randn(batch.size(), 4)
 
 
 def test_training_projections_use_the_same_metadata_as_filter_variants():
