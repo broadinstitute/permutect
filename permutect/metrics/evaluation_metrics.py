@@ -1,5 +1,7 @@
+import contextlib
 import functools
 import math
+import os
 from collections import defaultdict
 from typing import List
 from typing import NamedTuple
@@ -7,8 +9,10 @@ from typing import NamedTuple
 import numpy as np
 import torch
 from matplotlib import pyplot as plt
+from tensorboard.compat import tf
 from torch import Tensor
 from torch.utils.tensorboard import SummaryWriter
+from torch.utils.tensorboard import writer as tensorboard_writer
 
 from permutect.data.batch import Batch
 from permutect.data.count_binning import NUM_ALT_COUNT_BINS
@@ -43,6 +47,29 @@ VARIANT_TYPE_GROUP_NAMES = {variant_type.value: "variant type " + variant_type.n
 ALT_COUNT_GROUP_NAMES = {
     count_bin: "alt count " + alt_count_bin_name(count_bin) for count_bin in range(NUM_ALT_COUNT_BINS)
 }
+
+
+def write_tensors_tsv(mat: np.ndarray, save_path: str):
+    """
+    The tensors.tsv that SummaryWriter.add_embedding writes, with make_mat of torch.utils.tensorboard._embedding: a line
+    of tab-separated values for each row of mat, written all at once rather than a line at a time.  Without TensorFlow,
+    TensorBoard's stub of tf.io.gfile opens and closes the file for each write, which took most of the time of writing
+    the projections.
+    """
+    text = "".join("\t".join(map(str, row)) + "\n" for row in mat.tolist())
+    with tf.io.gfile.GFile(os.path.join(save_path, "tensors.tsv"), "wb") as f:
+        f.write(text.encode())
+
+
+@contextlib.contextmanager
+def tensors_written_at_once():
+    """SummaryWriter.add_embedding writing its tensors.tsv with write_tensors_tsv, within the context"""
+    make_mat = tensorboard_writer.make_mat
+    tensorboard_writer.make_mat = write_tensors_tsv
+    try:
+        yield
+    finally:
+        tensorboard_writer.make_mat = make_mat
 
 
 class Mistake(NamedTuple):
@@ -425,6 +452,10 @@ class EmbeddingMetrics:
         is_filter_variants: bool = False,
         epoch: int = None,
     ):
+        with tensors_written_at_once():
+            self._write_projections(summary_writer, prefix, is_filter_variants, epoch)
+
+    def _write_projections(self, summary_writer: SummaryWriter, prefix: str, is_filter_variants: bool, epoch: int):
         # read average embeddings stratified by variant type, then by alt count
         for group_name in EmbeddingMetrics.group_names():
             data = self.projection_data(group_name, is_filter_variants)

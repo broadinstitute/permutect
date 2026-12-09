@@ -6,6 +6,8 @@ import pytest
 import torch
 from matplotlib import pyplot as plt
 from torch.utils.tensorboard import SummaryWriter
+from torch.utils.tensorboard import _embedding
+from torch.utils.tensorboard import writer as tensorboard_writer
 
 from permutect import misc_utils
 from permutect.architecture.artifact_model import record_embeddings
@@ -18,6 +20,7 @@ from permutect.data.datum import Data
 from permutect.data.datum import Datum
 from permutect.metrics.evaluation_metrics import EmbeddingMetrics
 from permutect.metrics.evaluation_metrics import EvaluationMetrics
+from permutect.metrics.evaluation_metrics import write_tensors_tsv
 from permutect.sets.ragged_sets import RaggedSets
 from permutect.utils.enums import Epoch
 from permutect.utils.enums import Label
@@ -213,6 +216,28 @@ def test_samples_are_the_same_however_the_data_are_split_into_batches():
             ]
     # every group's sample is full, and so has had data replaced
     assert all(len(sample) == 8 for samples in whole.samples.values() for sample in samples if sample)
+
+
+def test_tensors_tsv_is_what_tensorboard_writes(tmp_path):
+    mat = np.random.default_rng(0).standard_normal((20, 3)).astype(np.float32)
+    mat[0], mat[1] = [0.0, -0.0, 1e-30], [3.4e38, -1e-7, 123456.789]
+    for directory in ("tensorboard", "permutect"):
+        (tmp_path / directory).mkdir()
+    _embedding.make_mat(mat, str(tmp_path / "tensorboard"))
+    write_tensors_tsv(mat, str(tmp_path / "permutect"))
+    assert (tmp_path / "permutect" / "tensors.tsv").read_bytes() == (
+        tmp_path / "tensorboard" / "tensors.tsv"
+    ).read_bytes()
+
+
+def test_projections_leave_tensorboard_as_it_was(tmp_path):
+    make_mat = tensorboard_writer.make_mat
+    summary_writer = SummaryWriter(log_dir=str(tmp_path))
+    make_embedding_metrics([Variation.SNV] * 6).output_to_summary_writer(summary_writer)
+    summary_writer.close()
+    assert tensorboard_writer.make_mat is make_mat
+    # embeddings and ref embeddings for the variant type group and the alt count group
+    assert len(list(tmp_path.glob("*/*/tensors.tsv"))) == 4
 
 
 @pytest.mark.parametrize("sample_size", [10000, 50])
