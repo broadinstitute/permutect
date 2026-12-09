@@ -19,6 +19,7 @@ from permutect.segmentation.plotting import plot_segmentation
 from permutect.segmentation.segmenter import Segment
 from permutect.segmentation.segmenter import WarmStart
 from permutect.segmentation.segmenter import make_segments
+from permutect.segmentation.segmenter import refit_emissions
 from permutect.segmentation.segmenter import segment
 
 SEGMENTS_COLUMNS = (
@@ -37,6 +38,13 @@ SEGMENTS_COLUMNS = (
 MIN_CALIBRATION_DEPTH = 20
 MIN_CALIBRATION_SITES = 1000
 MIN_CALIBRATION_RATIO = 0.6
+
+# Each round of segmentation after the first assumes the latest contamination estimate c, but only if c is at least this
+# many spacings of the MAF states, ie 0.0025 with the default 51 states.  Contamination moves the expected alt fraction
+# of a het with MAF f to (1 - c) f + c q, where q is the population allele frequency, ie by less than c, so a smaller c
+# can hardly change the segmentation, or the estimate made from it.  It does change the emission parameters, since
+# without contamination, eg, the error rate absorbs the contaminant's alt reads, so those are refitted to c.
+MIN_RESEGMENTATION_CONTAMINATION_STEPS = 0.25
 
 
 def parse_arguments(argv=None):
@@ -267,8 +275,24 @@ def segment_pileups(
 
     # each segmentation after the first starts from the previous one's parameters, since the contamination hardly changes
     # them
+    min_contamination = MIN_RESEGMENTATION_CONTAMINATION_STEPS * 0.5 / max(num_maf_states - 1, 1)
     contamination, tumor_segmentation = 0.0, None
     for iteration in range(num_contamination_iterations):
+        if iteration > 0 and contamination < min_contamination:
+            print(
+                f"contamination {contamination:.6f} is too small to change the segmentation, which isn't redone, but "
+                "the emission parameters are refitted to it"
+            )
+            if len(sites.positions_n) > 0:
+                warm_start = WarmStart(
+                    tumor_segmentation.maf_prior_k.numpy(),
+                    tumor_segmentation.jump_rate,
+                    tumor_segmentation.emission_model,
+                )
+                tumor_segmentation.emission_model = refit_emissions(
+                    sites.pileups, sites.positions_n, sites.lengths_c, warm_start, contamination
+                )
+            break
         tumor_segmentation = segment_sites(sample, sites, contamination, tumor_segmentation, **segmentation_arguments)
         contamination, error = calculate_contamination(
             pileup_summaries, tumor_segmentation.segments, normal_pileup_summaries, normal_segments

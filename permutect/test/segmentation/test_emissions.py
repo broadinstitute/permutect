@@ -1,7 +1,10 @@
 import numpy as np
 import pytest
 import torch
+from torch import Tensor
 
+from permutect.segmentation.emissions import DistinctCounts
+from permutect.segmentation.emissions import DistinctPairs
 from permutect.segmentation.emissions import EmissionModel
 from permutect.segmentation.emissions import Pileups
 
@@ -73,9 +76,15 @@ def test_likelihoods_are_normalized(depth, allele_frequency):
     assert torch.allclose(torch.logsumexp(log_likelihoods_nk, dim=0), torch.zeros(len(MAFS_K), dtype=torch.float64))
 
 
-@pytest.mark.parametrize("contamination", [0.0, 0.03])
-def test_compiled_log_likelihoods_match_torch(contamination):
-    model = EmissionModel(
+def varied_pileups() -> Pileups:
+    """every alt count at depths from 0 up, at common and rare allele frequencies"""
+    sites = [every_alt_count(depth, frequency) for depth in (0, 1, 7, 60) for frequency in (1e-4, 0.3, 0.97)]
+    columns = zip(*((site.alt_counts_n, site.depths_n, site.allele_frequencies_n) for site in sites))
+    return Pileups(*(torch.cat(column) for column in columns))
+
+
+def varied_model(contamination: float) -> EmissionModel:
+    return EmissionModel(
         contamination=contamination,
         error_rate=0.004,
         hom_concentration=60.0,
@@ -83,10 +92,24 @@ def test_compiled_log_likelihoods_match_torch(contamination):
         reference_bias=1.15,
         outlier_weight=0.004,
     )
-    # every alt count at depths from 0 up, at common and rare allele frequencies
-    sites = [every_alt_count(depth, frequency) for depth in (0, 1, 7, 60) for frequency in (1e-4, 0.3, 0.97)]
-    columns = zip(*((site.alt_counts_n, site.depths_n, site.allele_frequencies_n) for site in sites))
-    pileups = Pileups(*(torch.cat(column) for column in columns))
+
+
+def test_distinct_counts():
+    alt_counts_n, depths_n = np.array([3.0, 0.0, 3.0, 2.0, 0.0, 3.0]), np.array([10.0, 10.0, 10.0, 5.0, 10.0, 12.0])
+    distinct = DistinctCounts.of(alt_counts_n, depths_n)
+    # the distinct pairs, in order of alt count and then depth
+    assert np.array_equal(distinct.alt_counts_u, [0, 2, 3, 3]) and np.array_equal(distinct.depths_u, [10, 5, 10, 12])
+    assert np.array_equal(distinct.pairs_n, [2, 0, 2, 1, 0, 3])
+    # Pileups computes them once
+    pileups = Pileups(*(torch.from_numpy(array) for array in (alt_counts_n, depths_n, np.full(6, 0.3))))
+    assert pileups.distinct_counts() is pileups.distinct_counts()
+    assert np.array_equal(pileups.distinct_counts().pairs_n, distinct.pairs_n)
+
+
+@pytest.mark.parametrize("contamination", [0.0, 0.03])
+def test_compiled_log_likelihoods_match_torch(contamination):
+    # without contamination, the compiled log likelihoods come from the terms of distinct pairs of alt count and depth
+    model, pileups = varied_model(contamination), varied_pileups()
     mafs_k = np.linspace(0, 0.5, 11)
     with torch.no_grad():
         expected_nk = model.log_likelihoods(pileups, torch.from_numpy(mafs_k)).numpy()
@@ -96,6 +119,21 @@ def test_compiled_log_likelihoods_match_torch(contamination):
     # float32, as the segmenter's log emissions are by default, to float32 precision
     float32_nk = model.compiled_log_likelihoods(pileups, mafs_k, dtype=np.float32)
     assert float32_nk.dtype == np.float32 and np.allclose(float32_nk, expected_nk, rtol=1e-6, atol=1e-5)
+
+
+@pytest.mark.parametrize("contamination", [0.0, 0.03])
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_compiled_likelihoods_match_compiled_log_likelihoods(contamination, dtype):
+    model, pileups = varied_model(contamination), varied_pileups()
+    mafs_k = np.linspace(0, 0.5, 11)
+    expected_nk = model.compiled_log_likelihoods(pileups, mafs_k)
+    likelihoods_nk, log_scales_n = model.compiled_likelihoods(pileups, mafs_k, dtype)
+    assert likelihoods_nk.dtype == dtype
+    tolerance = 1e-10 if dtype == np.float64 else 1e-6
+    assert np.allclose(np.log(likelihoods_nk) + log_scales_n[:, None], expected_nk, rtol=0, atol=tolerance)
+    # scaled so that the largest likelihood of a site is at most about 1, and none is below its outlier term
+    outlier_n = model.outlier_weight.item() / (pileups.depths_n.numpy() + 1)
+    assert np.all(likelihoods_nk <= 2) and np.all(likelihoods_nk >= (1 - tolerance) * outlier_n[:, None])
 
 
 def test_ref_alt_symmetry():
@@ -119,9 +157,11 @@ def test_homozygous_sites_favor_loss_of_heterozygosity(allele_frequency):
     assert log_likelihood_ratio == pytest.approx(-np.log(1 - allele_frequency), rel=1e-5)
 
 
-def test_fit_recovers_parameters():
+@pytest.mark.parametrize("contamination", [0.0, 0.02])
+def test_fit_recovers_parameters(contamination):
+    # without contamination, the M-step's beta-binomial terms come from distinct pairs of alt count and depth
     truth = EmissionModel(
-        contamination=0.02,
+        contamination=contamination,
         error_rate=0.005,
         hom_concentration=30.0,
         het_concentration=60.0,
@@ -135,7 +175,7 @@ def test_fit_recovers_parameters():
     posteriors_nk = torch.nn.functional.one_hot(torch.from_numpy(states_n), 2).to(torch.float64)
 
     # starting from the default parameters, with the true contamination
-    model = EmissionModel(contamination=0.02)
+    model = EmissionModel(contamination=contamination)
     model.fit(pileups, posteriors_nk, mafs_k, max_iterations=100)
 
     def objective(emission_model: EmissionModel) -> float:
@@ -204,6 +244,32 @@ def test_pair_log_likelihoods_match_log_likelihoods():
     with torch.no_grad():
         expected_p = model.log_likelihoods(pileups, mafs_k)[sites_p, states_p]
         assert torch.allclose(model.pair_log_likelihoods(pileups, sites_p, mafs_k[states_p]), expected_p)
+
+
+def test_distinct_pair_log_likelihoods_match_pair_log_likelihoods():
+    # without contamination, the log likelihoods and their gradients from the terms of distinct pairs of alt count and
+    # depth are those of every pair of a site and a MAF
+    model = EmissionModel(
+        error_rate=0.002, hom_concentration=50.0, het_concentration=80.0, reference_bias=1.05, outlier_weight=0.004
+    )
+    rng = np.random.default_rng(5)
+    pileups = simulate_pileups(model, rng.choice([0.2, 0.5], 500), rng)
+    mafs_k = torch.tensor([0.0, 0.2, 0.35, 0.5], dtype=torch.float64)
+    sites_p, states_p = (torch.from_numpy(rng.integers(0, size, 5000)) for size in (500, 4))
+    pairs = DistinctPairs.of(pileups, sites_p, states_p, mafs_k)
+    assert len(pairs.alt_counts_u) < 500 and len(pairs.mafs_v) < 2000
+    weights_p = torch.from_numpy(rng.random(5000))
+
+    def values_and_gradients(log_likelihoods) -> list[Tensor]:
+        model.zero_grad()
+        values_p = log_likelihoods()
+        torch.sum(weights_p * values_p).backward()
+        return [values_p.detach()] + [parameter.grad.clone() for parameter in model.parameters()]
+
+    every_pair = values_and_gradients(lambda: model.pair_log_likelihoods(pileups, sites_p, mafs_k[states_p]))
+    distinct_pairs = values_and_gradients(lambda: model.distinct_pair_log_likelihoods(pairs))
+    for every, distinct in zip(every_pair, distinct_pairs):
+        assert torch.allclose(every, distinct, rtol=1e-10, atol=1e-10)
 
 
 def test_fit_without_pairs_of_tiny_posterior():

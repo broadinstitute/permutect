@@ -9,6 +9,7 @@ from permutect.segmentation.hmm import fit_prior
 from permutect.segmentation.hmm import forward_backward
 from permutect.segmentation.hmm import jump_probabilities
 from permutect.segmentation.hmm import overrelax_prior
+from permutect.segmentation.hmm import scaled_forward_backward
 from permutect.segmentation.hmm import site_distances
 from permutect.segmentation.hmm import viterbi
 
@@ -112,6 +113,24 @@ def test_forward_backward_can_overwrite_the_log_emissions(seed):
     assert result.log_likelihood == expected.log_likelihood
     # the log emissions became the emissions, relative to each site's largest
     assert np.allclose(log_emissions_nk, np.exp(original_nk - np.max(original_nk, axis=1, keepdims=True)))
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_scaled_forward_backward(seed):
+    # emissions relative to any scale of each site, even one where the emissions themselves would underflow, give the
+    # same posteriors, and the log likelihood adds back the scales
+    log_emissions_nk, jump_probs_n, prior_k = random_hmm(seed, prune_state=False)
+    expected = forward_backward(log_emissions_nk, jump_probs_n, prior_k, LENGTHS_C)
+    log_scales_n = -1000.0 * np.arange(1, len(jump_probs_n) + 1) + np.max(log_emissions_nk, axis=1)
+    emissions_nk = np.exp(log_emissions_nk - np.max(log_emissions_nk, axis=1, keepdims=True))
+    original_nk = emissions_nk.copy()
+    result = scaled_forward_backward(emissions_nk, log_scales_n, jump_probs_n, prior_k, LENGTHS_C)
+    for field in ("state_posteriors_nk", "jump_posteriors_n", "expected_draws_k"):
+        assert np.allclose(getattr(result, field), getattr(expected, field), rtol=0, atol=1e-12)
+    shift = np.sum(log_scales_n - np.max(log_emissions_nk, axis=1))
+    assert result.log_likelihood == pytest.approx(expected.log_likelihood + shift, rel=0, abs=1e-9)
+    # the emissions are left alone
+    assert np.array_equal(emissions_nk, original_nk)
 
 
 def test_float32_emissions_with_a_tiny_prior_match_float64():

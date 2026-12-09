@@ -10,6 +10,8 @@ from permutect.segmentation.segmenter import Segment
 from permutect.segmentation.segmenter import WarmStart
 from permutect.segmentation.segmenter import find_runs
 from permutect.segmentation.segmenter import make_segments
+from permutect.segmentation.segmenter import plateaued
+from permutect.segmentation.segmenter import refit_emissions
 from permutect.segmentation.segmenter import run_mafs
 from permutect.segmentation.segmenter import segment
 from permutect.test.segmentation import simulation
@@ -20,13 +22,15 @@ from permutect.test.segmentation.test_emissions import simulate_pileups
 CONTAMINATION = 0.02
 
 
-def segment_simulated_sample(sample: SimulatedSample, warm_start: WarmStart = None):
+def segment_simulated_sample(
+    sample: SimulatedSample, warm_start: WarmStart = None, contamination: float = CONTAMINATION
+):
     return segment(
         sample.pileups,
         sample.positions_n,
         sample.lengths_c,
         num_maf_states=51,
-        contamination=CONTAMINATION,
+        contamination=contamination,
         max_jump_rate=1e-7,
         prior_concentration=0.1,
         max_iterations=30,
@@ -84,12 +88,45 @@ def test_warm_start_from_a_converged_segmentation():
         assert torch.equal(parameter, before)
 
 
+@pytest.mark.parametrize("contamination", [0.004, CONTAMINATION])
+def test_refit_emissions(contamination):
+    # Segmented as if uncontaminated, the error rate absorbs the contaminant's alt reads.  Refitting the emission model to
+    # the true contamination recovers the true error rate and, the outlier weight aside, the parameters of segmenting
+    # again with that contamination, and leaves the earlier model alone.
+    rng = np.random.default_rng(0)
+    sample = simulate_sample(rng, purity=0.7, cell_fractions=[1.0, 0.5], contaminations=[contamination])
+    cold = segment_simulated_sample(sample, contamination=0.0)
+    cold_parameters = [parameter.detach().clone() for parameter in cold.emission_model.parameters()]
+    warm_start = WarmStart(cold.prior_k, cold.jump_rate, cold.emission_model)
+    refit = refit_emissions(sample.pileups, sample.positions_n, sample.lengths_c, warm_start, contamination)
+    again = segment_simulated_sample(sample, warm_start, contamination).emission_model
+
+    assert refit.contamination == contamination
+    true_error_rate = simulation.ERROR_RATE
+    cold_error_rate = cold.emission_model.error_rate.item()
+    assert abs(refit.error_rate.item() - true_error_rate) < 0.2 * abs(cold_error_rate - true_error_rate)
+    for name in ("error_rate", "hom_concentration", "het_concentration", "reference_bias"):
+        assert getattr(refit, name).item() == pytest.approx(getattr(again, name).item(), rel=0.02)
+    for parameter, before in zip(cold.emission_model.parameters(), cold_parameters):
+        assert torch.equal(parameter, before)
+
+
 def test_normal_has_one_segment_per_contig():
     # with every MAF 1/2, any breakpoint is a false positive
     rng = np.random.default_rng(1)
     sample = simulate_sample(rng, purity=0.0, cell_fractions=[1.0], contaminations=[CONTAMINATION], num_contigs=2)
     segmentation = segment_simulated_sample(sample)
     assert np.all(segmentation.mafs_k[segmentation.states_n] == 0.5)
+
+
+def test_plateaued(monkeypatch):
+    monkeypatch.setattr(segmenter, "PLATEAU_ITERATIONS", 3)
+    monkeypatch.setattr(segmenter, "PLATEAU_THRESHOLD", 1e-5)
+    # 10,000 sites, so a plateau is a rise of less than 0.1 over 3 iterations
+    assert not plateaued([-100.0, -99.0, -99.0], 10_000)
+    assert not plateaued([-100.0, -99.0, -99.0, -99.0], 10_000)
+    assert plateaued([-100.0, -99.05, -99.0, -99.0, -98.99], 10_000)
+    assert not plateaued([-100.0, -99.05, -99.0, -99.0, -98.9], 10_000)
 
 
 def test_find_runs():

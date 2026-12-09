@@ -18,6 +18,7 @@ minor allele fraction (MAF) segments of segment_pileups in place of GATK's own.
 """
 
 import math
+from dataclasses import dataclass
 
 import numpy as np
 import torch
@@ -25,7 +26,7 @@ from torch import Tensor
 
 from permutect.segmentation.pileup_summaries import PileupSummaries
 from permutect.segmentation.segmenter import Segment
-from permutect.utils.stats_utils import binomial_log_lk
+from permutect.utils.math_utils import log_binomial_coefficient
 
 MIN_COVERAGE = 10
 LOW_COVERAGE_RATIO = 0.5
@@ -139,6 +140,30 @@ def non_loh_threshold(mafs_n: Tensor) -> float:
     return -math.inf
 
 
+@dataclass
+class GenotypeTerms:
+    """
+    The terms of the genotype model's log likelihoods of some sites that don't depend on the contamination, which the
+    search for the contamination computes once rather than for every contamination it tries
+    """
+
+    # the log prior of each genotype g plus the log binomial coefficient
+    constants_ng: Tensor
+    # the alt fraction of each genotype without contamination
+    alt_fractions_ng: Tensor
+    allele_frequencies_n1: Tensor
+    alt_counts_n1: Tensor
+    ref_counts_n1: Tensor
+
+    def log_likelihoods(self, contamination: float) -> Tensor:
+        """the log prior plus log likelihood of each genotype g of the sites"""
+        alt_fractions_ng = (1 - contamination) * self.alt_fractions_ng + contamination * self.allele_frequencies_n1
+        # the binomial log likelihood without its coefficient.  xlogy(x, y) = x log(y), but 0 when x = 0, so that an
+        # alt fraction of 0 or 1 gives 0 * log(0) = 0 rather than NaN.
+        alt_terms_ng = torch.xlogy(self.alt_counts_n1, alt_fractions_ng)
+        return self.constants_ng + alt_terms_ng + torch.xlogy(self.ref_counts_n1, 1 - alt_fractions_ng)
+
+
 class GenotypeModel:
     """
     The genotypes hom ref, alt minor het, alt major het and hom alt of sites given the MAFs of their segments, and the
@@ -163,16 +188,24 @@ class GenotypeModel:
 
     def log_likelihoods(self, contamination: float, sites_n: Tensor) -> Tensor:
         """the log prior plus log likelihood of each genotype g of the sites in sites_n"""
-        f_n1 = self.allele_frequencies_n[sites_n, None]
-        alt_fractions_ng = (1 - contamination) * self.alt_fractions_ng[sites_n] + contamination * f_n1
+        return self.genotype_terms(sites_n).log_likelihoods(contamination)
+
+    def genotype_terms(self, sites_n: Tensor) -> GenotypeTerms:
         depths_n1, alt_counts_n1 = self.depths_n[sites_n, None], self.alt_counts_n[sites_n, None]
-        return self.log_priors_ng[sites_n] + binomial_log_lk(depths_n1, alt_counts_n1, alt_fractions_ng)
+        return GenotypeTerms(
+            constants_ng=self.log_priors_ng[sites_n] + log_binomial_coefficient(depths_n1, alt_counts_n1),
+            alt_fractions_ng=self.alt_fractions_ng[sites_n],
+            allele_frequencies_n1=self.allele_frequencies_n[sites_n, None],
+            alt_counts_n1=alt_counts_n1,
+            ref_counts_n1=depths_n1 - alt_counts_n1,
+        )
 
     def fit_contamination(self, sites_n: Tensor) -> float:
         """the contamination that maximizes the likelihood of the sites in sites_n"""
+        terms = self.genotype_terms(sites_n)
 
         def best(contaminations: np.ndarray) -> float:
-            log_likelihoods = [torch.logsumexp(self.log_likelihoods(c, sites_n), dim=1).sum() for c in contaminations]
+            log_likelihoods = [torch.logsumexp(terms.log_likelihoods(c), dim=1).sum() for c in contaminations]
             return float(contaminations[np.argmax(log_likelihoods)])
 
         coarse = best(np.linspace(0, MAX_CONTAMINATION, COARSE_GRID_SIZE))

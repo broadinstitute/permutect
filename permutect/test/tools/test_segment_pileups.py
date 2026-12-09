@@ -107,7 +107,7 @@ def check_true_mafs(germline_model: GermlineModel, sample: SimulatedSample):
         assert interval.data == pytest.approx(sample.true_mafs_n[middle], abs=0.02)
 
 
-def test_segment_pileups(tmp_path):
+def test_segment_pileups(tmp_path, capsys):
     sample = simulate_sample(
         np.random.default_rng(2),
         purity=0.7,
@@ -155,6 +155,10 @@ def test_segment_pileups(tmp_path):
 
     check_true_mafs(outputs.germline_model, sample)
     assert outputs.contamination < 0.005
+    # too small a contamination to change the segmentation, so there's no second round of segmenting the sample, but
+    # the emission parameters are refitted to it
+    out = capsys.readouterr().out
+    assert out.count("contamination iteration") == 1 and out.count("refitted to contamination") == 1
 
 
 def simulate_contaminated_tumor(rng: np.random.Generator, contaminations: list[float]) -> SimulatedSample:
@@ -189,7 +193,7 @@ def check_normal_segments(normal_lines: list[str], contigs_c: list[str]):
     [([0.05], None), ([0.03, 0.02], []), ([0.05], [0.03])],
     ids=["tumor_only", "two_contaminants_and_matched_normal", "contaminated_matched_normal"],
 )
-def test_contaminated_tumor(tmp_path, contaminations, normal_contaminations):
+def test_contaminated_tumor(tmp_path, capsys, contaminations, normal_contaminations):
     # a contaminated normal, which is segmented as if it weren't, has a contaminant of its own
     rng = np.random.default_rng(6)
     tumor = simulate_contaminated_tumor(rng, contaminations)
@@ -206,6 +210,8 @@ def test_contaminated_tumor(tmp_path, contaminations, normal_contaminations):
     check_true_mafs(outputs.germline_model, tumor)
     if normal_contaminations is not None:
         check_normal_segments(outputs.normal_lines, tumor.contigs_c)
+    # the sample is segmented again with the contamination of the first round
+    assert capsys.readouterr().out.count("contamination iteration") == 2
 
 
 def test_tumor_and_normal_with_different_sites(tmp_path):

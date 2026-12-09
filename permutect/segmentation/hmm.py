@@ -86,13 +86,35 @@ def forward_backward(
     tiny and its backward probability huge, and their product, its posterior, needn't be small.  In float32 the forward
     probability would underflow to 0 and the backward one overflow, giving NaNs.
     """
-    starts_c, lengths_c = _chain_starts(lengths_c)
-    num_sites, num_states = log_emissions_nk.shape
-    assert num_sites == np.sum(lengths_c) and num_states == len(prior_k) and jump_probs_n.shape == (num_sites,)
     emissions_nk = log_emissions_nk if overwrite_log_emissions else log_emissions_nk.copy()
+    log_scales_n = exponentiate_log_emissions(emissions_nk)
+    return scaled_forward_backward(emissions_nk, log_scales_n, jump_probs_n, prior_k, lengths_c)
+
+
+def exponentiate_log_emissions(log_emissions_nk: np.ndarray) -> np.ndarray:
+    """
+    Overwrite log emissions with the emissions relative to each site's largest, so that they don't underflow, and return
+    the log of each site's largest emission
+    """
+    log_scales_n = np.empty(len(log_emissions_nk))
+    _exponentiate_kernel(log_emissions_nk, log_scales_n)
+    return log_scales_n
+
+
+def scaled_forward_backward(
+    emissions_nk: np.ndarray, log_scales_n: np.ndarray, jump_probs_n: np.ndarray, prior_k: np.ndarray, lengths_c
+) -> Posteriors:
+    """
+    forward_backward given the emissions relative to a scale for each site, which keeps them from underflowing: the
+    emission of site n in state k is emissions_nk[n, k] * exp(log_scales_n[n]).  The emissions are left alone.
+    """
+    starts_c, lengths_c = _chain_starts(lengths_c)
+    num_sites, num_states = emissions_nk.shape
+    assert num_sites == np.sum(lengths_c) and num_states == len(prior_k) and jump_probs_n.shape == (num_sites,)
+    assert log_scales_n.shape == (num_sites,)
     jump_n = jump_probs_n.astype(np.float64)
     jump_n[starts_c] = 1.0
-    max_log_emissions_n, normalizers_n, jump_posteriors_n = (np.empty(num_sites) for _ in range(3))
+    normalizers_n, jump_posteriors_n = np.empty(num_sites), np.empty(num_sites)
     posteriors_nk = np.empty((num_sites, num_states))
     draws_ck = np.zeros((len(starts_c), num_states))
     _forward_backward_kernel(
@@ -101,7 +123,6 @@ def forward_backward(
         prior_k.astype(np.float64),
         starts_c,
         lengths_c,
-        max_log_emissions_n,
         normalizers_n,
         posteriors_nk,
         jump_posteriors_n,
@@ -111,8 +132,21 @@ def forward_backward(
         state_posteriors_nk=posteriors_nk,
         jump_posteriors_n=jump_posteriors_n,
         expected_draws_k=np.sum(draws_ck, axis=0),
-        log_likelihood=float(np.sum(np.log(normalizers_n)) + np.sum(max_log_emissions_n)),
+        log_likelihood=float(np.sum(np.log(normalizers_n)) + np.sum(log_scales_n)),
     )
+
+
+@njit(parallel=True)
+def _exponentiate_kernel(emissions_nk, log_scales_n):
+    """exponentiate_log_emissions for each site in parallel"""
+    num_states = emissions_nk.shape[1]
+    for n in prange(emissions_nk.shape[0]):
+        largest = emissions_nk[n, 0]
+        for k in range(1, num_states):
+            largest = max(largest, emissions_nk[n, k])
+        log_scales_n[n] = largest
+        for k in range(num_states):
+            emissions_nk[n, k] = math.exp(emissions_nk[n, k] - largest)
 
 
 @njit(parallel=True)
@@ -122,31 +156,24 @@ def _forward_backward_kernel(
     prior_k,
     starts_c,
     lengths_c,
-    max_log_emissions_n,
     normalizers_n,
     posteriors_nk,
     jump_posteriors_n,
     draws_ck,
 ):
     """
-    forward_backward for each chain in parallel.  The log emissions in emissions_nk become the emissions relative to each
-    site's largest, so that they don't underflow, and the log likelihood adds back the shifts, max_log_emissions_n.  Each
-    chain's expected draws are summed separately, since chains run in parallel.
+    scaled_forward_backward for each chain in parallel.  Each chain's expected draws are summed separately, since chains
+    run in parallel.
     """
     num_states = len(prior_k)
     for c in prange(len(starts_c)):
         start, end = starts_c[c], starts_c[c] + lengths_c[c]
 
         # alpha_nk = P(state k at site n | data up to site n) and normalizers_n = P(data at site n | data before site n),
-        # both within the chain and with the emissions shifted.  posteriors_nk holds alpha until the backward pass.
+        # both within the chain and with the emissions scaled.  posteriors_nk holds alpha until the backward pass.
         for n in range(start, end):
-            largest = emissions_nk[n, 0]
-            for k in range(1, num_states):
-                largest = max(largest, emissions_nk[n, k])
-            max_log_emissions_n[n] = largest
             normalizer = 0.0
             for k in range(num_states):
-                emissions_nk[n, k] = math.exp(emissions_nk[n, k] - largest)
                 stay = 0.0 if n == start else (1 - jump_n[n]) * posteriors_nk[n - 1, k]
                 posteriors_nk[n, k] = emissions_nk[n, k] * (stay + jump_n[n] * prior_k[k])
                 normalizer += posteriors_nk[n, k]
