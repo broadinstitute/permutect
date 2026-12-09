@@ -155,9 +155,8 @@ def get_ref_and_alt_sequences(ref_seq_1d, ref_allele: str, alt_allele: str):
         ref_array = np.hstack((before, ref_allele_array, after))
         alt_array = np.hstack((before, alt_allele_array, after))
 
+    # Ref and alt needn't differ at the middle base, or after an indel's anchor base: alleles padded on the left, as
+    # at a split multiallelic site, differ later, and alleles that are both cut to the half-width, such as those of a
+    # long complex event, are encoded as a substitution of their first bases.
     assert len(ref_array) == len(alt_array)
-    if len(ref) == len(alt):  # SNV -- ref and alt ought to be different
-        assert alt_array[middle_idx] != ref_array[middle_idx]
-    else:  # indel -- ref and alt are the same at the anchor base, then are different
-        assert alt_array[middle_idx + 1] != ref_array[middle_idx + 1]
     return ref_array[: len(ref_seq_1d)], alt_array[: len(ref_seq_1d)]  # this clipping may be redundant

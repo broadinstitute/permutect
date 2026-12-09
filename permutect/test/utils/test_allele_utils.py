@@ -206,6 +206,14 @@ def test_get_ref_and_alt_sequences_truncates_long_alleles():
     assert ref_and_alt_sequences("GGCGTTACACG", "T", "TACGTAC") == ("GGCGTT----A", "GGCGTTACGTA")
 
 
+def test_get_ref_and_alt_sequences_of_alleles_that_agree_at_the_middle_base():
+    # these raised an AssertionError
+    # alleles padded on the left, as at a split multiallelic site, differ after the middle base
+    assert ref_and_alt_sequences("CTAAGACGTCA", "ACG", "ATT") == ("CTAAGACGTCA", "CTAAGATTTCA")
+    # alleles both cut to the half-width, as in a long complex event, are a substitution of their first bases
+    assert ref_and_alt_sequences("CTAAGGATTAC", "GATTACA", "GCCGGCCGG") == ("CTAAGGATTAC", "CTAAGGCCGGC")
+
+
 def test_get_ref_and_alt_sequences_needs_odd_length():
     with pytest.raises(AssertionError):
         get_ref_and_alt_sequences(make_1d_sequence_tensor("CTAAGAAA"), "G", "T")
