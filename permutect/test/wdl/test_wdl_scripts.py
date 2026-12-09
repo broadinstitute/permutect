@@ -24,6 +24,7 @@ SCRIPTS_DIR = os.path.abspath(os.path.join(test_dir, "..", "..", "scripts"))
 COMPARE_WDL = os.path.join(SCRIPTS_DIR, "compare_permutect_results.wdl")
 CONCATENATE_WDL = os.path.join(SCRIPTS_DIR, "concatenate.wdl")
 EDIT_DATASET_WDL = os.path.join(SCRIPTS_DIR, "permutect_edit_dataset.wdl")
+MERGE_DATASETS_WDL = os.path.join(SCRIPTS_DIR, "permutect_merge_datasets.wdl")
 PERMUTECT_WDL = os.path.join(SCRIPTS_DIR, "permutect.wdl")
 LEARN_SLIPPAGE_MODEL_WDL = os.path.join(SCRIPTS_DIR, "learn_slippage_model.wdl")
 TRAIN_ARTIFACT_MODEL_WDL = os.path.join(SCRIPTS_DIR, "train_artifact_model.wdl")
@@ -238,7 +239,7 @@ def fill_placeholders(command: str, inputs: dict) -> str:
 def edit_dataset_arguments(new_source):
     command = fill_placeholders(
         task_command(EDIT_DATASET_WDL, "EditDataset"),
-        {"train_tar": "data.tar", "new_source": new_source, "edit_type": "keep_everything", "extra_args": None},
+        {"train_tar": ["data.tar"], "new_source": new_source, "edit_type": "keep_everything", "extra_args": None},
     )
     words = shlex.split(command.replace("\\\n", " "))
     return edit_dataset.parse_arguments(words[words.index("edit_dataset") + 1 :])
@@ -252,6 +253,11 @@ def test_edit_dataset_command():
     arguments = edit_dataset_arguments(new_source=None)
     assert getattr(arguments, constants.TRAIN_TAR_NAME) == ["data.tar"]
     assert getattr(arguments, constants.SOURCE_NAME) is None
+
+
+def test_the_edit_and_merge_workflows_share_their_task():
+    # the two copies of the task had drifted apart
+    assert task_text(EDIT_DATASET_WDL, "EditDataset") == task_text(MERGE_DATASETS_WDL, "EditDataset")
 
 
 def test_training_runs_one_process_per_gpu():
