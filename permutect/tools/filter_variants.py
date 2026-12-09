@@ -32,8 +32,8 @@ from permutect.data.memory_mapped_data import MemoryMappedData
 from permutect.data.reads_dataset import ReadsDataset
 from permutect.metrics.evaluation_metrics import EmbeddingMetrics
 from permutect.metrics.evaluation_metrics import EvaluationMetrics
+from permutect.metrics.evaluation_metrics import Mistake
 from permutect.metrics.loss_metrics import AccuracyMetrics
-from permutect.metrics.posterior_result import PosteriorResult
 from permutect.metrics.posterior_result import PosteriorResultTable
 from permutect.misc_utils import Timer
 from permutect.misc_utils import VcfEditor
@@ -569,47 +569,60 @@ def make_posterior_data_loader(
     return posterior_dataset.make_data_loader(batch_size, pin_memory=pin_memory, num_workers=num_workers)
 
 
-def most_likely_error_call(posterior_probabilities, passing_call_type: Call) -> Call:
-    """the call of greatest posterior probability other than the passing call"""
-    highest_prob_indices = torch.topk(torch.tensor(posterior_probabilities), 2).indices.tolist()
-    return Call(highest_prob_indices[1] if highest_prob_indices[0] == passing_call_type else highest_prob_indices[0])
+def most_likely_error_calls_b(posterior_probabilities_bc: torch.Tensor, passing_call_type: Call) -> torch.Tensor:
+    """
+    Each datum's call of greatest posterior probability other than the passing call, found on the CPU, since which of
+    several tied calls topk finds first may depend on the device
+    """
+    top_two_bk = torch.topk(posterior_probabilities_bc.cpu(), 2, dim=-1).indices
+    return torch.where(top_two_bk[:, 0] == passing_call_type, top_two_bk[:, 1], top_two_bk[:, 0])
 
 
-def is_error_only_because_of_damage(posterior_result: PosteriorResult, threshold: float, passing_call_type: Call):
+def is_error_only_because_of_damage(
+    error_probability_without_damage: float, error_call_without_damage: Call, threshold: float
+) -> bool:
     """
     Whether a variant called as SEQ_ERROR would pass, or be another call, if SEQ_ERROR had Mutect2's likelihood alone,
     without damage from the read orientation model, at the same threshold of the error probability
     """
-    if posterior_result.without_damage is None:
-        return False
-    probabilities, error_probability = posterior_result.without_damage
-    return error_probability <= threshold or most_likely_error_call(probabilities, passing_call_type) != Call.SEQ_ERROR
+    return error_probability_without_damage <= threshold or error_call_without_damage != Call.SEQ_ERROR
 
 
-def posterior_result_from_row(row, has_read_orientation_model: bool) -> PosteriorResult:
+class ProjectionData:
     """
-    The PosteriorResult of a row of a PosteriorResultTable, with the values for the VCF as plain Python numbers and lists
-    and the embeddings as tensors
+    The data of the projections of the embeddings, rows of a PosteriorResultTable with metadata from the VCF, which go to
+    an EmbeddingMetrics a batch at a time, in the order in which they're added, rather than each variant by itself, with
+    tensors of its own, which was slow.
     """
-    without_damage = None
-    if has_read_orientation_model:
-        without_damage = (row["probabilities_without_damage"].tolist(), float(row["error_probability_without_damage"]))
-    return PosteriorResult(
-        artifact_logit=float(row["artifact_logit"]),
-        posterior_probabilities=row["posterior_probabilities"].tolist(),
-        error_probability=float(row["error_probability"]),
-        log_priors=row["log_priors"].tolist(),
-        spectra_lls=row["spectra_lls"].tolist(),
-        normal_lls=row["normal_lls"].tolist(),
-        label=int(row["label"]),
-        alt_count=int(row["alt_count"]),
-        depth=int(row["depth"]),
-        var_type=int(row["variant_type"]),
-        embedding=torch.from_numpy(row["embedding"].copy()),
-        simulated_embedding=torch.from_numpy(row["simulated_embedding"].copy()),
-        simulated_source=component_name(int(row["simulated_component"])),
-        without_damage=without_damage,
-    )
+
+    def __init__(self, embedding_metrics: EmbeddingMetrics, batch_size: int = 4096):
+        self.embedding_metrics, self.batch_size = embedding_metrics, batch_size
+        self.rows, self.labels, self.variant_types, self.correctness = [], [], [], []
+
+    def add(self, row, label: Label, variant_type: Variation, correctness: str):
+        self.rows.append(row)
+        self.labels.append(label)
+        self.variant_types.append(variant_type)
+        self.correctness.append(correctness)
+        if len(self.rows) == self.batch_size:
+            self.flush()
+
+    def flush(self):
+        """record the data added since the last flush"""
+        if not self.rows:
+            return
+        # with the dtype given, rather than found by promoting the dtypes of every row, which is a hundred times slower
+        rows = np.array(self.rows, dtype=self.rows[0].dtype)
+        self.embedding_metrics.record_batch(
+            labels=self.labels,
+            variant_types=self.variant_types,
+            alt_counts=rows["alt_count"].tolist(),
+            features_be=torch.from_numpy(rows["embedding"]),
+            correctness=self.correctness,
+            simulated_features_be=torch.from_numpy(rows["simulated_embedding"]),
+            simulated_sources=[component_name(component) for component in rows["simulated_component"].tolist()],
+        )
+        self.rows, self.labels, self.variant_types, self.correctness = [], [], [], []
 
 
 # error probability thresholds is a dict from Variant type to error probability threshold (float)
@@ -706,8 +719,14 @@ def apply_filtering_to_vcf(
             ("normal_lls", normal_log_lks_bc),
             ("error_probability", error_probs_b),
             ("artifact_logit", batch.get(Data.CACHED_ARTIFACT_LOGIT)),
-            ("probabilities_without_damage", probs_without_damage_bc),
+            ("error_call", most_likely_error_calls_b(posterior_probs_bc, passing_call_type)),
             ("error_probability_without_damage", error_probs_without_damage_b),
+            (
+                "error_call_without_damage",
+                None
+                if probs_without_damage_bc is None
+                else most_likely_error_calls_b(probs_without_damage_bc, passing_call_type),
+            ),
             ("embedding", embeddings_be),
             ("simulated_embedding", simulated_be),
             ("simulated_component", simulated_components_b),
@@ -740,8 +759,10 @@ def apply_filtering_to_vcf(
         )
     }
     info_fields[ARTIFACT_LOD_INFO_KEY] = ("Float", "A", "Permutect artifact log odds")
-    # INFO values to 3 decimal places, separated by commas
-    format_values = lambda values: ",".join(f"{value:.3f}" for value in values)
+    # INFO values to 3 decimal places, separated by commas, formatted all at once, which is more than twice as fast as one
+    # at a time
+    values_format = ",".join(["%.3f"] * len(Call))
+    format_values = lambda values: values_format % tuple(values)
     filter_descriptions = {name: name for n, name in enumerate(FILTER_NAMES) if n != passing_call_type}
     if posterior_model.spectra.read_orientation_model is not None:
         filter_descriptions[ORIENTATION_FILTER] = "sequencing error only because of damage to one strand"
@@ -749,6 +770,7 @@ def apply_filtering_to_vcf(
 
     labeled_truth = False
     embedding_metrics = EmbeddingMetrics()  # only if there is labeled truth for evaluation
+    projection_data = ProjectionData(embedding_metrics)
 
     num_missing, missing_examples = 0, []
     for v in editor:
@@ -759,26 +781,32 @@ def apply_filtering_to_vcf(
         if contig_rank is not None:
             row = results_table.find_in_order(position_key(contig_rank, v.POS), allele_key(v.REF, v.ALT[0]))
         if row is not None:
-            posterior_result = posterior_result_from_row(row, has_read_orientation_model)
-            post_probs = posterior_result.posterior_probabilities
+            post_probs, artifact_logit = row["posterior_probabilities"].tolist(), float(row["artifact_logit"])
             v.INFO[POST_PROB_INFO_KEY] = format_values(post_probs)
-            v.INFO[LOG_PRIOR_INFO_KEY] = format_values(posterior_result.log_priors)
-            v.INFO[SPECTRA_LOG_LIKELIHOOD_INFO_KEY] = format_values(posterior_result.spectra_lls)
+            v.INFO[LOG_PRIOR_INFO_KEY] = format_values(row["log_priors"].tolist())
+            v.INFO[SPECTRA_LOG_LIKELIHOOD_INFO_KEY] = format_values(row["spectra_lls"].tolist())
             # known artifacts have an infinite artifact logit, which doesn't come from the artifact model
-            if math.isfinite(posterior_result.artifact_logit):
-                v.INFO[ARTIFACT_LOD_INFO_KEY] = f"{posterior_result.artifact_logit:.3f}"
-            v.INFO[NORMAL_LOG_LIKELIHOOD_INFO_KEY] = format_values(posterior_result.normal_lls)
+            if math.isfinite(artifact_logit):
+                v.INFO[ARTIFACT_LOD_INFO_KEY] = f"{artifact_logit:.3f}"
+            v.INFO[NORMAL_LOG_LIKELIHOOD_INFO_KEY] = format_values(row["normal_lls"].tolist())
 
-            label = Label(posterior_result.label)  # this is the Label enum, might be UNLABELED
+            label = Label(int(row["label"]))  # this is the Label enum, might be UNLABELED
             variant_type = find_variant_type(v)
-            called_as_error = posterior_result.error_probability > error_probability_thresholds[variant_type]
+            threshold = error_probability_thresholds[variant_type]
+            called_as_error = float(row["error_probability"]) > threshold
 
             error_call, orientation = None, False
 
             if called_as_error:
-                error_call = most_likely_error_call(post_probs, passing_call_type)
-                orientation = error_call == Call.SEQ_ERROR and is_error_only_because_of_damage(
-                    posterior_result, error_probability_thresholds[variant_type], passing_call_type
+                error_call = Call(int(row["error_call"]))
+                orientation = (
+                    error_call == Call.SEQ_ERROR
+                    and has_read_orientation_model
+                    and is_error_only_because_of_damage(
+                        float(row["error_probability_without_damage"]),
+                        Call(int(row["error_call_without_damage"])),
+                        threshold,
+                    )
                 )
                 filters.add(ORIENTATION_FILTER if orientation else FILTER_NAMES[error_call])
 
@@ -790,8 +818,16 @@ def apply_filtering_to_vcf(
                 # means it should pass
                 should_be_filtered = label == Label.ARTIFACT
                 if called_as_error != should_be_filtered:
+                    call = error_call if called_as_error else passing_call_type
                     evaluation_metrics.record_mistake(
-                        posterior_result, error_call if called_as_error else passing_call_type
+                        Mistake(
+                            call=call,
+                            variant_type=int(row["variant_type"]),
+                            alt_count=int(row["alt_count"]),
+                            depth=int(row["depth"]),
+                            artifact_logit=artifact_logit,
+                            call_probability=post_probs[call],
+                        )
                     )
                 if not called_as_error:
                     correctness_label = (
@@ -806,15 +842,7 @@ def apply_filtering_to_vcf(
                 # variants filtered for other reasons, such as sequencing errors, have no correctness label
 
             # TODO: we don't yet record ref features but we could eventually. . .
-            embedding_metrics.record_batch(
-                [label],
-                [variant_type],
-                [posterior_result.alt_count],
-                posterior_result.embedding,
-                correctness=[correctness_label],
-                simulated_features_be=posterior_result.simulated_embedding,
-                simulated_sources=[posterior_result.simulated_source],
-            )
+            projection_data.add(row, label, variant_type, correctness_label)
         else:
             # It is possible due to various quirks of Mutect2 assembly and flags such as --genotype-germline-sites etc
             # that a site with zero alt depth can end up in the output VCF.  However, Permutect exludes such sites from
@@ -830,6 +858,7 @@ def apply_filtering_to_vcf(
                 missing_examples.append(f"{v.CHROM}:{v.POS} {v.REF}>{v.ALT[0]}")
         # sorted, since the order of a set of strings changes from run to run with Python's hash randomization
         v.FILTER = ";".join(sorted(filters)) if filters else "PASS"
+    projection_data.flush()  # before closing the table, whose rows it holds
     results_table.close()
     if num_missing > 0:
         print(
