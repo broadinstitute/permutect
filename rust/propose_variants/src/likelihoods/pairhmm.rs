@@ -5,7 +5,8 @@
 //! than logarithmic, scaled by a large initial condition so that those of long reads don't underflow.  An alignment
 //! starts anywhere in the haplotype with equal probability, by deleting the haplotype bases before it, and ends in the
 //! match or insertion state at the read's last base.  As in GKL, each likelihood is computed in single precision and,
-//! if that result is too small to trust, again in double precision.
+//! if that result is too small to trust, again in double precision, unless the caller has no use for likelihoods that
+//! small.
 //!
 //! The dynamic program fills the read-by-haplotype matrix one row, that is one read base, at a time, for a batch of
 //! reads at once: each read has a lane of fixed-size arrays, whose arithmetic the compiler vectorizes.  Every cell is
@@ -32,6 +33,12 @@ type Lanes<F> = [F; LANES];
 
 /// Single-precision results, scaled by the initial condition, below this are computed again in double precision
 const MIN_ACCEPTED_SINGLE_PRECISION_RESULT: f32 = 1e-28;
+
+/// A log10 likelihood above every likelihood whose single-precision result is too small to trust.  Such a result is
+/// below 1e-28 of the initial condition of 2^120, so the likelihood is below 10^-64 but for what the values flushed
+/// to zero along the way lost, at most 2^-100 of the initial condition each, which leaves it below 10^-57 for up to
+/// 10^8 cells of the dynamic program.
+pub const MAX_UNDERFLOW_LOG10_LIKELIHOOD: f64 = -50.0;
 
 /// The probability of an error of each phred-scaled quality
 static ERROR_PROBS: LazyLock<[f64; 256]> =
@@ -73,6 +80,9 @@ impl HmmRead<'_> {
 #[derive(Clone, Debug, Default)]
 pub struct PairHmm {
     use_double_precision: bool,
+    /// whether a likelihood that underflows single precision is computed again in double precision, rather than given
+    /// as [`MAX_UNDERFLOW_LOG10_LIKELIHOOD`]
+    double_precision_fallback: bool,
     single: Row<f32>,
     double: Row<f64>,
 }
@@ -81,7 +91,13 @@ impl PairHmm {
     /// A PairHMM that computes in single precision and falls back to double precision when the result underflows, or
     /// that computes only in double precision
     pub fn new(use_double_precision: bool) -> Self {
-        Self { use_double_precision, ..Self::default() }
+        Self { use_double_precision, double_precision_fallback: true, ..Self::default() }
+    }
+
+    /// The PairHMM, but giving each likelihood that underflows single precision as [`MAX_UNDERFLOW_LOG10_LIKELIHOOD`]
+    /// rather than computing it in double precision, for callers to whom all likelihoods that small are alike
+    pub fn without_double_precision_fallback(self) -> Self {
+        Self { double_precision_fallback: false, ..self }
     }
 
     /// The log10 likelihoods of reads given haplotypes, which must not be empty, by haplotype and then read.  Since each
@@ -110,8 +126,10 @@ impl PairHmm {
                         for (lane, (&read, &result)) in batch_reads.iter().zip(&results).enumerate() {
                             if result >= MIN_ACCEPTED_SINGLE_PRECISION_RESULT {
                                 haplotype_likelihoods[read] = unscaled_log10(result);
-                            } else {
+                            } else if self.double_precision_fallback {
                                 double_lanes.push(lane);
+                            } else {
+                                haplotype_likelihoods[read] = MAX_UNDERFLOW_LOG10_LIKELIHOOD;
                             }
                         }
                     }
@@ -663,6 +681,25 @@ mod tests {
         assert!(single_result < MIN_ACCEPTED_SINGLE_PRECISION_RESULT);
         let [mut single, mut double] = both_precisions();
         assert_eq!(read.log10_likelihood(&mut single, HAPLOTYPE), read.log10_likelihood(&mut double, HAPLOTYPE));
+    }
+
+    #[test]
+    fn without_the_fallback_underflows_get_a_bound() {
+        // a read from the haplotype, whose likelihood is the same without the fallback, and a read so unlike it that
+        // single precision underflows, whose likelihood is below the bound that it gets instead
+        let reads = [TestRead::new(&HAPLOTYPE[10..60], 30, 45, 45, 10), TestRead::new(&[b'T'; 100], 40, 45, 45, 10)];
+        let hmm_reads: Vec<HmmRead> = reads.iter().map(TestRead::hmm_read).collect();
+        let [single, double] = both_precisions();
+        let with_fallback = single.clone().log10_likelihoods(&hmm_reads, &[HAPLOTYPE]);
+        let without_fallback = single.without_double_precision_fallback().log10_likelihoods(&hmm_reads, &[HAPLOTYPE]);
+        assert_eq!(without_fallback[0][0], with_fallback[0][0]);
+        assert!(with_fallback[0][1] < MAX_UNDERFLOW_LOG10_LIKELIHOOD);
+        assert_eq!(without_fallback[0][1], MAX_UNDERFLOW_LOG10_LIKELIHOOD);
+        // double precision has no fallback to skip
+        assert_eq!(
+            double.clone().without_double_precision_fallback().log10_likelihoods(&hmm_reads, &[HAPLOTYPE]),
+            double.clone().log10_likelihoods(&hmm_reads, &[HAPLOTYPE])
+        );
     }
 
     #[test]
