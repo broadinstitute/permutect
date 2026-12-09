@@ -653,13 +653,14 @@ task SegmentPileups {
         String cpu_platform = "Intel Ice Lake"
     }
 
-    # numba parallelizes the E-step: in November 2026 a genome took 17% less time with 8 vCPUs than with 4, at about 40%
-    # more cost, and 16 vCPUs were no faster than 8
+    # numba parallelizes the E-step: in December 2026 segment_pileups took 6.6 minutes on a genome with 2 vCPUs, 4.3 with
+    # 4 and 3.0 with 8.  The task also spends about 4 minutes starting its VM and copying files, so 8 vCPUs cost about 40%
+    # more than 4.  2 cost about 20% less, a fraction of a cent, but a 2-vCPU N2 VM has at most 16 GB.
     Int num_cpus = select_first([cpu, 4])
 
-    # Without mem, an estimate of the peak memory from measurements in November 2026, plus 1.5 GB of margin: about 2 GB
-    # plus 0.8-1 GB per million sites of the larger sample, whose pileups table holds 32 (hg38) to 41 (b37) million
-    # sites per GB.  The runtime value is in MB.
+    # Without mem, an estimate of the peak memory, plus 1.5 GB of margin.  In December 2026 the peak was about 1.1 GB plus
+    # 0.87 GB per million sites of the larger sample, whose pileups table holds 32 (hg38) to 41 (b37) million sites per
+    # GB.  The runtime value is in MB.
     Float tumor_gb = size(tumor_pileups, "GB")
     Float normal_gb = size(normal_pileups, "GB")
     Float peak_gb = 2.0 + 33 * (if tumor_gb > normal_gb then tumor_gb else normal_gb)
