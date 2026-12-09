@@ -157,7 +157,7 @@ The Genome in a Bottle (GIAB) Consortium recently released HG008, a tumor--norma
 \end{figure*}
 
 \subsection*{SMaHT COLO829}
-[TODO: describe the SMaHT COLO829 evaluations (Figures~\ref{fig:smaht-colo829-aviti} and~\ref{fig:smaht-colo829blt50}).]
+The Somatic Mosaicism across Human Tissues (SMaHT) Network benchmarked somatic mutation detection with COLO829, a melanoma cell line, and COLO829BL, a lymphoblastoid cell line from the same individual\cite{smaht-network,smaht-colo829}.  Its truth set for COLO829 was called by three variant callers from deep Illumina sequencing of the tumor, validated with PacBio long reads of the tumor, and filtered against COLO829BL.  SMaHT also delimited regions where both cell lines are confidently homozygous reference, within which we count false positives.  We evaluated two designs.  The first is the pure tumor and normal, sequenced by UW on Element AVITI (Figure~\ref{fig:smaht-colo829-aviti}).  The second is COLO829BLT50, a single mixture of one part COLO829 cells to 50 parts COLO829BL that SMaHT made to test detection at low allele fractions: the truth variants' median allele fraction in it is about 1.3\%.  Five centers sequenced it on NovaSeq X, and we paired each with the same COLO829BL normal (Figure~\ref{fig:smaht-colo829blt50}).
 
 \begin{figure*}[tbp]
   \centering
