@@ -371,6 +371,14 @@ We acknowledge Giles Hall for suggesting the use of memory-mapped datasets.
 \section{Comparison of BAMSurgeon and spike-in synthetic tumors} \label{note:bamsurgeon}
 [TODO: summarize the BAMSurgeon vs. spike-in comparison.]
 
+\section{Differences between \texttt{propose\_variants} and Mutect2} \label{note:propose-variants}
+\texttt{propose\_variants} began as a port of Mutect2 to Rust.  This note describes how it differs from Mutect2 in GATK \gatkversion{}, the version used in our comparisons.
+
+\subsection*{Phasing-aware assembly regions}
+Mutect2 and \texttt{propose\_variants} both group the loci where the tumor shows evidence of a variant into assembly regions.  But Mutect2 in GATK \gatkversion{} ignores germline and panel of normals sites, smooths each locus's 0/1 activity with a Gaussian kernel ($\sigma = 17$ bases), and makes regions of the runs of loci whose smoothed activity exceeds 0.002, about 37 bases on either side of an isolated active locus.  A germline variant near a somatic variant is thus genotyped with it only if it happens to lie within that span, while making every germline site active (\texttt{-{}-genotype-germline-sites}) multiplies the number of regions to assemble.
+
+\texttt{propose\_variants} instead chains active loci, germline and panel of normals sites included, into clusters whose consecutive loci are at most a maximum phasing distance (50 bases) apart, and pads each cluster by 15 bases to make a region.  A region is active only if it contains a somatic site, so nearby germline variants are assembled, genotyped and phased with somatic variants.  Regions of germline sites alone are assembled only at a chosen rate: all of them for training data, and 1\% when calling, for calibrating the artifact model with germline heterozygous sites.  A cluster too long for one region is split at its longest gap between active loci.  [TODO: this subsection is AI-generated and needs to be rewritten.]
+
 \section{Auxiliary tools} \label{note:auxiliary-tools}
 Besides \texttt{propose\_variants} and the artifact and posterior models, the Permutect workflow runs auxiliary tools that estimate the sample-specific quantities that the posterior model needs.
 
