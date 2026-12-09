@@ -16,12 +16,18 @@ fit no genotype.
 The contamination is a fixed input.  The error rate, the two concentrations, the reference bias and the outlier weight
 are learned in the M-step.
 
-The likelihoods are computed twice: in torch, which the M-step differentiates, and by a numba kernel, which the E-step
-uses for every site in every MAF state, because it's several times faster and needs no intermediate arrays.
+The likelihoods are computed twice: in torch, which the M-step differentiates, and by numba kernels, which the E-step
+uses for every site in every MAF state, because they're several times faster and need no intermediate arrays.
+
+Without contamination, no beta-binomial term depends on a site's allele frequency, only on its alt count and depth, and
+a genome's millions of sites have only thousands of distinct pairs of them.  Both the kernels and the M-step then
+compute the beta-binomial terms, which are most of the work, once per distinct pair, and only the Hardy-Weinberg
+weights, which are cheap, per site.
 """
 
 import math
 from dataclasses import dataclass
+from dataclasses import field
 
 import numpy as np
 import torch
@@ -33,8 +39,25 @@ from torch.nn.utils import parametrize
 
 from permutect.architecture.parameterizations import BoundedNumber
 from permutect.architecture.parameterizations import PositiveNumber
+from permutect.segmentation.hmm import exponentiate_log_emissions
 from permutect.utils.stats_utils import beta_binomial_log_lk
 from permutect.utils.stats_utils import binomial_log_lk
+
+
+@dataclass
+class DistinctCounts:
+    """the distinct pairs u of an alt count and a depth among some sites, and the pair of each site n"""
+
+    alt_counts_u: np.ndarray
+    depths_u: np.ndarray
+    pairs_n: np.ndarray
+
+    @classmethod
+    def of(cls, alt_counts_n: np.ndarray, depths_n: np.ndarray) -> "DistinctCounts":
+        # as complex numbers, the pairs are single numbers that np.unique sorts by alt count and then depth, which is
+        # several times faster than np.unique(..., axis=0) and assumes nothing about the counts
+        pairs_u, pairs_n = np.unique(alt_counts_n + 1j * depths_n, return_inverse=True)
+        return cls(pairs_u.real.copy(), pairs_u.imag.copy(), pairs_n.reshape(-1))
 
 
 @dataclass
@@ -44,9 +67,56 @@ class Pileups:
     alt_counts_n: Tensor
     depths_n: Tensor
     allele_frequencies_n: Tensor
+    # computed when first needed, and kept because EM computes likelihoods of the same sites many times
+    _distinct_counts: DistinctCounts = field(default=None, init=False, repr=False, compare=False)
 
     def subset(self, indices) -> "Pileups":
         return Pileups(self.alt_counts_n[indices], self.depths_n[indices], self.allele_frequencies_n[indices])
+
+    def distinct_counts(self) -> DistinctCounts:
+        """the distinct pairs of an alt count and a depth among the sites"""
+        if self._distinct_counts is None:
+            self._distinct_counts = DistinctCounts.of(self.alt_counts_n.numpy(), self.depths_n.numpy())
+        return self._distinct_counts
+
+
+@dataclass
+class DistinctPairs:
+    """
+    For the M-step without contamination, pairs p of a site and a MAF, with the distinct pairs u of an alt count and a
+    depth among their sites and the distinct combinations v of an alt count, a depth and a MAF among them, which are all
+    that the beta-binomial terms depend on
+    """
+
+    alt_counts_u: Tensor
+    depths_u: Tensor
+    alt_counts_v: Tensor
+    depths_v: Tensor
+    mafs_v: Tensor
+    # u and v of each pair p, and the depth and allele frequency of its site
+    pairs_p: Tensor
+    combinations_p: Tensor
+    depths_p: Tensor
+    allele_frequencies_p: Tensor
+
+    @classmethod
+    def of(cls, pileups: Pileups, sites_p: Tensor, states_p: Tensor, mafs_k: Tensor) -> "DistinctPairs":
+        distinct = pileups.distinct_counts()
+        pairs_p = distinct.pairs_n[sites_p.numpy()]
+        combinations_v, combinations_p = np.unique(pairs_p * len(mafs_k) + states_p.numpy(), return_inverse=True)
+        pairs_v, states_v = np.divmod(combinations_v, len(mafs_k))
+        alt_counts_u, depths_u = torch.from_numpy(distinct.alt_counts_u), torch.from_numpy(distinct.depths_u)
+        return cls(
+            alt_counts_u=alt_counts_u,
+            depths_u=depths_u,
+            alt_counts_v=alt_counts_u[pairs_v],
+            depths_v=depths_u[pairs_v],
+            mafs_v=mafs_k[states_v],
+            pairs_p=torch.from_numpy(pairs_p),
+            combinations_p=torch.from_numpy(combinations_p.reshape(-1)),
+            depths_p=pileups.depths_n[sites_p],
+            allele_frequencies_p=pileups.allele_frequencies_n[sites_p],
+        )
 
 
 class EmissionModel(nn.Module):
@@ -198,6 +268,32 @@ class EmissionModel(nn.Module):
             hom_ref_n[sites_p], het_p, hom_alt_n[sites_p], depths_p, allele_frequencies_p
         )
 
+    def distinct_pair_log_likelihoods(self, pairs: DistinctPairs) -> Tensor:
+        """
+        pair_log_likelihoods without contamination, computing each beta-binomial term once per distinct pair of an alt
+        count and a depth, or for hets once per distinct combination of them and a MAF
+        """
+        assert self.contamination == 0, (
+            "without contamination, the beta-binomial terms don't depend on allele frequency"
+        )
+        hom_ref_u, hom_alt_u = (
+            self._log_beta_binomial(pairs.alt_counts_u, pairs.depths_u, 0.0, x, self.hom_concentration)
+            for x in (0.0, 1.0)
+        )
+        het_v = torch.logaddexp(
+            *(
+                self._log_beta_binomial(pairs.alt_counts_v, pairs.depths_v, 0.0, x, self.het_concentration)
+                for x in (pairs.mafs_v, 1 - pairs.mafs_v)
+            )
+        )
+        return self._mixture_log_likelihoods(
+            hom_ref_u[pairs.pairs_p],
+            het_v[pairs.combinations_p],
+            hom_alt_u[pairs.pairs_p],
+            pairs.depths_p,
+            pairs.allele_frequencies_p,
+        )
+
     def _mixture_log_likelihoods(
         self, hom_ref: Tensor, het: Tensor, hom_alt: Tensor, depths: Tensor, allele_frequencies: Tensor
     ) -> Tensor:
@@ -219,15 +315,27 @@ class EmissionModel(nn.Module):
 
     def compiled_log_likelihoods(self, pileups: Pileups, mafs_k: np.ndarray, dtype=np.float64) -> np.ndarray:
         """
-        log_likelihoods, without gradients, from a numba kernel, as an array of the given dtype.  The two must agree,
+        log_likelihoods, without gradients, from numba kernels, as an array of the given dtype.  The two must agree,
         which test_emissions checks.
         """
+        mafs_k = np.asarray(mafs_k, dtype=np.float64)
         log_likelihoods_nk = np.empty((len(pileups.alt_counts_n), len(mafs_k)), dtype=dtype)
+        if self.contamination == 0:
+            distinct = pileups.distinct_counts()
+            _distinct_counts_log_likelihoods_kernel(
+                distinct.pairs_n,
+                pileups.allele_frequencies_n.numpy(),
+                *self._distinct_counts_log_terms(distinct, mafs_k),
+                math.log1p(-self.outlier_weight.item()),
+                log_likelihoods_nk,
+            )
+            return log_likelihoods_nk
+
         _log_likelihoods_kernel(
             pileups.alt_counts_n.numpy(),
             pileups.depths_n.numpy(),
             pileups.allele_frequencies_n.numpy(),
-            np.asarray(mafs_k, dtype=np.float64),
+            mafs_k,
             float(self.contamination),
             self.error_rate.item(),
             self.hom_concentration.item(),
@@ -237,6 +345,64 @@ class EmissionModel(nn.Module):
             log_likelihoods_nk,
         )
         return log_likelihoods_nk
+
+    def compiled_likelihoods(
+        self, pileups: Pileups, mafs_k: np.ndarray, dtype=np.float32
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """
+        The likelihoods of compiled_log_likelihoods, relative to a scale for each site so that they don't underflow: the
+        log likelihood of site n in MAF state k is log(likelihoods_nk[n, k]) + log_scales_n[n].  Every likelihood is at
+        least the outlier term, ie not tiny next to its site's largest, so float32, the default, is precise enough.
+
+        Without contamination each likelihood is the same linear function of its het term, computed once per distinct
+        pair of an alt count and a depth, which is one multiply-add per site and state.  Otherwise they are the log
+        likelihoods exponentiated relative to each site's largest.
+        """
+        mafs_k = np.asarray(mafs_k, dtype=np.float64)
+        if self.contamination != 0:
+            likelihoods_nk = self.compiled_log_likelihoods(pileups, mafs_k, dtype)
+            return likelihoods_nk, exponentiate_log_emissions(likelihoods_nk)
+
+        distinct = pileups.distinct_counts()
+        hom_ref_u, hom_alt_u, het_uk, outlier_u = self._distinct_counts_log_terms(distinct, mafs_k)
+        log_scales_u = np.maximum.reduce([hom_ref_u, hom_alt_u, np.max(het_uk, axis=1), outlier_u])
+        likelihoods_nk = np.empty((len(pileups.alt_counts_n), len(mafs_k)), dtype=dtype)
+        _distinct_counts_likelihoods_kernel(
+            distinct.pairs_n,
+            pileups.allele_frequencies_n.numpy(),
+            np.exp(hom_ref_u - log_scales_u),
+            np.exp(hom_alt_u - log_scales_u),
+            np.exp(het_uk - log_scales_u[:, None]),
+            np.exp(outlier_u - log_scales_u),
+            1 - self.outlier_weight.item(),
+            likelihoods_nk,
+        )
+        return likelihoods_nk, log_scales_u[distinct.pairs_n]
+
+    def _distinct_counts_log_terms(self, distinct: DistinctCounts, mafs_k: np.ndarray) -> tuple[np.ndarray, ...]:
+        """
+        Without contamination, for each distinct pair u of an alt count and a depth, the log likelihoods of hom ref,
+        hom alt and, in each MAF state k, het, without their Hardy-Weinberg probabilities, and the outlier term with its
+        weight
+        """
+        num_pairs = len(distinct.alt_counts_u)
+        hom_ref_u, hom_alt_u, outlier_u = np.empty(num_pairs), np.empty(num_pairs), np.empty(num_pairs)
+        het_uk = np.empty((num_pairs, len(mafs_k)))
+        _distinct_counts_kernel(
+            distinct.alt_counts_u,
+            distinct.depths_u,
+            mafs_k,
+            self.error_rate.item(),
+            self.hom_concentration.item(),
+            self.het_concentration.item(),
+            self.reference_bias.item(),
+            self.outlier_weight.item(),
+            hom_ref_u,
+            hom_alt_u,
+            het_uk,
+            outlier_u,
+        )
+        return hom_ref_u, hom_alt_u, het_uk, outlier_u
 
     def fit(
         self,
@@ -255,17 +421,27 @@ class EmissionModel(nn.Module):
 
         A site's posterior is concentrated on a few MAFs, so the terms of pairs of a site and a MAF whose posterior is
         below min_posterior, which carry almost none of the objective's weight, are left out, which makes the objective
-        far cheaper.
+        far cheaper.  Without contamination it is cheaper still, with the beta-binomial terms computed once per distinct
+        pair of an alt count and a depth.
         """
         previous_parameters = [parameter.detach().clone() for parameter in self.parameters()]
         optimizer = torch.optim.LBFGS(self.parameters(), max_iter=max_iterations, line_search_fn="strong_wolfe")
         num_sites = len(posteriors_nk)
         sites_p, states_p = torch.nonzero(posteriors_nk >= min_posterior, as_tuple=True)
         posteriors_p, mafs_p = posteriors_nk[sites_p, states_p], mafs_k[states_p]
+        if self.contamination == 0:
+            pairs = DistinctPairs.of(pileups, sites_p, states_p, mafs_k)
+
+            def pair_log_likelihoods() -> Tensor:
+                return self.distinct_pair_log_likelihoods(pairs)
+        else:
+
+            def pair_log_likelihoods() -> Tensor:
+                return self.pair_log_likelihoods(pileups, sites_p, mafs_p)
 
         def closure():
             optimizer.zero_grad()
-            loss = -torch.sum(posteriors_p * self.pair_log_likelihoods(pileups, sites_p, mafs_p)) / num_sites
+            loss = -torch.sum(posteriors_p * pair_log_likelihoods()) / num_sites
             loss.backward()
             return loss
 
@@ -346,3 +522,87 @@ def _log_likelihoods_kernel(
             het = log_af + log_1m_af + het_constant + _logaddexp(alt_on_minor, alt_on_major)
             germline = _logaddexp(_logaddexp(hom_ref, het), hom_alt)
             log_likelihoods_nk[n, k] = _logaddexp(log_not_outlier + germline, outlier)
+
+
+@njit(parallel=True)
+def _distinct_counts_kernel(
+    alt_counts_u,
+    depths_u,
+    mafs_k,
+    error_rate,
+    hom_concentration,
+    het_concentration,
+    reference_bias,
+    outlier_weight,
+    hom_ref_u,
+    hom_alt_u,
+    het_uk,
+    outlier_u,
+):
+    """
+    The terms of _log_likelihoods_kernel that, without contamination, depend on a site only through its alt count and
+    depth, for each distinct pair u of them in parallel: the log likelihoods of hom ref, hom alt and het in each MAF
+    state k, without their Hardy-Weinberg probabilities, and the log outlier term with its weight
+    """
+    log_outlier = math.log(outlier_weight)
+    for u in prange(len(alt_counts_u)):
+        alt_count, depth = alt_counts_u[u], depths_u[u]
+        log_choose = math.lgamma(depth + 1) - math.lgamma(alt_count + 1) - math.lgamma(depth - alt_count + 1)
+        hom_constant = log_choose + math.lgamma(hom_concentration) - math.lgamma(depth + hom_concentration)
+        het_constant = log_choose + math.lgamma(het_concentration) - math.lgamma(depth + het_concentration)
+
+        def alt_fraction(sample_alt_fraction):
+            return _alt_fraction(sample_alt_fraction, 0.0, 0.0, reference_bias, error_rate)
+
+        hom_ref_u[u] = hom_constant + _log_beta_binomial_variable_terms(
+            alt_count, depth, alt_fraction(0.0), hom_concentration
+        )
+        hom_alt_u[u] = hom_constant + _log_beta_binomial_variable_terms(
+            alt_count, depth, alt_fraction(1.0), hom_concentration
+        )
+        outlier_u[u] = log_outlier - math.log(depth + 1)
+        for k in range(len(mafs_k)):
+            alt_on_minor = _log_beta_binomial_variable_terms(
+                alt_count, depth, alt_fraction(mafs_k[k]), het_concentration
+            )
+            alt_on_major = _log_beta_binomial_variable_terms(
+                alt_count, depth, alt_fraction(1 - mafs_k[k]), het_concentration
+            )
+            het_uk[u, k] = het_constant + _logaddexp(alt_on_minor, alt_on_major)
+
+
+@njit(parallel=True)
+def _distinct_counts_log_likelihoods_kernel(
+    pairs_n, allele_frequencies_n, hom_ref_u, hom_alt_u, het_uk, outlier_u, log_not_outlier, log_likelihoods_nk
+):
+    """
+    _log_likelihoods_kernel without contamination, from the terms of each site's pair of alt count and depth, for each
+    site in parallel
+    """
+    for n in prange(len(pairs_n)):
+        u, allele_frequency = pairs_n[n], allele_frequencies_n[n]
+        log_af, log_1m_af = math.log(allele_frequency), math.log1p(-allele_frequency)
+        hom_ref, hom_alt = 2 * log_1m_af + hom_ref_u[u], 2 * log_af + hom_alt_u[u]
+        for k in range(het_uk.shape[1]):
+            het = log_af + log_1m_af + het_uk[u, k]
+            germline = _logaddexp(_logaddexp(hom_ref, het), hom_alt)
+            log_likelihoods_nk[n, k] = _logaddexp(log_not_outlier + germline, outlier_u[u])
+
+
+@njit(parallel=True)
+def _distinct_counts_likelihoods_kernel(
+    pairs_n, allele_frequencies_n, hom_ref_u, hom_alt_u, het_uk, outlier_u, not_outlier, likelihoods_nk
+):
+    """
+    The likelihoods of _distinct_counts_log_likelihoods_kernel, from the exponentiated terms, all relative to the same
+    scale for each pair of alt count and depth, for each site in parallel.  The Hardy-Weinberg probabilities are
+    (1 - q)^2 for hom ref, q(1 - q) for each phase of a het and q^2 for hom alt, so each likelihood is a linear
+    function of its het term, the same for every MAF state.
+    """
+    for n in prange(len(pairs_n)):
+        u, allele_frequency = pairs_n[n], allele_frequencies_n[n]
+        hom_ref_weight, hom_alt_weight = (1 - allele_frequency) ** 2, allele_frequency**2
+        homs_and_outlier = not_outlier * (hom_ref_weight * hom_ref_u[u] + hom_alt_weight * hom_alt_u[u]) + outlier_u[u]
+        het_weight = not_outlier * allele_frequency * (1 - allele_frequency)
+        for k in range(het_uk.shape[1]):
+            likelihoods_nk[n, k] = homs_and_outlier + het_weight * het_uk[u, k]
