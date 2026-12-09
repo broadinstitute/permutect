@@ -4,9 +4,11 @@ from dataclasses import dataclass
 
 import numpy as np
 import pytest
+import torch
 
 from permutect import constants
 from permutect.segmentation.contamination import CONTAMINATION_TABLE_COLUMNS
+from permutect.segmentation.emissions import Pileups
 from permutect.segmentation.germline_model import GermlineModel
 from permutect.segmentation.pileup_summaries import SAMPLE_HEADER
 from permutect.test.segmentation.simulation import SimulatedSample
@@ -232,6 +234,32 @@ def test_segment_pileups_without_sites(tmp_path):
     assert outputs.lines == ["#<METADATA>SAMPLE=empty", "\t".join(segment_pileups.SEGMENTS_COLUMNS)]
     # like GATK, a contamination of 0 with an error of 1 when there is no estimate
     assert (outputs.contamination, outputs.error) == (0.0, 1.0)
+
+
+def test_allele_frequency_calibration():
+    # half of 1200 sites het, with 10 alt reads of 20, and half hom ref: a mean alt fraction of 1/4
+    alt_counts_n, depths_n = torch.tensor([10.0, 0.0] * 600, dtype=torch.float64), torch.full((1200,), 20.0)
+    for allele_frequency, ratio in ((0.25, 1.0), (0.5, 0.5)):
+        pileups = Pileups(alt_counts_n, depths_n, torch.full((1200,), allele_frequency, dtype=torch.float64))
+        assert segment_pileups.allele_frequency_calibration(pileups) == pytest.approx(ratio)
+    # sites with fewer reads don't count, and too few sites give no ratio
+    shallow = Pileups(alt_counts_n, depths_n - 1, torch.full((1200,), 0.25, dtype=torch.float64))
+    assert math.isnan(segment_pileups.allele_frequency_calibration(shallow))
+    assert math.isnan(segment_pileups.allele_frequency_calibration(pileups.subset(slice(999))))
+
+
+def test_miscalibrated_allele_frequencies_give_a_warning(tmp_path, capsys):
+    # population allele frequencies that overstate the alt alleles, as dbSNP's can, break the segmentation
+    sample = simulate_sample(np.random.default_rng(3), 0.7, [1.0], [], num_contigs=1, sites_per_segment=(500, 1000))
+    pileups_table = tmp_path / "tumor.pileups.table"
+    write_simulated_pileup_summaries(pileups_table, sample)
+    run_segment_pileups(tmp_path, pileups_table)
+    warning = "WARNING: the mean alt fraction of sample tumor's sites is"
+    assert warning not in capsys.readouterr().out
+    sample.pileups.allele_frequencies_n[:] = 0.9
+    write_simulated_pileup_summaries(pileups_table, sample)
+    run_segment_pileups(tmp_path, pileups_table)
+    assert warning in capsys.readouterr().out
 
 
 # ports of GATK's CalculateContaminationIntegrationTest, with segment_pileups' segments in place of GATK's
