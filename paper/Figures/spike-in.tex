@@ -1,0 +1,83 @@
+% spike_in (Supplementary Note 1): (a) spike_in mutates whole molecules on one haplotype; (b) the tells of BAMSurgeon's
+% synthetic reads, on the same reads; (c) the steps of spike_in.  TikZ, \input from Permutect.tex; full text width.
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+    read/.style={line width=1.4pt, -{Stealth[length=1.5mm, width=2mm]}},
+    thinread/.style={line width=1.1pt, -{Stealth[length=1.4mm, width=1.8mm]}},
+    alt/.style={circle, fill=altc, draw=white, line width=0.3pt, inner sep=0pt, minimum size=1.5mm},
+    callout/.style={anchor=west, inner sep=1pt, black!75},
+    box/.style={draw=black!70, line width=0.4pt, rounded corners=1.5pt, fill=black!4, align=left, inner sep=3pt,
+                execute at begin node={\hyphenpenalty=10000}},
+    flow/.style={-{Stealth[length=1.3mm]}, line width=0.4pt, black!70}]
+  \definecolor{hapone}{HTML}{2A78D6}
+  \definecolor{haptwo}{HTML}{1BAF7A}
+  \definecolor{altc}{HTML}{EB6834}
+  \colorlet{unphased}{black!35}
+  \def\spikesite{4.0}
+  \def\spikehet{2.7}
+  % The reads of one site, the same in (a) and (b): read pairs (mate 1 forward, mate 2 reverse) of haplotype 1,
+  % haplotype 2 (the second pair has a PCR duplicate, the third has overlapping mates) and an unphased molecule.  Black
+  % ticks mark the alt allele of a germline het SNP, which phases the reads that cover it.  Rows are 0.27 apart.
+  \def\sitereads{%
+    \node[anchor=east, hapone!85!black] at (0.75, -0.285) {haplotype 1};
+    \node[anchor=east, haptwo!75!black] at (0.75, -0.96) {haplotype 2};
+    \node[anchor=east, black!55] at (0.75, -1.5) {unphased};
+    \begin{scope}[xscale=0.85]
+      \draw[black!40, densely dashed, line width=0.4pt] (\spikehet, 0.08) -- (\spikehet, -1.62);
+      \draw[altc, densely dashed, line width=0.4pt] (\spikesite, 0.08) -- (\spikesite, -1.62);
+      \node[anchor=south, inner sep=1pt, black!60] at (\spikehet, 0.08) {germline het};
+      \node[anchor=south, inner sep=1pt, altc!80!black] at (\spikesite, 0.08) {site};
+      \foreach \y/\a/\b/\c/\d/\col in {-0.15/1.1/2.8/3.5/5.2/hapone, -0.42/2.0/3.7/3.75/5.45/hapone,
+                                       -0.69/1.4/3.1/3.4/5.1/haptwo, -0.96/1.4/3.1/3.4/5.1/haptwo,
+                                       -1.5/3.1/4.8/5.2/6.9/unphased} {
+        \draw[read, \col] (\a, \y) -- (\b, \y);
+        \draw[read, \col] (\d, \y) -- (\c, \y);
+      }
+      \draw[thinread, haptwo] (2.5, -1.14) -- (4.3, -1.14);
+      \draw[thinread, haptwo] (4.9, -1.32) -- (3.2, -1.32);
+      \foreach \y in {-0.69, -0.96, -1.14} \draw[black, line width=1pt] (\spikehet, \y - 0.075) -- (\spikehet, \y + 0.075);
+    \end{scope}}
+
+  % ---------------------------------------------------------------- (a) spike_in
+  \node[anchor=west, inner sep=1pt] at (-0.6, 0.62) {(a) \texttt{spike\_in}: whole molecules, on one haplotype};
+  \sitereads
+  \foreach \y in {-0.69, -0.96, -1.14, -1.32} \node[alt] at (0.85 * \spikesite, \y) {};
+  \node[callout] at (6.05, -0.69) {every read of a mutant molecule,};
+  \node[callout] at (6.05, -0.96) {including its PCR duplicate,};
+  \node[callout] at (6.05, -1.23) {and both overlapping mates};
+
+  % ---------------------------------------------------------------- (b) BAMSurgeon
+  \begin{scope}[yshift=-2.55cm]
+    \node[anchor=west, inner sep=1pt] at (-0.6, 0.62) {(b) BAMSurgeon: the tells we found, on the same reads};
+    \sitereads
+    \foreach \y in {-0.15, -0.69, -1.14} \node[alt] at (0.85 * \spikesite, \y) {};
+    \node[callout] at (6.05, -0.15) {alt on both haplotypes};
+    \node[callout] at (6.05, -0.96) {duplicate left as reference};
+    \node[callout] at (6.05, -1.23) {one mate only (DREAM indels)};
+    \node[anchor=north west, align=left, inner sep=1pt] at (-0.6, -1.78)
+      {and every read pair at the site is realigned with BWA,\\which estimates insert sizes from these few pairs};
+  \end{scope}
+
+  % ---------------------------------------------------------------- (c) the steps of spike_in
+  % each box hangs below the previous one, so that their heights follow their text
+  \node[anchor=west, inner sep=1pt] at (9.8, 0.62) {(c) how \texttt{spike\_in} makes a synthetic tumor};
+  \node[box, anchor=north west, text width=7.0cm] (sites) at (9.8, 0.32)
+    {\textbf{sites:} uniform over the calling intervals, at least 2\,kb apart, with allele fraction $f$ log-uniform;
+     indel lengths $L$ have probability $\propto L^{-2}$ up to 50 bases, and half of the insertions are tandem
+     duplications.  Sites near germline variants (an SNV within 5 bases, an indel within 10) and poorly mapped sites
+     are skipped};
+  \node[box, anchor=north, text width=7.0cm] (molecules) at ($(sites.south) + (0, -0.28)$)
+    {\textbf{molecules:} the read pairs covering a site, each with its PCR duplicates, phased by nearby germline het
+     SNPs};
+  \node[box, anchor=north, text width=7.0cm] (choose) at ($(molecules.south) + (0, -0.28)$)
+    {\textbf{choose:} one random haplotype's molecules are mutant with probability $2f$, the other's with
+     $\max(0, 2f - 1)$ and unphased ones with $f$, with at least two mutant molecules};
+  \node[box, anchor=north, text width=7.0cm] (edit) at ($(choose.south) + (0, -0.28)$)
+    {\textbf{edit:} SNVs: the base becomes alt in every read of a mutant molecule, aligned or soft-clipped, with no
+     realignment.  Indels: each read keeps its 5$'$ end and reads through the indel, and all mutant pairs are
+     realigned in one BWA run with the original options and fixed insert sizes; read groups, flags and tags are
+     restored};
+  \node[box, anchor=north, text width=7.0cm] (merge) at ($(edit.south) + (0, -0.28)$)
+    {\textbf{merge:} the edited records replace the originals in one streaming pass; the truth VCF records each
+     site's alt read count};
+  \foreach \from/\to in {sites/molecules, molecules/choose, choose/edit, edit/merge} \draw[flow] (\from.south) -- (\to.north);
+\end{tikzpicture}
