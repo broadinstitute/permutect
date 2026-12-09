@@ -122,7 +122,8 @@ workflow Permutect {
         # archive of the Permutect test dataset, the propose_variants VCF and its index, the contigs table, the
         # propose_variants stats, the tumor and normal pileups at the common variants if propose_variants made them, and
         # the F1R2 counts of the scatters if propose_variants ran with run_orientation_bias_mixture_model_filter.  If
-        # this is given, propose_variants is not run.
+        # this is given, propose_variants is not run.  Archives of runs from before propose_variants bgzipped its
+        # datasets and wrote each record's haplotypes must be made again.
         # This HACK is required to get around Terra's unreliable call-caching
         # note: defining it as a String instead of a File is essential because otherwise
         # a cached input gs://[some hash]/final-outputs/file.txt is written as
@@ -135,7 +136,8 @@ workflow Permutect {
         # matched-normal outputs.
         String? tumor_only_cached_proposals
         # likewise for make_training_dataset: the plain_text_dataset output of an earlier run, which is preprocessed
-        # instead of running propose_variants
+        # instead of running propose_variants.  Datasets that propose_variants made before it wrote each record's
+        # haplotypes must be made again.
         String? cached_plain_text_dataset
 
         String? segment_pileups_extra_args
@@ -495,17 +497,19 @@ task PermutectFiltering {
     # Without mem, an estimate of the peak memory from measurements in November 2026, plus 1.5 GB of margin:
     # - preprocessing the test dataset, in a spawned process per CPU that imports torch and permutect, takes about 1.8 GB
     #   plus 0.62 GB per process, whatever the dataset's size
-    # - afterwards memory peaks at about 3.75 GB plus 0.64 GB per GB of test dataset.  The data loader's chunks are at most
-    #   an eighth of the free memory, so this overestimates for a smaller machine.
+    # - afterwards memory peaks at about 3.75 GB plus 0.64 GB per GB of the test dataset's text, which bgzip compresses
+    #   about five-fold, so 3.2 GB per GB of the bgzipped dataset.  The data loader's chunks are at most an eighth of the
+    #   free memory, so this overestimates for a smaller machine.
     # - each DataLoader worker adds up to about 0.5 GB.  The batch size and the number of GPUs don't matter.
     Float preprocessing_gb = 1.8 + 0.62 * num_cpus
-    Float filtering_gb = 3.75 + 0.64 * size(test_dataset, "GB")
+    Float filtering_gb = 3.75 + 3.2 * size(test_dataset, "GB")
     Float peak_gb = (if preprocessing_gb > filtering_gb then preprocessing_gb else filtering_gb) + 0.5 * num_dataloader_workers
     # in MB as Cromwell counts them, 2^20 bytes, so a little more than the estimate
     Int machine_mem = if defined(mem) then mem * 1000 else ceil((peak_gb + 1.5) * 1000)
-    # the reference, the test dataset and its normalized copy, in temporary memory maps, which is smaller, the VCF, as
-    # given, pre-filtered and filtered, and the truth VCF and concordance's VCFs of the calls
-    Int default_disk_space = ceil(size(reference, "GB") + 2 * size(test_dataset, "GB") + 4 * size(proposed_vcf, "GB")
+    # the reference, the bgzipped test dataset and its normalized copy, in temporary memory maps, about half the size of
+    # the dataset's text and so 2.5 times the dataset's size, the VCF, as given, pre-filtered and filtered, and the truth
+    # VCF and concordance's VCFs of the calls
+    Int default_disk_space = ceil(size(reference, "GB") + 4 * size(test_dataset, "GB") + 4 * size(proposed_vcf, "GB")
         + 2 * size(truth_vcf, "GB")) + 10
 
     command <<<
@@ -785,7 +789,7 @@ task ArchiveProposals {
 
         # links with the fixed names that ExtractProposals expects
         mkdir archive
-        ln -s ~{test_dataset} archive/test_dataset.txt
+        ln -s ~{test_dataset} archive/test_dataset.txt.gz
         ln -s ~{proposed_vcf} archive/proposed.vcf.gz
         ln -s ~{proposed_vcf_idx} archive/proposed.vcf.gz.tbi
         ln -s ~{contigs_table} archive/contigs.table
@@ -850,7 +854,7 @@ task ExtractProposals {
 
     # the names that ArchiveProposals gives the files
     output {
-        File test_dataset = "test_dataset.txt"
+        File test_dataset = "test_dataset.txt.gz"
         File proposed_vcf = "proposed.vcf.gz"
         File proposed_vcf_idx = "proposed.vcf.gz.tbi"
         File contigs_table = "contigs.table"
@@ -930,7 +934,7 @@ task ProposeVariants {
         set -euo pipefail
 
         # the outputs, even those that stay empty
-        touch f1r2.tar.gz dataset.txt contigs.table read-groups.table
+        touch f1r2.tar.gz dataset.txt.gz contigs.table read-groups.table
 
         # htslib streams the reads and VCFs from the bucket with an access token from the GCP metadata server, which it
         # rereads from token.json as the token expires, and which this loop refreshes every minute.  Off Google Cloud
@@ -1015,7 +1019,7 @@ task ProposeVariants {
             ~{"--dragstr-params-path " + dragstr_model} \
             ~{if run_ob_filter then "--f1r2-tar-gz f1r2.tar.gz" else ""} \
             ~{if force_call_filtered_alleles then "--force-call-filtered-alleles" else ""} \
-            ~{if make_training_dataset then "--permutect-training-dataset dataset.txt" else "--permutect-test-dataset dataset.txt"} \
+            ~{if make_training_dataset then "--permutect-training-dataset" else "--permutect-test-dataset"} dataset.txt.gz \
             -O output.vcf.gz \
             --threads "$(getconf _NPROCESSORS_ONLN)" \
             ~{propose_variants_extra_args}
@@ -1042,7 +1046,8 @@ task ProposeVariants {
         File f1r2_counts = "f1r2.tar.gz"
         Array[File] tumor_pileups = glob("tumor-pileups.table")
         Array[File] normal_pileups = glob("normal-pileups.table")
-        File dataset = "dataset.txt"
+        # bgzipped, as propose_variants writes a dataset whose name ends in .gz
+        File dataset = "dataset.txt.gz"
         File permutect_contigs_table = "contigs.table"
         File permutect_read_groups_table = "read-groups.table"
     }
@@ -1113,7 +1118,7 @@ task MergeProposals {
     }
 }
 
-# concatenate the scatters' plain text datasets
+# concatenate the scatters' bgzipped plain text datasets, which, as bgzipped files do, concatenate as they are
 task Concatenate {
     input {
         Array[File] input_files
@@ -1132,7 +1137,7 @@ task Concatenate {
 
     command <<<
         set -euo pipefail
-        cat ~{sep=" " input_files} > concatenated.txt
+        cat ~{sep=" " input_files} > concatenated.txt.gz
     >>>
 
     runtime {
@@ -1146,7 +1151,7 @@ task Concatenate {
     }
 
     output {
-        File concatenated = "concatenated.txt"
+        File concatenated = "concatenated.txt.gz"
     }
 }
 
@@ -1172,9 +1177,10 @@ task Preprocess {
     # Mem is in units of GB but our memory runtime value is in MB.  Memory doesn't grow with the dataset: each of the
     # processes normalizes 10,000 data at a time in well under 1 GB, and the main process needs about 0.5 GB.
     Int machine_mem = if defined(mem) then mem * 1000 else (2 + num_cpus) * 1000
-    # the plain text dataset, and the preprocessed data twice, in temporary memory maps and in the tarfile, each less
-    # than half the size of the plain text, on an SSD, since the task reads and writes them all
-    Int default_disk_space = ceil(2 * size(training_dataset, "GB")) + 10
+    # the bgzipped plain text dataset, and the preprocessed data twice, in temporary memory maps and in the tarfile, each
+    # about half the size of the plain text, which is about five times the bgzipped dataset's, on an SSD, since the task
+    # reads and writes them all
+    Int default_disk_space = ceil(7 * size(training_dataset, "GB")) + 10
 
     command <<<
         set -e

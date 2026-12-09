@@ -31,7 +31,7 @@ example:
 propose_variants -R ref.fasta -I tumor.bam -I normal.bam --normal-sample NORMAL \
     --germline-resource af-only-gnomad.vcf.gz \
     --panel-of-normals pon.vcf.gz -L intervals.interval_list -O calls.vcf.gz --threads 4 \
-    --f1r2-tar-gz f1r2.tar.gz --permutect-test-dataset test-dataset.txt
+    --f1r2-tar-gz f1r2.tar.gz --permutect-test-dataset test-dataset.txt.gz
 ```
 
 `propose_variants --help` lists them all.  Instead of naming the normal's samples, `--normal-input normal.bam` makes

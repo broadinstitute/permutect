@@ -99,7 +99,7 @@ def parse_arguments(argv=None):
     parser.add_argument(
         "--" + constants.TEST_DATASET_NAME,
         required=True,
-        help="plain text dataset file corresponding to variants in input VCF",
+        help="plain text dataset file, bgzipped or not, corresponding to variants in input VCF",
     )
     parser.add_argument(
         "--" + constants.ARTIFACT_MODEL_NAME,

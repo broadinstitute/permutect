@@ -5,8 +5,11 @@
 //! Worker threads, which process regions in parallel, make the records of each region with a [`PermutectFeaturizer`],
 //! and a [`PermutectWriter`] writes them in the order of the regions, settling the labels of training data, which depend
 //! on the data before them.  Beside each dataset the writer puts the contigs table, which names the contig of each index
-//! in the records, and the read groups table, which names the read group of each index in the featurized reads.
+//! in the records, and the read groups table, which names the read group of each index in the featurized reads.  A
+//! dataset whose path ends in .gz is bgzipped, which makes it about a fifth of the size.  Bgzipped files can be
+//! concatenated as they are, as the WDL concatenates the datasets of its scatters.
 
+pub mod allele_context;
 pub mod featurize;
 pub mod labels;
 pub mod record;
@@ -20,6 +23,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Args;
+use rust_htslib::bgzf;
 
 use crate::features::Variant;
 use crate::genome::{Contigs, Interval};
@@ -47,11 +51,12 @@ const READ_GROUPS_TABLE: &str = "read-groups.table";
 #[derive(Args, Debug, Clone)]
 pub struct PermutectArgs {
     /// Destination for Permutect training data.  Implies --genotype-germline-sites and --genotype-pon-sites, since
-    /// germline variants and panel of normals sites supply examples of non-artifacts and artifacts.
+    /// germline variants and panel of normals sites supply examples of non-artifacts and artifacts.  A path ending in .gz
+    /// is bgzipped.
     #[arg(long)]
     pub permutect_training_dataset: Option<PathBuf>,
 
-    /// Destination for Permutect test data, for filtering the calls
+    /// Destination for Permutect test data, for filtering the calls.  A path ending in .gz is bgzipped.
     #[arg(long)]
     pub permutect_test_dataset: Option<PathBuf>,
 
@@ -460,14 +465,18 @@ impl<'a> CallSummary<'a> {
 /// Writes Permutect datasets, with the contigs and read groups tables beside each
 pub struct PermutectWriter {
     training: Option<TrainingDataset>,
-    test: Option<BufWriter<File>>,
+    test: Option<DatasetFile>,
     max_alt_count: usize,
 }
+
+/// A dataset's file: bgzipped if its path ends in .gz, and otherwise plain text.  Buffering keeps the many small writes
+/// of formatting a record out of htslib.
+type DatasetFile = BufWriter<Box<dyn Write>>;
 
 /// A training dataset, the balance of its artifacts and non-artifacts, and the random generator for downsampling the
 /// alt reads of its non-artifacts
 struct TrainingDataset {
-    file: BufWriter<File>,
+    file: DatasetFile,
     balance: TrainingBalance,
     random: fastrand::Rng,
 }
@@ -476,9 +485,13 @@ impl PermutectWriter {
     /// A writer of the datasets of the arguments, if there are any, whose records refer to contigs and read groups by
     /// their indices here
     pub fn create(args: &PermutectArgs, contigs: &Contigs, read_groups: &[ReadGroup]) -> Result<Option<Self>> {
-        let create = |path: &Path| -> Result<BufWriter<File>> {
+        let create = |path: &Path| -> Result<DatasetFile> {
             write_tables(path, contigs, read_groups)?;
-            let file = File::create(path).with_context(|| format!("can't create {}", path.display()))?;
+            let file: Box<dyn Write> = if path.extension().is_some_and(|extension| extension == "gz") {
+                Box::new(bgzf::Writer::from_path(path).with_context(|| format!("can't create {}", path.display()))?)
+            } else {
+                Box::new(File::create(path).with_context(|| format!("can't create {}", path.display()))?)
+            };
             Ok(BufWriter::new(file))
         };
         let training = args.permutect_training_dataset.as_deref().map(create).transpose()?;
@@ -542,6 +555,7 @@ fn write_tables(dataset: &Path, contigs: &Contigs, read_groups: &[ReadGroup]) ->
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::io::Read as _;
     use std::sync::Arc;
 
     use clap::Parser;
@@ -787,5 +801,30 @@ mod tests {
         let text = std::fs::read_to_string(&dataset).unwrap();
         assert_eq!(text, DatasetRecord { label: Label::Artifact, ..expected }.to_string());
         assert!(text.starts_with("ARTIFACT\n0:31,C->T\n"));
+    }
+
+    #[test]
+    fn bgzipped_datasets() {
+        // a dataset whose path ends in .gz is bgzipped, and otherwise the same
+        let dir = tempfile::tempdir().unwrap();
+        let (plain, bgzipped) = (dir.path().join("dataset.txt"), dir.path().join("dataset.txt.gz"));
+        let mut texts = Vec::new();
+        for dataset in [&plain, &bgzipped] {
+            let args = args(&["--permutect-test-dataset", dataset.to_str().unwrap()]).permutect;
+            let featurizer = PermutectFeaturizer::new(&args, vec![true, false]).unwrap();
+            let window = Interval::new(0, 1, 60);
+            let resources = RegionResources::default();
+            let records =
+                featurizer.region_records(&region(false), &reference(), window, &resources, NonArtifacts::AsTheyAre);
+            let mut writer = PermutectWriter::create(&args, &Contigs::default(), &[]).unwrap().unwrap();
+            writer.write_region(records).unwrap();
+            writer.finish().unwrap();
+            let mut text = String::new();
+            bgzf::Reader::from_path(dataset).unwrap().read_to_string(&mut text).unwrap();
+            texts.push(text);
+        }
+        assert!(!bgzf::is_bgzip(&plain).unwrap() && bgzf::is_bgzip(&bgzipped).unwrap());
+        assert_eq!(texts[0], std::fs::read_to_string(&plain).unwrap());
+        assert!(texts[0].starts_with("UNLABELED\n0:31,C->T\n") && texts[1] == texts[0]);
     }
 }

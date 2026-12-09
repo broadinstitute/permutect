@@ -18,7 +18,7 @@ def parse_arguments(argv=None):
         "--" + constants.TRAINING_DATASETS_NAME,
         nargs="+",
         required=True,
-        help="list of plain text data files",
+        help="list of plain text data files from propose_variants, bgzipped or not",
     )
     parser.add_argument(
         "--" + constants.SOURCES_NAME,
