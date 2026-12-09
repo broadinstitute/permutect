@@ -642,14 +642,15 @@ def test_germline_mode_records_a_missed_artifact_as_a_germline_call(tmp_path, mo
     assert mistaken_calls == [Call.GERMLINE]
 
 
-def test_variants_without_a_posterior_keep_their_filters(tmp_path):
+@pytest.mark.parametrize("output_name", ["filtered.vcf", "filtered.vcf.gz"])  # edited as text and with cyvcf2
+def test_variants_without_a_posterior_keep_their_filters(tmp_path, output_name):
     # such as those missing from the dataset, which keep the filters they had in the input instead of becoming PASS
     datum = make_datum_with_alleles(0, 100, "C", "T")
     datum.set(Data.LOG_ALLELE_FREQUENCY, math.log(0.01))
     for data_field in (Data.MAF, Data.NORMAL_MAF):
         datum.set(data_field, 0.5)
     datum.set(Data.CACHED_ARTIFACT_LOGIT, 0.0)
-    input_vcf, output_vcf = tmp_path / "input.vcf", str(tmp_path / "filtered.vcf")
+    input_vcf, output_vcf = tmp_path / "input.vcf", str(tmp_path / output_name)
     lines = [
         vcf_line("C", "T", pos=100, filters="germline") + "\tAD\t10,0\t6,3",
         vcf_line("C", "G", pos=200, filters="germline;normal_artifact") + "\tAD\t10,0\t6,3",

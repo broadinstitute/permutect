@@ -35,10 +35,12 @@ from permutect.metrics.evaluation_metrics import EvaluationMetrics
 from permutect.metrics.evaluation_metrics import Mistake
 from permutect.metrics.loss_metrics import AccuracyMetrics
 from permutect.metrics.posterior_result import PosteriorResultTable
+from permutect.misc_utils import TextVcfEditor
 from permutect.misc_utils import Timer
 from permutect.misc_utils import VcfEditor
 from permutect.misc_utils import get_tumor_sample_index
 from permutect.misc_utils import gpu_if_available
+from permutect.misc_utils import is_uncompressed_vcf
 from permutect.misc_utils import overlapping_filters
 from permutect.misc_utils import position_key
 from permutect.misc_utils import report_device
@@ -786,7 +788,9 @@ def apply_filtering_to_vcf(
     filter_descriptions = {name: name for n, name in enumerate(FILTER_NAMES) if n != passing_call_type}
     if posterior_model.spectra.read_orientation_model is not None:
         filter_descriptions[ORIENTATION_FILTER] = "sequencing error only because of damage to one strand"
-    editor = VcfEditor(input_vcf, output_vcf, info_fields, filter_descriptions)
+    # an uncompressed VCF is edited as text, which is faster, and gives the same output for one written by htslib
+    plain_text = is_uncompressed_vcf(input_vcf) and is_uncompressed_vcf(output_vcf)
+    editor = (TextVcfEditor if plain_text else VcfEditor)(input_vcf, output_vcf, info_fields, filter_descriptions)
 
     labeled_truth = False
     embedding_metrics = EmbeddingMetrics()  # only if there is labeled truth for evaluation
