@@ -112,9 +112,9 @@ class ReadsDataset(IterableDataset):
         self._size = int(sum((num_data - fold + self._num_folds - 1) // self._num_folds for fold in self._folds))
         self._read_offsets = self.memory_mapped_data.read_offsets
 
-        available_memory = psutil.virtual_memory().available
+        total_memory = psutil.virtual_memory().total
         print(
-            f"Data occupy {memory_mapped_data.num_bytes() // 1000000} Mb and the system has {available_memory // 1000000} Mb of RAM available."
+            f"Data occupy {memory_mapped_data.num_bytes() // 1000000} Mb and the system has {total_memory // 1000000} Mb of RAM."
         )
 
         data_recording_timer = Timer("Recording data counts. . .")
@@ -169,15 +169,16 @@ class ReadsDataset(IterableDataset):
         # the bytes of all the data, not only this dataset's folds, because chunks load the other folds' data too
         num_bytes_per_worker = self.memory_mapped_data.num_bytes() // num_shards
 
-        # note: this is the total available system memory, shared by every worker of every process
-        total_available_memory_in_bytes = psutil.virtual_memory().available
-        available_memory_per_worker = total_available_memory_in_bytes // num_shards
+        # the system's total memory, shared by every worker of every process, rather than its available memory, which
+        # changes from moment to moment, so that the chunks, and so the order of the data, don't change from run to run
+        # or epoch to epoch with a seed
+        memory_per_worker = psutil.virtual_memory().total // num_shards
 
-        # we want the amount of memory loaded to RAM at any given time to be well below the total available memory
+        # we want the amount of memory loaded to RAM at any given time to be well below the total memory
         # thus we multiply by a cautious fudge factor that accounts for: 1) maybe space in RAM is less efficient than space in disk,
         # 2) one chunk might still be in memory, not yet garbage-collected, when the next is loaded
         fudge_factor = 8
-        chunks_per_worker = 1 + ((fudge_factor * num_bytes_per_worker) // available_memory_per_worker)
+        chunks_per_worker = 1 + ((fudge_factor * num_bytes_per_worker) // memory_per_worker)
         print(f"Worker {worker_id} will divide its portion of the data into {chunks_per_worker} chunks.")
 
         # The way multiple DataLoader workers work in PyTorch is not so obvious.

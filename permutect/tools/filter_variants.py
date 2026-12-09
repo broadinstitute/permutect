@@ -26,6 +26,7 @@ from permutect.data.compact_posterior_data import CompactPosteriorData
 from permutect.data.datum import COMPRESSED_READS_ARRAY_DTYPE
 from permutect.data.datum import Data
 from permutect.data.datum import Datum
+from permutect.data.datum import allele_key_from_halves
 from permutect.data.datum import get_data_field
 from permutect.data.memory_mapped_data import MemoryMappedData
 from permutect.data.reads_dataset import ReadsDataset
@@ -36,7 +37,6 @@ from permutect.metrics.posterior_result import PosteriorResult
 from permutect.metrics.posterior_result import PosteriorResultTable
 from permutect.misc_utils import Timer
 from permutect.misc_utils import VcfEditor
-from permutect.misc_utils import allele_key
 from permutect.misc_utils import get_tumor_sample_index
 from permutect.misc_utils import gpu_if_available
 from permutect.misc_utils import overlapping_filters
@@ -58,7 +58,7 @@ from permutect.slippage.slippage_model import SlippageModel
 from permutect.tools.pre_permutect_filtering import HAIRPIN_FILTER
 from permutect.tools.pre_permutect_filtering import MULTIALLELIC_INDEL_FILTER
 from permutect.training.model_training import train_artifact_model
-from permutect.utils.allele_utils import bases5_as_base_string
+from permutect.utils.allele_utils import allele_key
 from permutect.utils.allele_utils import find_variant_type
 from permutect.utils.enums import Call
 from permutect.utils.enums import Epoch
@@ -696,14 +696,9 @@ def apply_filtering_to_vcf(
             position_key(contig_ranks_by_index[contig], position)
             for contig, position in zip(contigs_b.tolist(), positions_b.tolist())
         ]
-        refs_b, alts_b = (
-            get_data_field(int_array_be, None, field)
-            for field in (Data.REF_ALLELE_AS_BASE_5, Data.ALT_ALLELE_AS_BASE_5)
-        )
-        rows["allele_key"] = [
-            allele_key(bases5_as_base_string(ref), bases5_as_base_string(alt))
-            for ref, alt in zip(refs_b.tolist(), alts_b.tolist())
-        ]
+        rows["allele_key"] = allele_key_from_halves(
+            *(get_data_field(int_array_be, None, field) for field in (Data.ALLELE_KEY_HIGH, Data.ALLELE_KEY_LOW))
+        ).tolist()
         for field, values in (
             ("posterior_probabilities", posterior_probs_bc),
             ("log_priors", log_priors_bc),

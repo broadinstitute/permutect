@@ -18,6 +18,16 @@ from permutect.utils.allele_utils import bases_as_base5_int
 from permutect.utils.enums import Call
 from permutect.utils.enums import Variation
 
+# the fields that make_batch sets to 0 unless given, as they were when each took one int16 slot: two zero int16 slots
+# aren't 0 (see uint32_to_two_int16s)
+TWO_SLOT_FIELDS_THAT_WERE_INT16 = (
+    Data.ORIGINAL_DEPTH,
+    Data.ORIGINAL_ALT_COUNT,
+    Data.ORIGINAL_NORMAL_DEPTH,
+    Data.ORIGINAL_NORMAL_ALT_COUNT,
+    Data.CONTIG,
+)
+
 
 def make_batch(allele_frequencies, values: dict = None) -> Batch:
     """
@@ -31,7 +41,7 @@ def make_batch(allele_frequencies, values: dict = None) -> Batch:
             float_array=np.zeros(Data.NUM_SCALAR_FLOAT_ELEMENTS),
             reads_re=np.zeros((0, 2), dtype=RAW_READS_ARRAY_DTYPE),
         )
-        for data_field, value in (values or {}).items():
+        for data_field, value in (dict.fromkeys(TWO_SLOT_FIELDS_THAT_WERE_INT16, 0) | (values or {})).items():
             datum.set(data_field, value)
         data.append(datum)
     batch = Batch(data)

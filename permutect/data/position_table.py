@@ -10,14 +10,14 @@ OUT_OF_ORDER_MESSAGE = (
 
 class PositionTable:
     """
-    Rows of values for variants, keyed by their positions and alleles (see misc_utils.position_key and allele_key), in a
-    temporary file rather than in memory, so that memory doesn't grow with the number of rows.  Rows are appended in
-    batches, in any order.  Then they are sorted in place by position, alleles, and the order in which they were
-    appended, and a variant's rows are found by its position and alleles, either in one pass for variants in order of
-    position or by binary search for variants in any order.
+    Rows of values for variants, keyed by their positions and alleles (see misc_utils.position_key and
+    allele_utils.allele_key), in a temporary file rather than in memory, so that memory doesn't grow with the number of
+    rows.  Rows are appended in batches, in any order.  Then they are sorted in place by position, alleles, and the
+    order in which they were appended, and a variant's rows are found by its position and alleles, either in one pass
+    for variants in order of position or by binary search for variants in any order.
 
-    Variants whose alleles are the same once truncated, such as two long insertions that differ only after 13 bases,
-    have the same keys, and their rows stay in the order in which they were appended.
+    Rows with the same keys, such as those of duplicate records of a variant, stay in the order in which they were
+    appended.
     """
 
     def __init__(self, value_fields: list):

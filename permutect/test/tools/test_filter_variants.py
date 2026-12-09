@@ -22,7 +22,6 @@ from permutect.data.compact_posterior_data import CompactPosteriorData
 from permutect.data.datum import Data
 from permutect.metrics.evaluation_metrics import EvaluationMetrics
 from permutect.metrics.posterior_result import PosteriorResult
-from permutect.misc_utils import allele_key
 from permutect.misc_utils import get_tumor_sample_index
 from permutect.misc_utils import str_repeat_count_change
 from permutect.misc_utils import str_repeat_lengths
@@ -52,6 +51,7 @@ from permutect.test.tools.test_pre_permutect_filtering import run_pre_permutect_
 from permutect.tools import filter_variants
 from permutect.tools import pre_permutect_filtering
 from permutect.tools import segment_pileups
+from permutect.utils.allele_utils import allele_key
 from permutect.utils.allele_utils import find_variant_type
 from permutect.utils.enums import INDEL_VARIATIONS
 from permutect.utils.enums import Call
@@ -519,7 +519,7 @@ def test_annotated_alt_orientation_counts_come_from_the_vcf():
             vcf_counts[
                 contig_names[datum.get(Data.CONTIG)],
                 datum.get(Data.POSITION),
-                allele_key(datum.get_ref_allele(), datum.get_alt_allele()),
+                datum.get_allele_key(),
             ]
             for datum in data
         ]

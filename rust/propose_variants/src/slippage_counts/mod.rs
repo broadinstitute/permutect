@@ -1,6 +1,6 @@
-//! collect_str_slippage_counts, a port of GATK's CollectSTRSlippageCounts whose table is byte for byte GATK's: the
-//! training data for Permutect's model of polymerase slippage, the PCR and sequencing errors that change the number of
-//! repeat units in short tandem repeats (STRs).
+//! collect_str_slippage_counts, a port of GATK's CollectSTRSlippageCounts whose table is byte for byte GATK's apart
+//! from one more line of metadata: the training data for Permutect's model of polymerase slippage, the PCR and
+//! sequencing errors that change the number of repeat units in short tandem repeats (STRs).
 //!
 //! An STR is a run of at least `--min-repeat-units` whole copies of a repeat unit of at most `--max-repeat-unit-length`
 //! bases, at least `--min-repeat-length` bases long in total.  Units are made of A, C, G and T and are not themselves
@@ -23,8 +23,13 @@
 //! doesn't have the allele or no resource was given.  A resource allele matches if it changes the STR's length by the
 //! same number of units, however the resource represents it.
 //!
+//! Unlike GATK's, the table names the contigs of the reference and their lengths, each a name, a colon and a length,
+//! separated by commas, which SAM doesn't allow in contig names, so that learn_slippage_model can check that easy STR
+//! regions are of the same reference.
+//!
 //! ```text
 //! #<METADATA>SAMPLE=normal
+//! #<METADATA>CONTIG_LENGTHS=1:249250621,2:243199373,...
 //! contig  start     end       unit  units  minus_4_or_more  ...  not_whole_units  top_alt_change  top_alt_af  ...
 //! 20      10022592  10022599  T     8      0                ...  0                -1              3.4E-5      ...
 //! ```
@@ -44,6 +49,7 @@ use clap::Parser;
 use log::info;
 
 use crate::args::try_parse_gatk_style;
+use crate::genome::Contigs;
 use crate::intervals::load_intervals;
 use crate::io::reads::ReadsInputs;
 use crate::outputs::table::write_row;
@@ -149,7 +155,7 @@ pub fn collect_str_slippage_counts(args: CollectStrSlippageCountsArgs) -> Result
     let intervals =
         load_intervals(&args.intervals, &args.exclude_intervals, &contigs, |contig| reference.has_contig(contig))?;
     let mut resource = args.germline_resource.as_deref().map(GermlineResource::open).transpose()?;
-    let mut table = SlippageCountsTable::create(&args.output, &inputs.samples().join(","))?;
+    let mut table = SlippageCountsTable::create(&args.output, &inputs.samples().join(","), &contigs)?;
     let settings = RepeatSettings {
         max_unit_length: args.max_repeat_unit_length,
         min_units: args.min_repeat_units,
@@ -194,13 +200,18 @@ struct SlippageCountsTable {
 }
 
 impl SlippageCountsTable {
-    /// Create the table and write its sample metadata line, which names the samples in order, separated by commas, and
-    /// its header line
-    fn create(path: &Path, samples: &str) -> Result<Self> {
+    /// Create the table and write its sample metadata line, which names the samples in order, separated by commas, its
+    /// metadata line of the reference's contigs and their lengths, and its header line
+    fn create(path: &Path, samples: &str, contigs: &Contigs) -> Result<Self> {
         let file = File::create(path).with_context(|| format!("can't create table {}", path.display()))?;
         let mut writer = BufWriter::new(file);
         let columns = LOCATION_COLUMNS.iter().chain(&COUNT_COLUMNS).chain(&ALT_COLUMNS);
+        let contig_lengths: Vec<String> =
+            (0..contigs.len()).map(|contig| format!("{}:{}", contigs.name(contig), contigs.length(contig))).collect();
         writeln!(writer, "{}", table_field(&format!("#<METADATA>SAMPLE={samples}")))
+            .and_then(|()| {
+                writeln!(writer, "{}", table_field(&format!("#<METADATA>CONTIG_LENGTHS={}", contig_lengths.join(","))))
+            })
             .and_then(|()| write_row(&mut writer, columns))
             .with_context(|| format!("can't write table {}", path.display()))?;
         Ok(Self { path: path.to_path_buf(), writer, rows: 0 })
@@ -345,7 +356,8 @@ mod tests {
         let vcf = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
                    1\t100\t.\tTA\tT\t.\t.\tAF=0.25\n1\t100\t.\tT\tTA\t.\t.\tAF=3.18471e-05\n";
         std::fs::write(&resource, vcf).unwrap();
-        let header = "#<METADATA>SAMPLE=normal\ncontig\tstart\tend\tunit\tunits\tminus_4_or_more\tminus_3\tminus_2\t\
+        let header = "#<METADATA>SAMPLE=normal\n#<METADATA>CONTIG_LENGTHS=1:1000\n\
+                      contig\tstart\tend\tunit\tunits\tminus_4_or_more\tminus_3\tminus_2\t\
                       minus_1\tno_change\tplus_1\tplus_2\tplus_3\tplus_4_or_more\tnot_whole_units\ttop_alt_change\t\
                       top_alt_af\tsecond_alt_change\tsecond_alt_af\n";
         let output = dir.path().join("slippage-counts.table");

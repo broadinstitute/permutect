@@ -3,9 +3,12 @@ Reading the STR slippage counts of GATK CollectSTRSlippageCounts, the training d
 (see permutect.utils.gatk_table) with a row for each short tandem repeat (STR) of the reference that at least one fragment
 spans, giving its location, repeat unit and number of whole units, the number of fragments that change its length by each
 number of units, and the population allele frequencies of the two most common non-zero changes.
+collect_str_slippage_counts also names the contigs of its reference and their lengths, in a line of metadata that GATK
+doesn't write, eg #<METADATA>CONTIG_LENGTHS=chr1:248956422,chr2:242193529.
 """
 
 from dataclasses import dataclass
+from dataclasses import field
 
 import torch
 from torch import Tensor
@@ -36,6 +39,9 @@ ALT_CHANGE_COLUMNS = ("top_alt_change", "second_alt_change")
 ALT_ALLELE_FREQUENCY_COLUMNS = ("top_alt_af", "second_alt_af")
 
 LOCATION_COLUMNS = ("contig", "start", "unit", "units")
+# the key of the metadata of the reference's contigs and lengths, each a name, a colon and a length, separated by
+# commas, which SAM doesn't allow in contig names
+CONTIG_LENGTHS_KEY = "CONTIG_LENGTHS"
 
 # CollectSTRSlippageCounts' defaults: STRs of at least MIN_REPEAT_LENGTH bases in at least MIN_REPEAT_UNITS whole units
 MIN_REPEAT_LENGTH = 7
@@ -66,6 +72,9 @@ class SlippageCounts:
     counts_sk: Tensor
     alt_changes_sa: Tensor
     alt_allele_frequencies_sa: Tensor
+    # the contigs of the counts' reference and their lengths, or none if the table doesn't name them
+    reference_contigs: list[str] = field(default_factory=list)
+    reference_contig_lengths: list[int] = field(default_factory=list)
 
     def num_strs(self) -> int:
         return len(self.contigs)
@@ -92,6 +101,8 @@ def read_slippage_counts(path, min_depth: int = 0) -> SlippageCounts:
     reference_in_top_two = counts.gt(counts["no_change"], axis=0).sum(axis=1) <= 1
     rows = table.rows[reference_in_top_two & (counts.sum(axis=1) >= min_depth)]
     unit_lengths_s = torch.tensor(rows["unit"].str.len().to_numpy())
+    # a contig's name can have colons, but not its length
+    contig_lengths = [entry.rpartition(":") for entry in table.metadata.get(CONTIG_LENGTHS_KEY, "").split(",") if entry]
     units_s = torch.tensor(rows["units"].to_numpy())
     return SlippageCounts(
         sample=table.sample,
@@ -103,4 +114,6 @@ def read_slippage_counts(path, min_depth: int = 0) -> SlippageCounts:
         alt_changes_sa=torch.tensor(rows[list(ALT_CHANGE_COLUMNS)].to_numpy()),
         # the reader keeps fields as strings, so GATK's NaN arrives as a string
         alt_allele_frequencies_sa=torch.tensor(rows[list(ALT_ALLELE_FREQUENCY_COLUMNS)].astype(float).to_numpy()),
+        reference_contigs=[name for name, _, _ in contig_lengths],
+        reference_contig_lengths=[int(length) for _, _, length in contig_lengths],
     )

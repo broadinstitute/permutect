@@ -45,7 +45,6 @@ from typing import List
 
 import numpy as np
 import torch
-from sklearn.preprocessing import QuantileTransformer
 from tqdm import tqdm
 
 from permutect.data.count_binning import cap_alt_count
@@ -54,6 +53,7 @@ from permutect.data.datum import FLOAT_DTYPE
 from permutect.data.datum import INTEGER_DTYPE
 from permutect.data.datum import NUMBER_OF_BYTES_IN_PACKED_READ
 from permutect.data.datum import Data
+from permutect.data.datum import allele_key_halves
 from permutect.data.datum import gatk_variant_features
 from permutect.data.datum import get_data_field
 from permutect.data.datum import set_data_field_column
@@ -244,7 +244,7 @@ def read_raw_stacked_data(segments: Iterable[PlainTextSegment], generator: torch
     labels, sources, ref_counts, alt_counts, variant_lines, ref_sequences, info_lines, *last_lines = zip(*records)
     original_counts_lines, seq_error_lines, normal_seq_error_lines = last_lines
     variants = [variant_columns(line, ref_sequence) for line, ref_sequence in zip(variant_lines, ref_sequences)]
-    contigs, positions, variant_types, str_info, haplotypes, ref_base5s, alt_base5s = zip(*variants)
+    contigs, positions, variant_types, str_info, haplotypes, ref_base5s, alt_base5s, allele_keys = zip(*variants)
 
     # each datum's reads, or, for those with more ref or alt reads than the caps, a random choice of its ref reads and
     # of its alt reads.  The rows of the reads of data in between, which are all kept, are kept in runs.
@@ -276,6 +276,7 @@ def read_raw_stacked_data(segments: Iterable[PlainTextSegment], generator: torch
     original_depths, original_alt_counts, original_normal_depths, original_normal_alt_counts = np.array(
         [line.split() for line in original_counts_lines], dtype=np.int64
     ).T
+    allele_keys_high, allele_keys_low = allele_key_halves(np.array(allele_keys, dtype=np.int64))
     fields = {
         Data.REF_COUNT: kept_ref_counts,
         Data.ALT_COUNT: kept_alt_counts,
@@ -290,6 +291,8 @@ def read_raw_stacked_data(segments: Iterable[PlainTextSegment], generator: torch
         Data.POSITION: positions,
         Data.REF_ALLELE_AS_BASE_5: ref_base5s,
         Data.ALT_ALLELE_AS_BASE_5: alt_base5s,
+        Data.ALLELE_KEY_HIGH: allele_keys_high,
+        Data.ALLELE_KEY_LOW: allele_keys_low,
         Data.SEQ_ERROR_LOG_LK: [read_float(line) for line in seq_error_lines],
         Data.NORMAL_SEQ_ERROR_LOG_LK: [read_float(line) for line in normal_seq_error_lines],
     }
@@ -312,15 +315,80 @@ def variant_columns(variant_line: str, ref_sequence: str) -> tuple:
     return contig, position, Variation.get_type(ref_allele, alt_allele), *features
 
 
-def make_read_quantile_transform(raw: StackedData, random_state: int = None):
+# ReadQuantileTransform's bounds: values within this of the extreme quantiles, or beyond, have quantile 0 or 1, and the
+# transformed values are clipped to the standard normal quantiles of it and of 1 minus it, nudged inward
+QUANTILE_BOUNDS_THRESHOLD = 1e-7
+
+
+def standard_normal_quantiles(probabilities: np.ndarray) -> np.ndarray:
+    """
+    The inverse of the standard normal CDF, as float64, as scipy.stats.norm.ppf gives it: in double precision, rounded
+    to single precision for float16 or float32 probabilities, whose scipy.special.ndtri is single precision.  For those
+    it is SciPy's bit for bit; for float64 probabilities torch's ndtri can differ from SciPy's in the last bits, as it
+    does on x86.
+    """
+    probabilities = np.asarray(probabilities)
+    result = torch.special.ndtri(torch.from_numpy(probabilities.astype(np.float64))).numpy()
+    if probabilities.dtype != np.float64:
+        result = result.astype(np.float32).astype(np.float64)
+    return result + 0.0  # -0.0 becomes 0.0
+
+
+NORMAL_QUANTILE_BOUNDS = tuple(
+    standard_normal_quantiles(
+        np.array([QUANTILE_BOUNDS_THRESHOLD - np.spacing(1), 1 - (QUANTILE_BOUNDS_THRESHOLD - np.spacing(1))])
+    ).tolist()
+)
+
+
+class ReadQuantileTransform:
+    """
+    Maps values to the standard normal quantiles of their quantiles among the values it is fit to, a random subsample of
+    at most SUBSAMPLE of them, interpolating between NUM_QUANTILES quantiles.  It is scikit-learn's (1.8 and 1.9)
+    QuantileTransformer(n_quantiles=100, output_distribution="normal") bit for bit, computing in the values' dtype as it
+    did, so that replacing it, which dropped scikit-learn and SciPy, didn't change preprocessing.
+    """
+
+    NUM_QUANTILES = 100
+    SUBSAMPLE = 10_000
+
+    def __init__(self, values: np.ndarray, random_state: int = None):
+        values = np.asarray(values).ravel()
+        if len(values) > self.SUBSAMPLE:
+            indices = np.arange(len(values))
+            np.random.RandomState(random_state).shuffle(indices)
+            values = values[indices[: self.SUBSAMPLE]]
+        self.references = np.linspace(0, 1, max(1, min(self.NUM_QUANTILES, len(values))))
+        self.quantiles = np.nanpercentile(values, self.references * 100)
+
+    def transform(self, values: np.ndarray) -> np.ndarray:
+        """the values' standard normal quantiles, in their shape and dtype"""
+        values = np.asarray(values)
+        quantiles, references = self.quantiles, self.references
+        finite = ~np.isnan(values)
+        # each value's quantile, in the values' dtype: the mean of interpolating upward and downward, which splits the
+        # difference between repeated quantiles
+        probabilities = values.copy()
+        probabilities[finite] = 0.5 * (
+            np.interp(values[finite], quantiles, references)
+            - np.interp(-values[finite], -quantiles[::-1], -references[::-1])
+        )
+        with np.errstate(invalid="ignore"):
+            probabilities[values + QUANTILE_BOUNDS_THRESHOLD > quantiles[-1]] = 1
+            probabilities[values - QUANTILE_BOUNDS_THRESHOLD < quantiles[0]] = 0
+        result = np.clip(standard_normal_quantiles(probabilities), *NORMAL_QUANTILE_BOUNDS)
+        result[~finite] = np.nan
+        return result.astype(values.dtype)
+
+
+def make_read_quantile_transform(raw: StackedData, random_state: int = None) -> ReadQuantileTransform:
     """
     :param random_state: the seed of the random subsample of the reads to which the transform is fit
     """
     # fit to the fragment lengths of the ref reads of every datum, which come first among its reads
     ref_counts, read_starts = get_data_field(raw.int_array_ve, None, Data.REF_COUNT), raw.read_offsets[:-1]
     ref_reads_re = np.vstack([raw.reads_re[start : start + count] for start, count in zip(read_starts, ref_counts)])
-    transform = QuantileTransformer(n_quantiles=100, output_distribution="normal", random_state=random_state)
-    return transform.fit(ref_reads_re[:, 6:7])
+    return ReadQuantileTransform(ref_reads_re[:, 6], random_state)
 
 
 def make_normalized_mmap_data(
@@ -433,8 +501,9 @@ def normalize_raw_data(raw: StackedData, read_quantile_transform) -> StackedData
     )
 
     tlod_over_nalt = all_info_ve[:, 4]
-    orig_alt_counts = np.array(get_data_field(int_array_ve, None, Data.ORIGINAL_ALT_COUNT))
-    orig_depths = np.array(get_data_field(int_array_ve, None, Data.ORIGINAL_DEPTH))
+    # in float32, as numpy computed the float16 INFO and the counts when these were int16, so the feature is unchanged
+    orig_alt_counts = get_data_field(int_array_ve, None, Data.ORIGINAL_ALT_COUNT).astype(np.float32)
+    orig_depths = get_data_field(int_array_ve, None, Data.ORIGINAL_DEPTH).astype(np.float32)
 
     natural_log_tlod = LOG10_TO_LN * tlod_over_nalt * orig_alt_counts
     tlod_correction = log_binomial_coefficient(torch.from_numpy(orig_depths), torch.from_numpy(orig_alt_counts)).numpy()

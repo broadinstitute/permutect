@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+
 import cyvcf2
 import numpy as np
 
@@ -57,6 +59,26 @@ def bases5_as_base_string(base5: int) -> str:
         base5, digit = divmod(base5, 5)
         result += "TACGT"[digit]  # the digits 1 to 4 are A, C, G and T
     return result
+
+
+# allele_key's keys have 62 bits, which a Datum stores in two fields of 31 bits (see datum.allele_key_halves)
+ALLELE_KEY_BITS = 62
+
+
+def allele_key(ref: str, alt: str) -> int | None:
+    """
+    A variant's alleles as one integer, for matching variants by position and alleles: a 62-bit hash of the ref and alt
+    alleles, trimmed on the right.  Both alleles are needed to distinguish eg AT>A from ATT>A, and trimming gives
+    non-minimal representations the keys of minimal ones.  A Datum keeps only the first 13 bases of each allele, which
+    eg long deletions at one position share, so preprocessing stores each datum's key.  The key is None, matching
+    nothing, for an allele with a base other than A, C, G or T, such as N, as when keys came from the 13 bases, which
+    can't hold N.
+    """
+    trimmed_ref, trimmed_alt = trim_alleles_on_right(ref, alt)
+    if not set(trimmed_ref + trimmed_alt) <= set("ACGT"):
+        return None
+    digest = hashlib.blake2b(f"{trimmed_ref}>{trimmed_alt}".encode(), digest_size=8).digest()
+    return int.from_bytes(digest, "little") >> (64 - ALLELE_KEY_BITS)
 
 
 def is_repeat(bases: str, unit: str):
@@ -133,9 +155,8 @@ def get_ref_and_alt_sequences(ref_seq_1d, ref_allele: str, alt_allele: str):
         ref_array = np.hstack((before, ref_allele_array, after))
         alt_array = np.hstack((before, alt_allele_array, after))
 
+    # Ref and alt needn't differ at the middle base, or after an indel's anchor base: alleles padded on the left, as
+    # at a split multiallelic site, differ later, and alleles that are both cut to the half-width, such as those of a
+    # long complex event, are encoded as a substitution of their first bases.
     assert len(ref_array) == len(alt_array)
-    if len(ref) == len(alt):  # SNV -- ref and alt ought to be different
-        assert alt_array[middle_idx] != ref_array[middle_idx]
-    else:  # indel -- ref and alt are the same at the anchor base, then are different
-        assert alt_array[middle_idx + 1] != ref_array[middle_idx + 1]
     return ref_array[: len(ref_seq_1d)], alt_array[: len(ref_seq_1d)]  # this clipping may be redundant

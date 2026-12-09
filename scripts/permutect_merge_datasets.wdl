@@ -25,6 +25,7 @@ workflow MergeDatasets {
 task EditDataset {
     input {
         Array[File] train_tar
+        Int? new_source
         String edit_type
         String? extra_args
 
@@ -50,6 +51,7 @@ task EditDataset {
 
         edit_dataset \
             --train_tar ~{sep=' ' train_tar} \
+            ~{" --source " + new_source} \
             --dataset_edit ~{edit_type} \
             --output edited_dataset.tar \
             ~{extra_args}

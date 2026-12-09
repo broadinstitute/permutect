@@ -31,6 +31,13 @@ SEGMENTS_COLUMNS = (
     "minor_allele_fraction_high",
 )
 
+# segment_pileups warns that a sample's population allele frequencies are miscalibrated if over at least
+# MIN_CALIBRATION_SITES sites with at least MIN_CALIBRATION_DEPTH reads its mean alt fraction is less than
+# MIN_CALIBRATION_RATIO times their mean population allele frequency (see allele_frequency_calibration)
+MIN_CALIBRATION_DEPTH = 20
+MIN_CALIBRATION_SITES = 1000
+MIN_CALIBRATION_RATIO = 0.6
+
 
 def parse_arguments(argv=None):
     parser = argparse.ArgumentParser(
@@ -151,6 +158,33 @@ def segmentation_sites(pileup_summaries: PileupSummaries) -> SegmentationSites:
     return SegmentationSites(contigs_c, lengths_c, ordered.positions_n, pileups)
 
 
+def allele_frequency_calibration(pileups: Pileups) -> float:
+    """
+    The ratio of the mean alt fraction of the sites with at least MIN_CALIBRATION_DEPTH reads to their mean population
+    allele frequency, or NaN if fewer than MIN_CALIBRATION_SITES sites have that many reads.  Averaged over a
+    population, a site's alt fraction is its population allele frequency, and losses of heterozygosity, copy number
+    changes and contamination move alt fractions up as often as down, so with calibrated allele frequencies the ratio is
+    near 1: 0.89 to 1.03 in the test data, less than 1 from reference bias and ancestry.  Allele frequencies that
+    overstate rare alleles, as dbSNP's can, give a lower ratio, and break the segmentation into many false homozygous
+    segments.
+    """
+    deep_n = pileups.depths_n >= MIN_CALIBRATION_DEPTH
+    if deep_n.sum() < MIN_CALIBRATION_SITES:
+        return math.nan
+    mean_alt_fraction = (pileups.alt_counts_n[deep_n] / pileups.depths_n[deep_n]).mean()
+    return (mean_alt_fraction / pileups.allele_frequencies_n[deep_n].mean()).item()
+
+
+def warn_if_miscalibrated(sample: str, pileups: Pileups):
+    ratio = allele_frequency_calibration(pileups)
+    if ratio < MIN_CALIBRATION_RATIO:
+        print(
+            f"WARNING: the mean alt fraction of sample {sample}'s sites is {ratio:.2f} times their mean population "
+            "allele frequency, rather than about 1.  Their population allele frequencies are probably miscalibrated, "
+            "eg dbSNP's rather than gnomAD's, which breaks the segmentation into many false homozygous segments."
+        )
+
+
 def segment_sites(
     sample: str,
     sites: SegmentationSites,
@@ -222,10 +256,12 @@ def segment_pileups(
     pileup_summaries = read_pileup_summaries(input_table)
     sample = pileup_summaries.sample
     sites = segmentation_sites(pileup_summaries)
+    warn_if_miscalibrated(sample, sites.pileups)
     normal_pileup_summaries, normal_segmentation, normal_segments = None, None, None
     if normal_input_table is not None:
         normal_pileup_summaries = read_pileup_summaries(normal_input_table)
         normal_sites = segmentation_sites(normal_pileup_summaries)
+        warn_if_miscalibrated(normal_pileup_summaries.sample, normal_sites.pileups)
         normal_segmentation = segment_sites(normal_pileup_summaries.sample, normal_sites, 0.0, **segmentation_arguments)
         normal_segments = normal_segmentation.segments
 

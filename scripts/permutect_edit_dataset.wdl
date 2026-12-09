@@ -13,7 +13,7 @@ workflow EditDataset {
 
     call EditDataset {
         input:
-            train_tar = train_tar,
+            train_tar = [train_tar],
             permutect_docker = permutect_docker,
             new_source = new_source,
             edit_type = edit_type,
@@ -27,7 +27,7 @@ workflow EditDataset {
 
 task EditDataset {
     input {
-        File train_tar
+        Array[File] train_tar
         Int? new_source
         String edit_type
         String? extra_args
@@ -53,7 +53,7 @@ task EditDataset {
         set -e
 
         edit_dataset \
-            --train_tar ~{train_tar} \
+            --train_tar ~{sep=' ' train_tar} \
             ~{" --source " + new_source} \
             --dataset_edit ~{edit_type} \
             --output edited_dataset.tar \

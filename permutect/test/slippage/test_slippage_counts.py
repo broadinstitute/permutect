@@ -57,6 +57,18 @@ def test_read_slippage_counts(tmp_path):
     assert all(math.isnan(af) for af in counts.alt_allele_frequencies_sa[1].tolist())
 
 
+def test_the_reference_contigs_are_read_if_the_table_names_them(tmp_path):
+    path = tmp_path / "slippage-counts.table"
+    path.write_text(TABLE)
+    assert read_slippage_counts(path).reference_contigs == []
+    # collect_str_slippage_counts names them, unlike GATK, and a contig's name can have colons
+    contig_lengths = "#<METADATA>CONTIG_LENGTHS=20:64444167,HLA-A*01:01:01:01:3503\n"
+    path.write_text(TABLE.replace("NA12878\n", "NA12878\n" + contig_lengths))
+    counts = read_slippage_counts(path)
+    assert counts.reference_contigs == ["20", "HLA-A*01:01:01:01"]
+    assert counts.reference_contig_lengths == [64444167, 3503]
+
+
 def test_strs_where_the_reference_has_neither_the_most_nor_second_most_fragments_are_dropped(tmp_path):
     path = tmp_path / "slippage-counts.table"
     path.write_text(TABLE + DROPPED_ROWS + KEPT_ROWS)

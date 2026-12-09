@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 import torch
+from scipy import stats
 
 from permutect.data import plain_text_data
 from permutect.data.count_binning import MAX_ALT_COUNT
@@ -14,12 +15,14 @@ from permutect.data.plain_text_data import MAX_VALUE
 from permutect.data.plain_text_data import PlainTextChunk
 from permutect.data.plain_text_data import PlainTextFileIndex
 from permutect.data.plain_text_data import PlainTextSegment
+from permutect.data.plain_text_data import ReadQuantileTransform
 from permutect.data.plain_text_data import alt_read_medians_and_means
 from permutect.data.plain_text_data import convert_quantile_normalized_to_uint8
 from permutect.data.plain_text_data import convert_uint8_to_quantile_normalized
 from permutect.data.plain_text_data import lines_to_array
 from permutect.data.plain_text_data import plain_text_chunks
 from permutect.data.plain_text_data import read_raw_stacked_data
+from permutect.data.plain_text_data import standard_normal_quantiles
 from permutect.test.test_file_names import SMALL_PLAIN_TEXT_DATA
 from permutect.utils.enums import Label
 from permutect.utils.enums import Variation
@@ -169,6 +172,33 @@ def test_alt_read_medians_and_means_are_those_of_each_datum():
         assert means[n].tobytes() == np.mean(booleans_re[alt_reads], axis=0).tobytes()
 
 
+def first_datum_with(contig: int, original_counts: list[int]) -> str:
+    """the first datum with alt reads of the small dataset, as plain text, with another contig and original counts"""
+    with open(SMALL_PLAIN_TEXT_DATA) as file:
+        while True:
+            lines = [plain_text_data.next_nonblank_line(file)] + [file.readline() for _ in range(4)]
+            lines[1] = f"{contig}:{lines[1].split(':', 1)[1]}"
+            ref_count, alt_count, normal_ref_count, normal_alt_count = map(int, lines[-1].split())
+            lines += [file.readline() for _ in range(ref_count + alt_count + normal_ref_count + normal_alt_count)]
+            file.readline()  # the original counts
+            lines += [" ".join(map(str, original_counts)) + "\n", file.readline(), file.readline()]
+            if alt_count > 0:
+                return "".join(lines)
+
+
+def test_deep_sites_and_many_contigs_fit(tmp_path):
+    # depths and alt counts of 32,768 or more, and contig indices, which int16 can't hold, stopped preprocessing with an
+    # OverflowError
+    dataset_file = tmp_path / "deep.dataset"
+    original_counts = [40_000, 35_000, 50_000, 33_000]
+    dataset_file.write_text(first_datum_with(contig=40_000, original_counts=original_counts))
+    datum = plain_text_data.make_normalized_mmap_data([str(dataset_file)]).get_datum(0)
+    fields = (Data.ORIGINAL_DEPTH, Data.ORIGINAL_ALT_COUNT, Data.ORIGINAL_NORMAL_DEPTH, Data.ORIGINAL_NORMAL_ALT_COUNT)
+    assert [datum.get(field) for field in fields] == original_counts and datum.get(Data.CONTIG) == 40_000
+    # including the average-quality feature, which the depth and alt count give
+    assert np.isfinite(datum.get_info_1d()).all()
+
+
 def test_normalized_data_have_the_dtypes_of_a_datum():
     # the float arrays used to be float64, four times the space, although a Datum made of them holds float16
     normalized = plain_text_data.make_normalized_mmap_data([SMALL_PLAIN_TEXT_DATA])
@@ -224,3 +254,34 @@ def test_uint8_encoding():
     assert np.all(np.abs(round_trip - values) <= 1 / 32)
     clipped = convert_uint8_to_quantile_normalized(convert_quantile_normalized_to_uint8(np.array([-10.0, 10.0])))
     assert np.array_equal(clipped, [-4, 3.96875])
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64])
+def test_standard_normal_quantiles_are_scipys(dtype):
+    probabilities = np.concatenate([np.linspace(0, 1, 100_001), [1e-300, 1e-7, 0.5, 1 - 1e-7, np.nan]]).astype(dtype)
+    expected = stats.norm.ppf(probabilities)
+    actual = standard_normal_quantiles(probabilities)
+    assert actual.dtype == expected.dtype
+    if dtype == np.float64:
+        # torch's and SciPy's double-precision ndtri agree but for the last bits, which differ on x86
+        np.testing.assert_allclose(actual, expected, rtol=1e-13, equal_nan=True)
+    else:
+        assert np.array_equal(actual, expected, equal_nan=True)
+
+
+def test_read_quantile_transform_is_scikit_learns():
+    # scikit-learn's QuantileTransformer(n_quantiles=100, output_distribution="normal"), fit to and applied to float16
+    # columns as preprocessing did, gave these: values at the lowest quantile or below, or above the highest, get the
+    # clipped normal quantiles of 0 and 1
+    fit = np.array([100, 150, 150, 200, 250, 300, 300, 300, 400, 1000], dtype=np.float16)
+    values = np.array([[50], [100], [120], [150], [175], [300], [350], [999], [1000], [5000]], dtype=np.float16)
+    transformed = ReadQuantileTransform(fit).transform(values)
+    assert transformed.dtype == np.float16 and transformed.shape == (10, 1)
+    expected = [-5.19921875, -5.19921875, -1.701171875, -0.9677734375, -0.58935546875, 0.43017578125, 0.96826171875]
+    assert transformed[:, 0].tolist() == expected + [5.19921875] * 3
+
+
+def test_read_quantile_transform_subsamples_reproducibly():
+    values = np.random.default_rng(0).normal(300, 100, 50_000).astype(np.float16)
+    quantiles = [ReadQuantileTransform(values, random_state=seed).quantiles for seed in (1, 1, 2)]
+    assert np.array_equal(quantiles[0], quantiles[1]) and not np.array_equal(quantiles[0], quantiles[2])

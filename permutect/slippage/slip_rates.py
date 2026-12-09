@@ -54,8 +54,9 @@ DEFAULT_ALLELE_FREQUENCY = 1e-7
 # the initial Dirichlet-multinomial concentration of the fit
 INITIAL_CONCENTRATION = 1000.0
 
-# L-BFGS iterations of the fit
-MAX_ITERATIONS = 1000
+# L-BFGS iterations of the fit, well above the 1126 to 1347 that fits of exome and genome counts tables took to converge
+# on Terra
+MAX_ITERATIONS = 2000
 
 # the genotypes, indexed by g
 GENOTYPES = ("hom_ref", "ref_minor_het", "alt_minor_het", "hom_alt")

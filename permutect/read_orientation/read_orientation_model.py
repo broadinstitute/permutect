@@ -344,11 +344,22 @@ class GermlineHetLikelihoods:
     the contaminant's expected alt fraction is, are taken to be 0.
     """
 
+    # the sites computed at once, which bounds the temporaries of (sites, MAF grid) tensors, about 400 bytes per site: a
+    # genome's millions of distinct sites at once were the peak of learn_read_orientation_model's memory
+    CHUNK_SIZE = 1 << 18
+
     def __init__(self, emission_model: EmissionModel, maf_mixtures_mg: Tensor):
         self.emission_model = emission_model
         self.log_weights_mg = maf_mixtures_mg.log()
 
     def __call__(self, alt_counts_n: Tensor, depths_n: Tensor, maf_mixtures_n: Tensor) -> Tensor:
+        result_n = torch.empty(len(alt_counts_n), dtype=torch.float64)
+        for start in range(0, len(alt_counts_n), self.CHUNK_SIZE):
+            chunk = slice(start, start + self.CHUNK_SIZE)
+            result_n[chunk] = self.chunk_log_likelihoods(alt_counts_n[chunk], depths_n[chunk], maf_mixtures_n[chunk])
+        return result_n
+
+    def chunk_log_likelihoods(self, alt_counts_n: Tensor, depths_n: Tensor, maf_mixtures_n: Tensor) -> Tensor:
         mafs_1g = torch.tensor(MAF_GRID, dtype=torch.float64).unsqueeze(0)
         alt_counts_n1, depths_n1 = (x.double().unsqueeze(-1) for x in (alt_counts_n, depths_n))
         with torch.no_grad():

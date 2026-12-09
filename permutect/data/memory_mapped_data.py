@@ -30,7 +30,6 @@ from permutect.data.datum import Datum
 from permutect.data.datum import get_data_field
 from permutect.data.position_table import PositionTable
 from permutect.misc_utils import Timer
-from permutect.misc_utils import allele_key
 from permutect.misc_utils import get_first_numeric_element
 from permutect.misc_utils import get_tumor_sample_index
 from permutect.misc_utils import overlapping_filters
@@ -40,6 +39,7 @@ from permutect.misc_utils import str_repeat_lengths
 from permutect.misc_utils import tumor_alt_orientation_counts
 from permutect.misc_utils import tumor_ref_orientation_counts
 from permutect.misc_utils import vcf_contig_ranks
+from permutect.utils.allele_utils import allele_key
 
 # numpy.save appends .npy if the extension doesn't already include it.  We preempt this behavior.
 SUFFIX_FOR_INT_MMAP = ".int_mmap.npy"
@@ -430,12 +430,12 @@ class MemoryMappedData:
             # contigs absent from the VCF sort after its contigs, and so have no records
             records = annotations.rows_of(
                 position_key(contig_ranks.get(contig_name, len(contig_ranks)), position),
-                allele_key(datum.get_ref_allele(), datum.get_alt_allele()),
+                datum.get_allele_key(),
             )
 
             if len(records) > 0:
-                # of several records with the datum's keys, eg long insertions that differ only after 13 bases, the
-                # values of the last, and a known artifact if any is one, as when the annotations were in dicts
+                # of several records with the datum's keys, eg duplicate records of a variant, the values of the last,
+                # and a known artifact if any is one, as when the annotations were in dicts
                 record = records[-1]
                 # NOTE: we copy the float array because it needs to be modified
                 new_datum = Datum(

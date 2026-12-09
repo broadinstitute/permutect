@@ -148,6 +148,18 @@ def test_germline_het_likelihoods():
     )
 
 
+def test_germline_het_likelihoods_are_the_same_in_chunks(monkeypatch):
+    germline_het = GermlineHetLikelihoods(
+        EmissionModel(contamination=0.02), torch.eye(len(MAF_GRID), dtype=torch.float64)
+    )
+    alt_counts, depths = torch.tensor([0, 3, 15, 3, 40]), torch.tensor([30, 30, 30, 60, 80])
+    mixtures = torch.tensor([0, 5, 13, 9, 13])
+    whole = germline_het(alt_counts, depths, mixtures)
+    monkeypatch.setattr(GermlineHetLikelihoods, "CHUNK_SIZE", 2)
+    assert torch.equal(germline_het(alt_counts, depths, mixtures), whole)
+    assert germline_het(*(x[:0] for x in (alt_counts, depths, mixtures))).shape == (0,)
+
+
 def test_germline_het_likelihoods_replace_only_the_germline_het_allele_fraction():
     sites = table_of([[C, 0, 0, 40], [T, 5, 5, 50], [G, 30, 2, 60]], maf_mixtures=[0, 13, 7])
     germline_het = GermlineHetLikelihoods(EmissionModel(), torch.eye(len(MAF_GRID), dtype=torch.float64))
