@@ -10,7 +10,7 @@ use std::sync::Arc;
 use super::LikelihoodArgs;
 use super::allele_likelihoods::AlleleLikelihoods;
 use super::dragstr::DragstrParams;
-use super::pairhmm::{HmmRead, PairHmm};
+use super::pairhmm::{HmmRead, MAX_UNDERFLOW_LOG10_LIKELIHOOD, PairHmm};
 use crate::haplotype::Haplotype;
 use crate::read::Read;
 use crate::tandem_repeats::{leading_repetitions, trailing_repetitions};
@@ -100,8 +100,15 @@ impl ReadLikelihoodEngine {
     /// An engine computing likelihoods as the arguments say
     pub fn new(args: &LikelihoodArgs) -> Self {
         let mismapping_rate = args.phred_scaled_global_read_mismapping_rate;
+        let log10_global_read_mismapping_rate =
+            if mismapping_rate < 0 { f64::NEG_INFINITY } else { mismapping_rate as f64 / -10.0 };
+        let symmetrically_normalize = !args.disable_symmetric_hmm_normalizing;
+        let mut hmm = PairHmm::new(args.native_pair_hmm_use_double_precision);
+        if !underflows_matter(log10_global_read_mismapping_rate, symmetrically_normalize) {
+            hmm = hmm.without_double_precision_fallback();
+        }
         Self {
-            hmm: PairHmm::new(args.native_pair_hmm_use_double_precision),
+            hmm,
             base_quality_score_threshold: args.base_quality_score_threshold,
             cap_base_quals_to_mapping_quality: !args.disable_cap_base_qualities_to_map_quality,
             gap_penalties: match &args.dragstr_params {
@@ -111,12 +118,8 @@ impl ReadLikelihoodEngine {
                     gap_continuation_penalty: args.pair_hmm_gap_continuation_penalty,
                 },
             },
-            log10_global_read_mismapping_rate: if mismapping_rate < 0 {
-                f64::NEG_INFINITY
-            } else {
-                mismapping_rate as f64 / -10.0
-            },
-            symmetrically_normalize: !args.disable_symmetric_hmm_normalizing,
+            log10_global_read_mismapping_rate,
+            symmetrically_normalize,
             expected_error_rate_per_base: args.expected_mismatch_rate_for_read_disqualification,
         }
     }
@@ -240,6 +243,17 @@ fn tandem_repeat_length(bases: &[u8], offset: usize) -> usize {
 fn log10_min_true_likelihood(read_length: usize, expected_error_rate_per_base: f64) -> f64 {
     let expected_errors = (read_length as f64 * expected_error_rate_per_base).ceil().min(MAX_EXPECTED_ERRORS);
     expected_errors * LOG10_LIKELIHOOD_PER_ERROR
+}
+
+/// Whether the likelihoods that underflow the PairHMM's single precision matter.  Each read's likelihoods are raised to
+/// at least the mismapping rate below its best, and the read is set aside if its best is below its least true
+/// likelihood, that of at most [`MAX_EXPECTED_ERRORS`] errors.  So if any haplotype's likelihood may be a read's best,
+/// and the mismapping rate below that many errors is above the PairHMM's bound for underflows, a kept read's likelihoods
+/// that underflow are raised to the same value whatever they are, and a read whose best underflows is set aside
+/// whatever it is.
+fn underflows_matter(log10_global_read_mismapping_rate: f64, symmetrically_normalize: bool) -> bool {
+    let lowest_kept_best = MAX_EXPECTED_ERRORS * LOG10_LIKELIHOOD_PER_ERROR;
+    !symmetrically_normalize || lowest_kept_best + log10_global_read_mismapping_rate <= MAX_UNDERFLOW_LOG10_LIKELIHOOD
 }
 
 #[cfg(test)]
@@ -413,14 +427,12 @@ mod tests {
         assert!(!likelihoods.is_natural_log());
     }
 
-    #[test]
-    fn samples_together_match_samples_alone() {
-        // samples of reads of many lengths, more than a batch of the PairHMM, and with a long insertion that makes some
-        // so unlike the reference haplotype that single precision underflows, whose likelihoods, not capped by the
-        // mismapping rate, are exactly those of each sample's reads alone
+    /// A reference haplotype and one with a long insertion, and a tumor and a normal sample of reads of many lengths,
+    /// more than a batch of the PairHMM, from the insertion's haplotype, which makes some so unlike the reference that
+    /// single precision underflows, and some reads like no haplotype
+    fn underflowing_samples() -> (Vec<Haplotype>, Vec<Arc<Read>>, Vec<Arc<Read>>) {
         let reference = b"GATTTATCATCGAGTCTGCACGTAATGACGATTGCACATGGATCGTTATCAGCTATCTCGAGGGATTCACTTAACAGTTTTA";
         let alternate = [&reference[..40], &[b'C'; 80], &reference[40..]].concat();
-        let haplotypes = || vec![haplotype(reference, true), haplotype(&alternate, false)];
         let sample = |prefix: &str, count: usize| -> Vec<Arc<Read>> {
             (0..count)
                 .map(|n| {
@@ -436,23 +448,60 @@ mod tests {
                 })
                 .collect()
         };
-        let (tumor, normal) = (sample("t", 37), sample("n", 21));
-        let names = |reads: &[Arc<Read>]| reads.iter().map(|read| read.name.clone()).collect::<Vec<_>>();
+        (vec![haplotype(reference, true), haplotype(&alternate, false)], sample("t", 37), sample("n", 21))
+    }
+
+    fn names(reads: &[Arc<Read>]) -> Vec<String> {
+        reads.iter().map(|read| read.name.clone()).collect()
+    }
+
+    #[test]
+    fn samples_together_match_samples_alone() {
+        // the likelihoods of reads that underflow single precision, not capped by the mismapping rate, are exactly those
+        // of each sample's reads alone
+        let (haplotypes, tumor, normal) = underflowing_samples();
         for precision in [None, Some("--native-pair-hmm-use-double-precision")] {
             let arguments: Vec<&str> =
                 ["--phred-scaled-global-read-mismapping-rate", "-1"].into_iter().chain(precision).collect();
             let mut engine = ReadLikelihoodEngine::new(&args(&arguments));
-            let together = engine.compute_read_likelihoods(haplotypes(), vec![tumor.clone(), normal.clone()]);
+            let together = engine.compute_read_likelihoods(haplotypes.clone(), vec![tumor.clone(), normal.clone()]);
             // below the smallest likelihood that single precision gives
             assert!(together.allele_values(0, 0).iter().any(|&likelihood| likelihood < -70.0));
             for (sample, reads) in [&tumor, &normal].into_iter().enumerate() {
-                let alone = engine.compute_read_likelihoods(haplotypes(), vec![reads.clone()]);
+                let alone = engine.compute_read_likelihoods(haplotypes.clone(), vec![reads.clone()]);
                 // the same reads kept, and so the same filtered out, some of them
                 assert_eq!(names(together.evidence(sample)), names(alone.evidence(0)));
                 assert!(!together.evidence(sample).is_empty() && together.evidence(sample).len() < reads.len());
                 for haplotype in 0..2 {
                     assert_eq!(together.allele_values(sample, haplotype), alone.allele_values(0, haplotype));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn underflows_matter_without_the_mismapping_rate_or_symmetric_normalization() {
+        assert!(!underflows_matter(-4.5, true));
+        assert!(underflows_matter(f64::NEG_INFINITY, true));
+        assert!(underflows_matter(-4.5, false));
+        // a mismapping rate so far below a read's best that it doesn't raise every likelihood that underflows
+        assert!(underflows_matter(-45.0, true));
+    }
+
+    #[test]
+    fn likelihoods_that_underflow_dont_need_double_precision() {
+        // with the mismapping rate, the reads kept and their likelihoods are the same whether the likelihoods that
+        // underflow single precision are computed in double precision or not
+        let (haplotypes, tumor, normal) = underflowing_samples();
+        let reads_by_sample = vec![tumor, normal];
+        let mut falling_back = ReadLikelihoodEngine::new(&args(&[]));
+        falling_back.hmm = PairHmm::new(false);
+        let falling_back = falling_back.compute_read_likelihoods(haplotypes.clone(), reads_by_sample.clone());
+        let skipping = ReadLikelihoodEngine::new(&args(&[])).compute_read_likelihoods(haplotypes, reads_by_sample);
+        for sample in 0..2 {
+            assert_eq!(names(skipping.evidence(sample)), names(falling_back.evidence(sample)));
+            for haplotype in 0..2 {
+                assert_eq!(skipping.allele_values(sample, haplotype), falling_back.allele_values(sample, haplotype));
             }
         }
     }

@@ -46,7 +46,7 @@ pub struct LikelihoodArgs {
     pub disable_cap_base_qualities_to_map_quality: bool,
 
     /// Use only double precision in the Pair HMM, rather than single precision with double precision when that
-    /// underflows.  This is slower but more precise.
+    /// underflows and the mismapping rate doesn't cap the result.  This is slower but more precise.
     #[arg(long)]
     pub native_pair_hmm_use_double_precision: bool,
 
