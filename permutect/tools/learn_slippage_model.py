@@ -29,14 +29,6 @@ REPORTED_LENGTHS = (8, 10, 12, 15, 20, 30)
 # STRs that fewer fragments span, eg the many off-target STRs of an exome, add little but memory to the fit
 DEFAULT_MIN_DEPTH = 15
 
-# The slippage counts' table doesn't name its reference, but hardly any of its STRs longer than LONG_STR_LENGTH bases are
-# easy if the easy STR regions are of the same reference.  hg38's regions, Panmask 151b, leave out low-complexity runs
-# longer than 18 bases: none of hg38's STRs longer than 24 bases is easy.  The b37 regions, renamed to hg38's contigs, make
-# 85% of them easy.  So with MIN_LONG_STRS long STRs, more than MAX_EASY_LONG_STR_FRACTION of them easy is an error.
-LONG_STR_LENGTH = 24
-MIN_LONG_STRS = 100
-MAX_EASY_LONG_STR_FRACTION = 0.05
-
 
 def parse_arguments(argv=None):
     parser = argparse.ArgumentParser(
@@ -52,7 +44,9 @@ def parse_arguments(argv=None):
     parser.add_argument(
         "--" + constants.INPUT_NAME,
         required=True,
-        help="STR slippage counts table of one sample from GATK CollectSTRSlippageCounts",
+        help="STR slippage counts table of one sample from collect_str_slippage_counts or GATK "
+        "CollectSTRSlippageCounts, whose table doesn't name its reference, so that easy STR regions can't be checked "
+        "against it",
     )
     parser.add_argument("--" + constants.OUTPUT_NAME, required=True, help="path to the output SlippageModel")
     parser.add_argument(
@@ -77,8 +71,9 @@ def parse_arguments(argv=None):
         "--" + constants.EASY_STR_REGIONS_NAME,
         help="optional BED file of the regions of the reference, with a '#contig <name> <length>' header line for each "
         "of its contigs, where STRs are easy, ie slip at their technology's bulk rates (see "
-        "permutect.slippage.easy_str_regions).  The model keeps them, and its bulk slip rates are those of easy and hard "
-        "STRs separately.  Without them, all STRs share bulk slip rates.",
+        "permutect.slippage.easy_str_regions), of the reference that the slippage counts table names.  The model keeps "
+        "them, and its bulk slip rates are those of easy and hard STRs separately.  Without them, all STRs share bulk "
+        "slip rates.",
     )
     return parser.parse_args(argv)
 
@@ -147,36 +142,22 @@ def learn_slippage_model(
 
 def easy_strs(easy_str_regions: EasyStrRegions, counts: SlippageCounts) -> Tensor:
     """
-    whether each STR of counts lies inside the easy STR regions, after checking that the counts' reference, of which
-    their table says nothing, is the regions': that they share contigs, that no STR goes past the end of its contig and
-    that few long STRs are easy (see LONG_STR_LENGTH)
+    whether each STR of counts lies inside the easy STR regions, after checking that the reference that the counts'
+    table names, if any, is the regions'
     """
+    if counts.reference_contigs:
+        easy_str_regions.check_reference(
+            counts.reference_contigs, counts.reference_contig_lengths, "the slippage counts table"
+        )
+    else:
+        print(
+            "WARNING: the slippage counts table doesn't name the contigs of its reference, as tables of GATK "
+            "CollectSTRSlippageCounts and of collect_str_slippage_counts before December 2026 don't, so the easy STR "
+            "regions can't be checked against it.  If they're of another reference, the STRs' tiers are wrong."
+        )
     contigs_s = torch.tensor(easy_str_regions.contig_indices(counts.contigs), dtype=torch.int64)
-    if counts.num_strs() > 0 and torch.all(contigs_s < 0):
-        raise ValueError(
-            "The slippage counts share no contig with the easy STR regions, so they're of different references"
-        )
     starts_s = counts.starts_s - 1  # 0-based
-    ends_s = starts_s + counts.repeat_lengths_s
-    contig_lengths_s = easy_str_regions.contig_lengths_c[contigs_s.clamp(min=0)]
-    past_end_s = (contigs_s >= 0) & (ends_s > contig_lengths_s)
-    if torch.any(past_end_s):
-        s = torch.nonzero(past_end_s)[0].item()
-        raise ValueError(
-            f"The STR at {counts.contigs[s]}:{counts.starts_s[s].item()} goes past the end of its contig in the reference "
-            "of the easy STR regions, so they're of different references"
-        )
-    easy_s = easy_str_regions.contains_b(contigs_s, starts_s, ends_s)
-    long_s = (contigs_s >= 0) & (counts.repeat_lengths_s > LONG_STR_LENGTH)
-    if long_s.sum() >= MIN_LONG_STRS:
-        easy_fraction = easy_s[long_s].float().mean().item()
-        if easy_fraction > MAX_EASY_LONG_STR_FRACTION:
-            raise ValueError(
-                f"{easy_fraction:.0%} of the {long_s.sum().item()} STRs longer than {LONG_STR_LENGTH} bases are inside "
-                "the easy STR regions, which hardly any long STRs of their reference are, so the regions are probably "
-                "of a different reference from the slippage counts"
-            )
-    return easy_s
+    return easy_str_regions.contains_b(contigs_s, starts_s, starts_s + counts.repeat_lengths_s)
 
 
 def sample_segmentation(germline_model: GermlineModel, sample: str) -> SampleSegmentation:

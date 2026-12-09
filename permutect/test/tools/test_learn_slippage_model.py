@@ -83,17 +83,21 @@ def test_strs_get_the_maf_of_their_segment(tmp_path):
     assert mafs_s.tolist() == [0.3, 0.5, 0.3, 0.1]
 
 
-def table_of(strs) -> str:
+def table_of(strs, contig_lengths: str = "20:64444167") -> str:
     """
     a slippage counts table of NA12878 whose STRs on contig 20, each a start, repeat unit, number of units and number of
-    fragments with one unit fewer, have 100 fragments each, the others unchanged
+    fragments with one unit fewer, have 100 fragments each, the others unchanged, and whose reference has the given
+    contig lengths, if any
     """
     rows = [
         f"20\t{start}\t{start + len(unit) * units - 1}\t{unit}\t{units}\t0\t0\t0\t{slips}\t{100 - slips}\t0\t0\t0\t0\t0\t"
         "0\tNaN\t0\tNaN\n"
         for start, unit, units, slips in strs
     ]
-    return "#<METADATA>SAMPLE=NA12878\n" + HEADER + "".join(rows)
+    metadata = "#<METADATA>SAMPLE=NA12878\n"
+    if contig_lengths is not None:
+        metadata += f"#<METADATA>CONTIG_LENGTHS={contig_lengths}\n"
+    return metadata + HEADER + "".join(rows)
 
 
 # easy regions of a contig 20 of 64444167 bases: its first million bases
@@ -129,28 +133,27 @@ def test_without_easy_str_regions_strs_have_the_bulk_slip_rates_of_their_cell(tm
 
 
 @pytest.mark.parametrize(
-    "regions, strs, message",
+    "regions, contig_lengths, message",
     [
         # chr20 rather than 20
-        (EASY_REGIONS.replace("20\t", "chr20\t"), TIERED_STRS, "share no contig"),
-        # a contig 20 too short for the STRs
-        ("#contig\t20\t1500000\n20\t0\t1000000\n", TIERED_STRS, "goes past the end of its contig"),
-        # dinucleotide STRs of 30 bases, which are hard in the regions' reference, inside the regions
-        (
-            EASY_REGIONS,
-            [(1000 * n + 1, "AC", 15, 1) for n in range(learn_slippage_model.MIN_LONG_STRS)],
-            "longer than 24",
-        ),
+        (EASY_REGIONS.replace("20\t", "chr20\t"), "20:64444167", "shares no contig"),
+        # a contig 20 of another length
+        ("#contig\t20\t1500000\n20\t0\t1000000\n", "20:64444167", "has length 64444167 in the slippage counts table"),
     ],
 )
-def test_easy_str_regions_of_another_reference_are_an_error(tmp_path, regions, strs, message):
+def test_easy_str_regions_of_another_reference_are_an_error(tmp_path, regions, contig_lengths, message):
     with pytest.raises(ValueError, match=message):
-        learn_from(tmp_path, strs, regions)
+        learn(tmp_path, table=table_of(TIERED_STRS, contig_lengths), easy_str_regions=regions)
 
 
-def test_few_long_strs_inside_the_regions_are_fine(tmp_path):
-    long_strs = [(1000 * n + 1, "AC", 15, 1) for n in range(learn_slippage_model.MIN_LONG_STRS - 1)]
-    assert learn_from(tmp_path, TIERED_STRS + long_strs, EASY_REGIONS).easy_str_regions is not None
+def test_a_table_that_doesnt_name_its_reference_gives_a_warning(tmp_path, capsys):
+    # as tables of GATK CollectSTRSlippageCounts don't
+    warning = "WARNING: the slippage counts table doesn't name the contigs of its reference"
+    learn_from(tmp_path, TIERED_STRS, EASY_REGIONS)
+    assert warning not in capsys.readouterr().out
+    model = learn(tmp_path, table=table_of(TIERED_STRS, contig_lengths=None), easy_str_regions=EASY_REGIONS)
+    assert warning in capsys.readouterr().out
+    assert model.easy_str_regions is not None
 
 
 def test_arguments():
