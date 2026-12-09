@@ -254,6 +254,13 @@ const SW_PAD_LENGTH: usize = 10;
 /// assumed to be anchored to each other, and with indels left-aligned.
 /// Deletions at either end are kept, so that the CIGAR spans the whole reference.  `None` if Smith-Waterman finds no
 /// alignment of the padded sequences from their starts without soft clips.
+///
+/// Smith-Waterman aligns only the window between the prefix and the suffix that the haplotypes share, which is much
+/// cheaper than aligning the whole haplotypes.  The shared bases are matches, and indels then move as far left as they
+/// go across the whole haplotypes.  This gave the CIGARs of aligning the whole haplotypes for every haplotype of the
+/// samples it was checked on, though nothing guarantees that Smith-Waterman breaks ties between equally good alignments
+/// the same way in the window.  A short window anchors its ends less strongly than the whole haplotypes do, so if
+/// Smith-Waterman doesn't align the window from end to end, the whole haplotypes are aligned instead.
 pub fn calculate_cigar(
     reference: &[u8],
     alternate: &[u8],
@@ -267,6 +274,79 @@ pub fn calculate_cigar(
         return Some(Cigar(vec![CigarElement::new(CigarOp::M, reference.len())]));
     }
 
+    let mut prefix = reference.iter().zip(alternate).take_while(|(r, a)| r == a).count();
+    let max_suffix = reference.len().min(alternate.len()) - prefix;
+    let mut suffix =
+        reference.iter().rev().zip(alternate.iter().rev()).take(max_suffix).take_while(|(r, a)| r == a).count();
+    if prefix + suffix == alternate.len() {
+        // a shared base in the window, which Smith-Waterman needs some of the alternate in
+        if prefix > 0 {
+            prefix -= 1;
+        } else {
+            suffix -= 1;
+        }
+    }
+    if prefix == 0 && suffix == 0 {
+        return calculate_whole_cigar(reference, alternate, parameters, overhang);
+    }
+
+    let (reference_end, alternate_end) = (reference.len() - suffix, alternate.len() - suffix);
+    let reference_window = &reference[prefix..reference_end];
+    let Some(window) =
+        align_padded(reference_window, &alternate[prefix..alternate_end], parameters, overhang).filter(|window| {
+            window.leading_deletion_bases_removed
+                + window.cigar.reference_length()
+                + window.trailing_deletion_bases_removed
+                == reference_window.len()
+        })
+    else {
+        return calculate_whole_cigar(reference, alternate, parameters, overhang);
+    };
+    let mut builder = CigarBuilder::new(false);
+    builder.add(CigarOp::M, prefix);
+    // deletions at the start of the window are at the start of the alignment only if there are no matches before
+    let leading_deletions = if prefix == 0 {
+        window.leading_deletion_bases_removed
+    } else {
+        builder.add(CigarOp::D, window.leading_deletion_bases_removed);
+        0
+    };
+    builder.add_all(window.cigar.elements());
+    if suffix > 0 {
+        builder.add(CigarOp::D, window.trailing_deletion_bases_removed).add(CigarOp::M, suffix);
+    }
+    let mut non_standard = builder.make();
+    if suffix == 0 && window.trailing_deletion_bases_removed > 0 {
+        non_standard.0.push(CigarElement::new(CigarOp::D, window.trailing_deletion_bases_removed));
+    }
+    Some(left_align_keeping_end_deletions(&non_standard, reference, alternate, leading_deletions))
+}
+
+/// [`calculate_cigar`] by aligning the whole haplotypes
+fn calculate_whole_cigar(
+    reference: &[u8],
+    alternate: &[u8],
+    parameters: &SwParameters,
+    overhang: OverhangStrategy,
+) -> Option<Cigar> {
+    let whole = align_padded(reference, alternate, parameters, overhang)?;
+    // keep trailing deletions so that they are left-aligned with the rest
+    let mut non_standard = whole.cigar;
+    if whole.trailing_deletion_bases_removed > 0 {
+        non_standard.0.push(CigarElement::new(CigarOp::D, whole.trailing_deletion_bases_removed));
+    }
+    Some(left_align_keeping_end_deletions(&non_standard, reference, alternate, whole.leading_deletion_bases_removed))
+}
+
+/// The Smith-Waterman alignment of the sequences, padded with Ns, without the padding and with the deletions at its
+/// ends removed, or `None` if there is no alignment from the starts of the padded sequences without soft clips.  The
+/// reference may be empty, but the alternate may not.
+fn align_padded(
+    reference: &[u8],
+    alternate: &[u8],
+    parameters: &SwParameters,
+    overhang: OverhangStrategy,
+) -> Option<BuiltCigar> {
     let pad = [b'N'; SW_PAD_LENGTH];
     let padded_reference = [&pad[..], reference, &pad[..]].concat();
     let padded_alternate = [&pad[..], alternate, &pad[..]].concat();
@@ -274,20 +354,22 @@ pub fn calculate_cigar(
     if alignment.alignment_offset > 0 || alignment.cigar.contains(CigarOp::S) {
         return None;
     }
+    Some(trim_cigar_by_bases(&alignment.cigar, SW_PAD_LENGTH, padded_alternate.len() - SW_PAD_LENGTH - 1))
+}
 
-    // cut off the padding, keeping trailing deletions so that they are left-aligned with the rest
-    let trimmed = trim_cigar_by_bases(&alignment.cigar, SW_PAD_LENGTH, padded_alternate.len() - SW_PAD_LENGTH - 1);
-    let mut non_standard = trimmed.cigar;
-    if trimmed.trailing_deletion_bases_removed > 0 {
-        non_standard.0.push(CigarElement::new(CigarOp::D, trimmed.trailing_deletion_bases_removed));
-    }
-    let left_aligned = left_align_indels(&non_standard, reference, alternate, trimmed.leading_deletion_bases_removed);
-
-    // restore the deletions at the ends that trimming and left-alignment removed
-    let leading_deletions = trimmed.leading_deletion_bases_removed + left_aligned.leading_deletion_bases_removed;
+/// Left-align the indels of an alignment of an alternate haplotype that starts after `leading_deletions` bases of the
+/// reference haplotype, and restore the deletions at the ends that left-alignment removes and the leading ones
+fn left_align_keeping_end_deletions(
+    non_standard: &Cigar,
+    reference: &[u8],
+    alternate: &[u8],
+    leading_deletions: usize,
+) -> Cigar {
+    let left_aligned = left_align_indels(non_standard, reference, alternate, leading_deletions);
+    let leading_deletions = leading_deletions + left_aligned.leading_deletion_bases_removed;
     let trailing_deletions = left_aligned.trailing_deletion_bases_removed;
     if leading_deletions == 0 && trailing_deletions == 0 {
-        return Some(left_aligned.cigar);
+        return left_aligned.cigar;
     }
     let mut elements = Vec::with_capacity(left_aligned.cigar.elements().len() + 2);
     if leading_deletions > 0 {
@@ -297,7 +379,7 @@ pub fn calculate_cigar(
     if trailing_deletions > 0 {
         elements.push(CigarElement::new(CigarOp::D, trailing_deletions));
     }
-    Some(Cigar(elements))
+    Cigar(elements)
 }
 
 /// The offset in the reference haplotype of a read's first aligned base, given its offset in an alt haplotype that
@@ -487,6 +569,44 @@ mod tests {
                 OverhangStrategy::Indel,
             );
             assert_eq!(cigar.map(|cigar| cigar.to_string()), Some(expected.to_string()), "{reference} vs {alternate}");
+        }
+    }
+
+    #[test]
+    fn aligning_the_window_between_shared_bases_is_aligning_the_whole_haplotypes() {
+        // references of short tandem repeats and random bases, and alternates with substitutions, deletions, insertions
+        // and tandem duplications
+        let mut rng = fastrand::Rng::with_seed(14);
+        let random_bases = |rng: &mut fastrand::Rng, length: usize| -> Vec<u8> {
+            (0..length).map(|_| b"ACGT"[rng.usize(..4)]).collect()
+        };
+        for _ in 0..500 {
+            let mut reference = Vec::new();
+            while reference.len() < 120 {
+                let unit_length = rng.usize(1..=4);
+                let unit = random_bases(&mut rng, unit_length);
+                let copies = if rng.bool() { rng.usize(2..=8) } else { 1 };
+                (0..copies).for_each(|_| reference.extend_from_slice(&unit));
+                let spacer_length = rng.usize(0..=10);
+                reference.extend(random_bases(&mut rng, spacer_length));
+            }
+            let mut alternate = reference.clone();
+            for _ in 0..rng.usize(1..=3) {
+                let at = rng.usize(..alternate.len());
+                let length = rng.usize(1..=(alternate.len() - at).min(40));
+                match rng.usize(..4) {
+                    0 => alternate[at] = b"ACGT".iter().copied().find(|&base| base != alternate[at]).unwrap(),
+                    1 => drop(alternate.drain(at..at + length)),
+                    2 => drop(alternate.splice(at..at, random_bases(&mut rng, length))),
+                    _ => drop(alternate.splice(at..at, alternate[at..at + length].to_vec())),
+                }
+            }
+            for overhang in [OverhangStrategy::SoftClip, OverhangStrategy::Indel] {
+                let window = calculate_cigar(&reference, &alternate, &NEW_SW_PARAMETERS, overhang);
+                let whole = calculate_whole_cigar(&reference, &alternate, &NEW_SW_PARAMETERS, overhang);
+                let (reference, alternate) = (String::from_utf8_lossy(&reference), String::from_utf8_lossy(&alternate));
+                assert_eq!(window, whole, "{overhang:?}: {reference} vs {alternate}");
+            }
         }
     }
 
