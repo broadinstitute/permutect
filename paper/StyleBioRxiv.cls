@@ -49,7 +49,6 @@
 \RequirePackage{lmodern}
 \RequirePackage{siunitx}
 \RequirePackage{textgreek}
-\RequirePackage{cleveref}
 \RequirePackage{gensymb}
 \RequirePackage{textcomp}
 \RequirePackage[version=4]{mhchem}
@@ -307,7 +306,6 @@
 \RequirePackage{chapterbib}
 \RequirePackage[sectionbib,numbers,sort&compress,merge,round]{natbib}
 \setlength{\bibsep}{0.0pt}
-\bibliographystyle{zHenriquesLab-StyleBib}
 \renewcommand{\bibsection}{} % Remove header
 \renewcommand\bibfont{\normalfont\sffamily\fontsize{6}{8}\selectfont} % set font to be sans serif
 

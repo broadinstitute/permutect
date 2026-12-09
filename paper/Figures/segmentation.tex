@@ -1,0 +1,71 @@
+% segment_pileups (Supplement, "Auxiliary tools"): (a) a simulated chromosome of common-SNP pileups, segmented by
+% permutect's own segment() (data: segmentation-sites.dat and the segments below, from
+% ~/claude/permutect-paper/segmentation_figure.py); (b) the model: the hidden MAF chain, emissions, EM and Viterbi, and
+% the alternation with the contamination estimate.  pgfplots and TikZ, \input from Permutect.tex; full text width.
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+    box/.style={draw=black!70, line width=0.4pt, rounded corners=1.5pt, fill=black!4, align=center, inner sep=3pt},
+    state/.style={circle, draw=black!70, line width=0.4pt, fill=segc!15, minimum size=0.62cm, inner sep=0pt},
+    obs/.style={draw=black!55, line width=0.4pt, fill=white, minimum size=0.42cm, inner sep=0pt},
+    flow/.style={-{Stealth[length=1.3mm]}, line width=0.4pt, black!70}]
+  \definecolor{segc}{HTML}{2A78D6}
+
+  % ---------------------------------------------------------------- (a) a simulated chromosome, segmented
+  \begin{axis}[name=a, scale only axis, width=15.6cm, height=3.0cm, xmin=0, xmax=120, ymin=-0.02, ymax=1.02,
+               axis lines=left, axis line style={black!60}, tick label style={font=\scriptsize},
+               label style={font=\sffamily\scriptsize}, xlabel={position (Mb)}, ylabel={alt fraction},
+               ytick={0, 0.25, 0.5, 0.75, 1}, xtick={0, 20, 40, 60, 80, 100, 120}, clip=false,
+               title={(a) a simulated chromosome of common SNPs, segmented by \texttt{segment\_pileups}},
+               title style={font=\sffamily\scriptsize, inner sep=1pt, yshift=10pt}]
+    \addplot[only marks, mark=*, mark size=0.45pt, black!40] table[x=mb, y=fraction] {Figures/segmentation-sites.dat};
+    % the inferred segments: MAF f and 1 - f (start Mb / end Mb / f)
+    \foreach \start/\finish/\maf/\label in {0.01/34.76/0.500/{$f = 0.50$}, 35.35/61.62/0.330/{$0.33$},
+                                            61.82/85.04/0.500/{$0.50$}, 85.13/119.97/0.095/{$0.095$}} {
+      \edef\segmentlines{
+        \noexpand\draw[segc, line width=1.1pt] (axis cs:\start, \maf) -- (axis cs:\finish, \maf);
+        \noexpand\draw[segc, line width=1.1pt] (axis cs:\start, {1 - \maf}) -- (axis cs:\finish, {1 - \maf});
+        \noexpand\node[segc!80!black, anchor=south, inner sep=1pt] at (axis cs:{(\start + \finish) / 2}, 1.02)
+          {\noexpand\strut\label};}
+      \segmentlines
+    }
+  \end{axis}
+
+  % ---------------------------------------------------------------- (b) the model
+  % shifted left under (a)'s y-axis label, so that (b) fits the text width
+  \begin{scope}[shift={($(a.south west) + (-0.9, -1.6)$)}]
+    \node[anchor=west, inner sep=1pt] at (-0.1, 0.35) {(b) the model};
+    % input
+    \node[box, anchor=north west, text width=2.6cm] (input) at (0, 0)
+      {common-SNP pileups:\\alt count $a_n$,\\depth $d_n$,\\population AF $q_n$};
+    % the hidden chain
+    \node[state] (s1) at (4.3, -0.7) {$f_{n-1}$};
+    \node[state] (s2) at (7.3, -0.7) {$f_n$};
+    \node[state] (s3) at (10.0, -0.7) {$f_{n+1}$};
+    \node at (3.4, -0.7) {$\cdots$};
+    \node at (10.85, -0.7) {$\cdots$};
+    \draw[flow] (input.east |- 0, -0.7) -- (3.15, -0.7);
+    \draw[flow] (s1) -- node[above, align=center, inner sep=1.5pt] {stay, or redraw\\from $\pi$ with prob.\\$1 - e^{-\lambda \Delta_n}$} (s2);
+    \draw[flow] (s2) -- (s3);
+    \node[anchor=south, inner sep=1pt, black!60, align=center] at (10.0, -0.36) {hidden MAF $f_n$, on a\\grid from 0 to 1/2};
+    \foreach \s/\i in {s1/{n-1}, s2/n, s3/{n+1}} {
+      \node[obs] (o\s) at ($(\s) + (0, -1.05)$) {$a_{\i}$};
+      \draw[flow] (\s) -- (o\s);
+    }
+    \node[anchor=north, align=center, text width=7.5cm, inner sep=1pt] at (7.15, -2.15)
+      {genotype hom ref, het, or hom alt (Hardy--Weinberg in $q_n$):\\alt fraction 0, $f$ or $1-f$, or 1; then contamination $c$,\\
+       reference bias, and sequencing error; beta-binomial alt count};
+    % fitting and segments
+    \node[box, anchor=north west, text width=2.75cm] (em) at (11.3, 0)
+      {EM: forward--backward;\\update $\pi$ (a sparse prior\\prunes MAFs), $\lambda$, and\\the emission parameters;\\Viterbi $\to$ segments};
+    \draw[flow] (11.1, -0.7) -- (em.west |- 0, -0.7);
+    \node[box, anchor=north west, text width=2.66cm] (contam) at (14.5, 0)
+      {contamination $c$, by\\CalculateContamination's\\method on the segments};
+    \draw[flow] (em.east |- 0, -0.7) -- (contam.west |- 0, -0.7);
+    % alternate: segment, estimate the contamination, segment again with it
+    \draw[flow, rounded corners=3pt] ([xshift=0.6cm]contam.south) -- ([xshift=0.6cm]contam.south |- 0, -3.35)
+      -- node[below, inner sep=1.5pt] {re-segment with the new $c$ (twice by default), from the previous parameters}
+      (7.15, -3.35) -- (7.15, -3.0);
+    % the result
+    \draw[flow] ([xshift=-0.6cm]contam.south) -- ([xshift=-0.6cm]contam.south |- 0, -2.2)
+      node[anchor=north east, align=right, inner sep=1.5pt, xshift=0.25cm] {segments, $c$\\$\to$ \texttt{filter\_variants}};
+  \end{scope}
+\end{tikzpicture}

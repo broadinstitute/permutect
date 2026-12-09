@@ -1,0 +1,74 @@
+% One symmetric gated MLP block (Methods, "Artifact Model: set layers"), drawn from its equations: per read, a layer
+% norm and projections give u and v (v through a second layer norm); the mean fields of the v's make the gates
+% g = 1 + alpha v + beta vbar (+ gamma vbar_x for alt reads only), which multiply u, and a projection is added to the
+% read residually.  The plates stand for every ref read x_i and every alt read y_i.  TikZ, \input from Permutect.tex;
+% one column wide.
+\begin{tikzpicture}[x=1cm, y=1cm, font=\sffamily\scriptsize,
+    vec/.style={draw=black!55, line width=0.3pt, rounded corners=1pt, minimum width=0.85cm, minimum height=0.36cm,
+                inner sep=1pt},
+    net/.style={draw=black!70, line width=0.4pt, rounded corners=1.5pt, fill=black!4, align=center, inner sep=2pt,
+                minimum height=0.36cm},
+    op/.style={circle, draw=black!70, line width=0.4pt, fill=white, inner sep=0pt, minimum size=0.36cm},
+    mean/.style={circle, draw=black!70, line width=0.4pt, inner sep=0.5pt, minimum size=0.62cm},
+    flow/.style={-{Stealth[length=1.3mm]}, line width=0.4pt, black!70},
+    weight/.style={inner sep=1pt},
+    plate/.style={draw=black!35, line width=0.4pt, rounded corners=3pt}]
+  \definecolor{refc}{HTML}{2A78D6}
+  \definecolor{altc}{HTML}{EB6834}
+
+  % ---------------------------------------------------------------- plates: one copy per read, stacked
+  \foreach \x/\c in {0.05/refc, 5.05/altc} {
+    \foreach \d in {0.12, 0.06} \draw[plate, fill=white] (\x + \d, 0.4 - \d) rectangle (\x + 3.3 + \d, -7.45 - \d);
+    \draw[plate, fill=\c!5] (\x, 0.4) rectangle (\x + 3.3, -7.45);
+  }
+  \node[anchor=south] at (1.7, 0.42) {every ref read $\mathbf{x}_i$};
+  \node[anchor=south] at (6.7, 0.42) {every alt read $\mathbf{y}_i$};
+
+  % ---------------------------------------------------------------- one read's path; the alt side mirrors the ref side,
+  % with v on the inner side (toward the mean fields) and u on the outer side
+  \foreach \s/\c/\inp/\outp/\lin/\linout/\cx/\vx/\ux/\rx in
+      {x/refc/{\mathbf{x}_i}/{\mathbf{x}'_i}/{1,2}/5/1.7/2.65/0.75/0.17,
+       y/altc/{\mathbf{y}_i}/{\mathbf{y}'_i}/{3,4}/6/6.7/5.75/7.65/8.23} {
+    \node[vec, fill=\c!25] (in\s) at (\cx, 0) {$\inp$};
+    \node[net] (pre\s) at (\cx, -0.85) {LN, Lin$_{\lin}$, $\psi$};
+    \node[net] (ln\s) at (\vx, -1.7) {LN$'$};
+    \node[vec, fill=\c!25] (v\s) at (\vx, -2.45) {$\mathbf{v}_{\s,i}$};
+    \node[vec, fill=\c!25] (u\s) at (\ux, -2.45) {$\mathbf{u}_{\s,i}$};
+    \node[vec, fill=\c!12, minimum width=0.7cm] (g\s) at (\vx, -3.85) {$\mathbf{g}_{\s,i}$};
+    \node[op] (mul\s) at (\ux, -4.75) {$\odot$};
+    \node[net] (lin\s) at (\ux, -5.6) {Lin$_{\linout}$};
+    \node[op] (add\s) at (\ux, -6.4) {$+$};
+    \node[vec, fill=\c!70] (out\s) at (\ux, -7.1) {$\outp$};
+    \draw[flow] (in\s) -- (pre\s);
+    \draw[flow] (pre\s.south -| ln\s) -- (ln\s);
+    \draw[flow] (ln\s) -- (v\s);
+    \draw[flow] (pre\s.south -| u\s) -- (u\s);
+    \draw[flow] (v\s) -- node[weight, \ifx\s x left\else right\fi] {$\alpha_\s$} (g\s);
+    \draw[flow] (u\s) -- (mul\s);
+    \draw[flow] (g\s) |- (mul\s);
+    \draw[flow] (mul\s) -- (lin\s);
+    \draw[flow] (lin\s) -- (add\s);
+    \draw[flow] (add\s) -- (out\s);
+    % the residual connection
+    \draw[flow] (in\s) -| (\rx, -6.4) -- (add\s);
+  }
+  % the gates' constant 1
+  \node[anchor=east, inner sep=1pt] at (gx.west) {$1\,+$};
+  \node[anchor=west, inner sep=1pt] at (gy.east) {$+\,1$};
+
+  % ---------------------------------------------------------------- mean fields over the reads, between the plates
+  \node[mean, fill=refc!45] (vbarx) at (3.88, -3.0) {$\bar{\mathbf{v}}_x$};
+  \node[mean, fill=altc!45] (vbary) at (4.68, -3.0) {$\bar{\mathbf{v}}_y$};
+  % (the bar is the average over the reads; the caption says so)
+  \draw[flow] (vx.east) to[out=0, in=150] (vbarx);
+  \draw[flow] (vy.west) to[out=180, in=30] (vbary);
+  % the ref mean field's learned pseudo-read, for variants with few or no ref reads
+  \node[inner sep=1pt] (rho) at (3.88, -1.75) {$w\boldsymbol{\rho}$};
+  \draw[flow] (rho) -- (vbarx);
+  \draw[flow] (vbarx) to[out=-110, in=0] node[weight, pos=0.5, below right=-1pt] {$\beta_x$} (gx.east);
+  \draw[flow] (vbary) to[out=-70, in=180] node[weight, pos=0.3, right=1pt] {$\beta_y$}
+    ([yshift=0.07cm]gy.west);
+  % the only cross-talk: the ref mean field gates the alt reads
+  \draw[flow, refc!80!black] (vbarx) to[out=-60, in=180] node[weight, pos=0.5, below=1pt] {$\gamma$}
+    ([yshift=-0.09cm]gy.west);
+\end{tikzpicture}

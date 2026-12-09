@@ -1,0 +1,68 @@
+% How the posterior model combines its ingredients (Methods, "Posterior Model"): for each call, the log prior, the
+% tumor's and the normal's count likelihoods, and for artifacts the artifact model's logit add up; normalizing over the
+% calls gives the posterior probabilities.  Shaded terms are learned for each sample by EM.  TikZ, \input from
+% Permutect.tex; full text width (figure*).
+\begin{tikzpicture}[x=1cm, y=1cm, font=\sffamily\scriptsize,
+    cell/.style={draw=black!30, line width=0.3pt, minimum height=0.56cm, inner sep=1.5pt, align=center},
+    learned/.style={cell, fill=black!9},
+    given/.style={cell, fill=white},
+    head/.style={inner sep=1pt, align=center, font=\sffamily\scriptsize\bfseries},
+    flow/.style={-{Stealth[length=1.3mm]}, line width=0.4pt, black!70}]
+  \definecolor{postc}{HTML}{2A78D6}
+
+  % columns: left edge and width
+  \def\cx{0}      \def\cw{2.05}
+  \def\px{2.1}    \def\pw{2.0}
+  \def\tx{4.15}   \def\tw{4.6}
+  \def\nx{8.8}    \def\nw{3.0}
+  \def\lx{11.85}  \def\lw{1.55}
+  \def\bx{14.05}  \def\bmax{3.3}
+
+  % column heads
+  \node[head, anchor=south] at (\cx + \cw / 2, 0) {call $c$};
+  \node[head, anchor=south] at (\px + \pw / 2, 0) {prior\\$\log P(c)$};
+  \node[head, anchor=south] at (\tx + \tw / 2, 0) {tumor counts\\$+\log P(n_a, n_r \mid c)$};
+  \node[head, anchor=south] at (\nx + \nw / 2, 0) {matched normal\\$+\log P(m_a, m_r \mid c, \ldots)$};
+  \node[head, anchor=south] at (\lx + \lw / 2, 0) {reads\\$+$ artifact logit};
+  \node[head, anchor=south] at (\bx + \bmax / 2, 0) {posterior $P(c \mid \cdot)$, normalized\\over $c$ (an example)};
+
+  % rows: call / prior / learned? / tumor / learned? / normal / learned? / logit / example posterior
+  \foreach \r/\call/\prior/\pl/\tumor/\tl/\normal/\nl/\logit/\post in {
+      0/somatic/{learned}/1/{somatic spectrum: cell fractions,\\[-1pt]local MAF $f$ (segmentation)}/1/{sequencing errors (NALOD)}/0/{}/0.06,
+      1/artifact/{learned}/1/{artifact spectra by variant\\[-1pt]type and depth}/1/{sequencing errors (NALOD)}/0/{$\ell$}/0.86,
+      2/normal artifact/{learned}/1/{tumor fraction a learned\\[-1pt]multiple of the normal's}/1/{normal artifact spectra}/1/{$\ell$}/0.03,
+      3/germline/{$q(2-q)$}/0/{}/0/{}/0/{}/0.02,
+      4/contamination/{$q(2-q)$}/0/{contaminant's reads at the\\[-1pt]contamination fraction (segmentation)}/0/{sequencing errors (NALOD)}/0/{}/0.0,
+      5/sequencing error/{${\approx}\,1$}/0/{TLOD, mixed with\\[-1pt]read-orientation damage}/0/{sequencing errors (NALOD)}/0/{}/0.03,
+      6/slippage/{at STRs only}/0/{slip rates of the STR}/0/{slip rates, shared\\[-1pt]with the tumor}/0/{}/0.0} {
+    \pgfmathsetmacro{\y}{-0.4 - 0.62 * \r}
+    \ifnum\pl=1 \def\ps{learned}\else\def\ps{given}\fi
+    \ifnum\tl=1 \def\ts{learned}\else\def\ts{given}\fi
+    \ifnum\nl=1 \def\ns{learned}\else\def\ns{given}\fi
+    \node[given, anchor=west, minimum width=\cw cm, align=left, font=\sffamily\scriptsize\bfseries] at (\cx, \y) {\call};
+    \node[\ps, minimum width=\pw cm] at (\px + \pw / 2, \y) {\prior};
+    \node[\ts, minimum width=\tw cm] at (\tx + \tw / 2, \y) {\tumor};
+    \node[\ns, minimum width=\nw cm] at (\nx + \nw / 2, \y) {\normal};
+    \node[given, minimum width=\lw cm] at (\lx + \lw / 2, \y) {\logit};
+    \fill[postc!75] (\bx, \y - 0.15) rectangle (\bx + \bmax * \post, \y + 0.15);
+    \draw[black!30, line width=0.3pt] (\bx, \y - 0.26) -- (\bx, \y + 0.26);
+  }
+  % germline: one likelihood, joint over the tumor and the normal, which share the genotype
+  \node[given, minimum width=7.65cm] at (8.0, -2.26)
+    {joint over the tumor and the normal, which share the genotype:\\[-1pt]
+     heterozygous at local MAFs $f$ and $f_N$ (segmentation), or homozygous};
+
+  % notes under the table
+  \node[anchor=north, inner sep=1pt, align=center] at (\lx + \lw / 2, -4.5)
+    {$\ell$: the artifact\\[-1pt]model's logit\\[-1pt](Figure~\ref{fig:artifact}),\\[-1pt]minus a per-sample\\[-1pt]germline-het shift};
+  \node[anchor=north west, inner sep=1pt, align=left] at (\bx, -4.5)
+    {filtered unless $P(\text{somatic})$ clears\\[-1pt]a threshold chosen to maximize\\[-1pt]the expected $F_1$ score};
+
+  % the EM loop: the posteriors of the sample's own candidates refit the learned terms
+  \draw[flow, rounded corners=3pt] (\bx - 0.3, -4.12) -- (\bx - 0.3, -6.1) -- (\px + \pw / 2, -6.1)
+    -- (\px + \pw / 2, -4.45);
+  \draw[flow] (\tx + \tw / 2, -6.1) -- (\tx + \tw / 2, -4.45);
+  \draw[flow] (\nx + \nw / 2, -6.1) -- (\nx + \nw / 2, -4.45);
+  \node[fill=white, inner sep=2pt] at (7.0, -6.1)
+    {EM on the sample's own candidates: the posteriors refit the shaded, learned priors and spectra};
+\end{tikzpicture}

@@ -1,0 +1,102 @@
+% The artifact model as a whole (Methods, "Artifact Model Overview"): inputs, the bottom layers (Figure
+% fig:before_sets), the gated MLP blocks (Figure fig:gated_mlp), then for the alt reads only the per-read reduction and
+% learned rotation and translation into an embedding space where non-artifact reads follow a Gaussian at the origin and
+% each artifact type deviates along its own direction, and the logit.  TikZ, \input from Permutect.tex; one column wide.
+\begin{tikzpicture}[x=1cm, y=1cm, font=\sffamily\scriptsize,
+    bar/.style={draw=black!50, line width=0.25pt, inner sep=0pt},
+    stage/.style={draw=black!70, line width=0.4pt, rounded corners=1.5pt, fill=black!4, align=center, inner sep=2pt},
+    flow/.style={-{Stealth[length=1.3mm]}, line width=0.4pt, black!70},
+    note/.style={black!60, inner sep=1pt}]
+  \definecolor{refc}{HTML}{2A78D6}
+  \definecolor{altc}{HTML}{EB6834}
+  \definecolor{infoc}{HTML}{1BAF7A}
+  \definecolor{hapc}{HTML}{EDA100}
+  \definecolor{artc}{HTML}{8E6BBF}
+
+  % ---------------------------------------------------------------- inputs
+  \foreach \y in {0.15, 0, -0.15} {
+    \draw[bar, fill=refc!22] (0.3, \y - 0.055) rectangle (1.6, \y + 0.055);
+    \draw[bar, fill=altc!22] (2.35, \y - 0.055) rectangle (3.65, \y + 0.055);
+  }
+  \draw[bar, fill=infoc!22] (4.45, -0.055) rectangle (5.75, 0.055);
+  \foreach \row in {0.1, -0.1} \foreach \k in {0, ..., 4}
+    \draw[bar, fill=white] (6.55 + 0.22 * \k, \row - 0.08) rectangle ++(0.22, 0.16);
+  \draw[bar, fill=hapc!35] (6.55 + 0.22 * 2, 0.02) rectangle ++(0.22, 0.16);
+  \draw[bar, fill=hapc!35] (6.55 + 0.22 * 2, -0.18) rectangle ++(0.22, 0.16);
+  \node[anchor=south] at (0.95, 0.24) {ref reads $\mathbf{r}_i$};
+  \node[anchor=south] at (3.0, 0.24) {alt reads $\mathbf{a}_i$};
+  \node[anchor=south] at (5.1, 0.24) {info $\mathbf{e}$};
+  \node[anchor=south] at (7.1, 0.24) {haplotypes $\mathbf{h}$};
+  \foreach \x in {0.95, 3.0, 5.1, 7.1} \draw[flow] (\x, -0.3) -- (\x, -0.72);
+
+  % ---------------------------------------------------------------- bottom layers
+  \node[stage, minimum width=8.1cm, minimum height=0.55cm] at (4.2, -1.02)
+    {embed every read, the info, and the haplotypes;\\[-1pt]
+     append the info and haplotype embeddings to every read (Figure~\ref{fig:before_sets})};
+  \draw[flow] (1.8, -1.32) -- (1.8, -1.62);
+  \draw[flow] (5.8, -1.32) -- (5.8, -1.62);
+  \foreach \y in {-1.75, -1.9, -2.05} {
+    \draw[bar, fill=refc!75] (1.0, \y - 0.055) rectangle (1.9, \y + 0.055);
+    \draw[bar, fill=altc!75] (5.0, \y - 0.055) rectangle (5.9, \y + 0.055);
+    \foreach \x in {1.9, 5.9} {
+      \draw[bar, fill=infoc!75] (\x, \y - 0.055) rectangle (\x + 0.4, \y + 0.055);
+      \draw[bar, fill=hapc!75] (\x + 0.4, \y - 0.055) rectangle (\x + 0.7, \y + 0.055);
+    }
+  }
+  \node[anchor=east] at (0.95, -1.9) {$\{\mathbf{r}_i^{(2)}\}$};
+  \node[anchor=west] at (6.65, -1.9) {$\{\mathbf{a}_i^{(2)}\}$};
+
+  % ---------------------------------------------------------------- gated MLP blocks
+  \draw[flow] (1.8, -2.15) -- (1.8, -2.45);
+  \draw[flow] (5.8, -2.15) -- (5.8, -2.45);
+  \node[stage, minimum width=8.1cm, minimum height=0.55cm] at (4.2, -2.75)
+    {symmetric gated MLP blocks: every read attends to the mean fields\\[-1pt]
+     of the ref and alt reads (Figure~\ref{fig:gated_mlp})};
+  \draw[flow] (1.8, -3.05) -- (1.8, -3.35);
+  \draw[flow] (5.8, -3.05) -- (5.8, -3.35);
+  \foreach \y in {-3.48, -3.63, -3.78} {
+    \draw[bar, fill=refc!75, opacity=0.35] (1.0, \y - 0.055) rectangle (2.6, \y + 0.055);
+    \draw[bar, fill=altc!75] (5.0, \y - 0.055) rectangle (6.6, \y + 0.055);
+  }
+  \node[anchor=east] at (0.95, -3.63) {$\{\mathbf{r}'_i\}$};
+  \node[anchor=west] at (6.65, -3.63) {$\{\mathbf{a}'_i\}$};
+  \node[note, anchor=north] at (1.8, -3.86) {not used further};
+
+  % ---------------------------------------------------------------- alt reads: reduction and rotation
+  \draw[flow] (5.8, -3.88) -- (5.8, -4.18);
+  \node[stage, minimum width=4.1cm, minimum height=0.5cm] (reduce) at (5.8, -4.45)
+    {each alt read: MLP, then a learned\\[-1pt]rotation and translation};
+
+  % ---------------------------------------------------------------- the embedding space of alt reads
+  \draw[black!35, line width=0.4pt, rounded corners=3pt] (0.15, -5.0) rectangle (8.25, -8.55);
+  \draw[flow] (reduce.south) -- (5.8, -5.0);
+  \node[note, anchor=north west] at (0.2, -5.03) {embedding space of the alt reads $\mathbf{a}_i$};
+  \coordinate (O) at (2.75, -6.85);
+  \draw[black!20, line width=0.3pt] (0.45, -6.85) -- (5.05, -6.85);
+  \draw[black!20, line width=0.3pt] (2.75, -5.35) -- (2.75, -8.4);
+  % non-artifact reads: a Gaussian at the origin, axis-aligned (diagonal covariance)
+  \draw[black!55, fill=black!12, line width=0.4pt] (O) ellipse [x radius=0.62, y radius=0.4];
+  % artifact types: a direction each, along which their reads deviate (EMG), isotropic across it
+  \foreach \angle in {28, 152, 248} {
+    \draw[artc!80, line width=0.4pt, densely dashed, -{Stealth[length=1.2mm]}] (O) -- ++(\angle:1.65);
+    \draw[artc!75, fill=artc!18, line width=0.4pt, rotate around={\angle:(O)}] ($(O) + (1.05, 0)$)
+      ellipse [x radius=0.45, y radius=0.17];
+  }
+  \node[artc!80!black, anchor=west, inner sep=1pt] at ($(O) + (28:1.65)$) {$\hat{\mathbf{v}}_k$};
+  % the alt reads of one variant, near an artifact type's direction
+  \foreach \d/\off in {0.78/0.05, 0.93/-0.07, 1.06/0.08, 1.2/-0.02, 1.34/0.06}
+    \fill[altc, draw=white, line width=0.3pt] ($(O) + (28:\d) + (118:\off)$) circle (0.055);
+  % legend
+  \draw[black!55, fill=black!12, line width=0.4pt] (5.45, -5.75) ellipse [x radius=0.16, y radius=0.1];
+  \node[anchor=west, align=left] at (5.65, -5.75) {non-artifact reads:\\[-1pt]$N(\mathbf{0}, \boldsymbol{\Sigma})$};
+  \draw[artc!75, fill=artc!18, line width=0.4pt] (5.45, -6.55) ellipse [x radius=0.16, y radius=0.07];
+  \node[anchor=west, align=left] at (5.65, -6.55) {artifact type $k$:\\[-1pt]EMG along $\hat{\mathbf{v}}_k$};
+  \foreach \x in {5.36, 5.48, 5.6} \fill[altc] (\x - 0.06, -7.35) circle (0.05);
+  \node[anchor=west, align=left] at (5.65, -7.35) {alt reads of\\[-1pt]one variant};
+
+  % ---------------------------------------------------------------- the logit
+  \draw[flow] (4.2, -8.55) -- (4.2, -8.85);
+  \node[stage, minimum width=8.1cm, minimum height=0.5cm] at (4.2, -9.12)
+    {logit $\ell$: the log-likelihood ratio of artifact to non-artifact over the alt reads\\[-1pt]
+     (Equation~\ref{eq:artifact_logit}), output as $20\tanh(\ell/20)$};
+\end{tikzpicture}

@@ -2,6 +2,13 @@
 \usepackage{blindtext}
 \usepackage{epigraph} 
 \usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, decorations.pathreplacing, calc}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+% versions and figure captions from the caller-comparison report, replaced with its figures in Figures/report/ each
+% time the report is regenerated for a Permutect release (by paper_figures.py in the report's folder)
+\input{Figures/report/report-values}
 \setlength{\parindent}{15pt}
 
 % Put this in your preamble
@@ -42,7 +49,7 @@
 %TC:break Abstract
 %the command above serves to have a word count for the abstract
 \begin{abstract}
-We present Permutect (Permutation-Invariant Mutect), the successor to Mutect2.  Permutect combines a novel machine learning model of technical error with a probabilistic model of sample-specific biology, Permutect is able to genotype somatic and germline variants despite being trained using only germline data.  By encoding permutation symmetry within a set of reads into its architecture, Permutect can obtain accurate results with very few parameters.
+We present Permutect (Permutation-Invariant Mutect), the successor to Mutect2.  By combining a novel machine learning model of technical error with a probabilistic model of sample-specific biology, Permutect is able to genotype somatic and germline variants despite never seeing a somatic variant in training.  By encoding permutation symmetry within a set of reads into its architecture, Permutect can obtain accurate results with very few parameters.
 
 Compared to other leading somatic variant calling tools, Permutect has a better balance of sensitivity and precision ($F_1$ score), more consistent performance between tumor-only and tumor-normal settings, low computational requirements, and requires extremely little data for training new models.
 \end {abstract}
@@ -75,31 +82,33 @@ In effect, Permutect decomposes variant calling into several questions\footnote{
     \item Do the reads support a germline mutation?
     \item Are the mutant allele reads a technical or informatic artifact (DNA damage in the laboratory, mapping errors etc)?
 \end{enumerate}
-Of these, the first two questions are exercises in probability and do not require a machine learning model with many parameters.  The third question demands identifying patterns of error that are \textit{not} modeled well by base qualities and an assumption of independent reads.  It is difficult and well-suited to deep learning.  However, it has nothing at all to do with identifying somatic variants!  Instead of the two classes somatic and non-somatic, we train this deep learning model with data that either artifact or non-artifact.  In practice we simply use germline variants as our non-artifact training data.
+Of these, the first two questions are exercises in probability and do not require a machine learning model with many parameters.  The third question demands identifying patterns of error that are \textit{not} modeled well by base qualities and an assumption of independent reads.  It is difficult and well-suited to deep learning.  However, it has nothing at all to do with identifying somatic variants!  Instead of the two classes somatic and non-somatic, we train this deep learning model with data that are either artifacts or non-artifacts.  In practice we simply use germline variants as our non-artifact training data.
 
-An attentive reader should object twice to this choice.  First, germline variants are not the same as somatic variants.  For example, certain substitutions are much more likely in some cancer types and some loci in the genome are hotspots for somatic mutation [TODO: cite COSMIC and maybe a CHIP paper].  This would be a compelling objection for a monolithic end-to-end approach, but in Permutect the prior probabilities of different somatic variants are the responsibility of the posterior model, not the artifact model.  As a concrete example, suppose we have an A->T mutation within the context CGGCAGGCC.  How likely an A->T mutation is to occur here is the purview of a few-parameter probabilistic model that Permutect fits anew for each sample.  The artifact model is only concerned with the question: did a set of reads exhibiting the pattern CGGCTGGCC come from DNA with that same pattern, or did they arise from technical error and a DNA fragment with the CGGCAGGCC allele?
+An attentive reader should object twice to this choice.  First, germline variants are not the same as somatic variants.  For example, certain substitutions are much more likely in some cancer types and some loci in the genome are hotspots for somatic mutation\cite{cosmic,chip-jaiswal,chip-genovese}.  This would be a compelling objection for a monolithic end-to-end approach, but in Permutect the prior probabilities of different somatic variants are the responsibility of the posterior model, not the artifact model.  As a concrete example, suppose we have an A->T mutation within the context CGGCAGGCC.  How likely an A->T mutation is to occur here is the purview of a few-parameter probabilistic model that Permutect fits anew for each sample.  The artifact model is only concerned with the question: did a set of reads exhibiting the pattern CGGCTGGCC come from DNA with that same pattern, or did they arise from technical error and a DNA fragment with the CGGCAGGCC allele?
 
-The second objection is that germline variants occur with allele fractions that do not in general represent those found in tumors.  To circumvent this, Permutect's artifact model ignores allele fractions by design\footnote{More precisely, it ignores allele fractions except for calibrating its confidence.}.  Like the prior probability of different mutations, the characteristic allele fractions of somatic variants is a sample-specific property that doesn't require very many parameters.  In addition to the fraction-agnostic model architecture we also downsample reads supporting germline variants in order to generate balanced training data where artifacts and non-artifacts occur with a similar range of read counts.  That is, after downsampling artifact and non-artifact data are equally likely to have any given number of supporting reads.
+The second objection is that germline variants occur with allele fractions that do not in general represent those found in tumors.  To circumvent this, Permutect's artifact model is designed to ignore allele fractions\footnote{More precisely, the number of alt reads affects only how much evidence the model has, and thus its confidence.}.  Reads interact only through averages, which do not reveal how many reads there are, and during training an adversarial network tries to predict the alt read count from the model's representation of the alt reads, while gradient reversal trains the model to defeat it.  Like the prior probability of different mutations, the characteristic allele fractions of somatic variants are sample-specific properties that don't require very many parameters.  In addition to the fraction-agnostic model architecture, we modify non-artifact training data to resemble somatic variants.  Prior to local assembly and genotyping, we keep a random set of reads supporting the variant and edit the remainder to match the non-variant allele.  This simulates somatic variation with a range of allele fractions.  Furthermore, we downsample data and balance weights during training so that allele read counts cannot distinguish between artifact and non-artifact data.
 
 \section*{Evaluations}
+We compared Permutect \permutectversion{} with Mutect2\cite{mutect2} (GATK \gatkversion, with FilterMutectCalls and the GATK best-practices resources), Strelka2\cite{strelka2} (\strelkaversion, with candidate indels from Manta\cite{manta} \mantaversion), VarNet\cite{varnet} (\varnetversion), and DeepSomatic\cite{deepsomatic} (\deepsomaticversion, with the model for each sample's sequencing type), in tumor-normal and tumor-only modes, except that Strelka2 has no tumor-only mode.  [TODO: the preceding sentence is AI-generated and needs to be rewritten.]  Each caller's PASS calls were compared with the truth set by GATK Concordance within each pair's calling intervals minus its masks, so that every caller is evaluated against the same truth variants.  Because the truth sets represent multi-nucleotide changes as adjacent SNVs, the multi-nucleotide variants of Permutect and Mutect2 were split into SNVs before evaluation.  Tumor-only runs call the same tumor without its normal.  DeepSomatic was trained on SEQC2's HCC1395 data with chromosome 1 held out, so the main SEQC2 figures omit it and the supplementary figures compare all callers on chromosome 1.
+
 \subsection*{Simulated Tumors}
 Reliable truth data for somatic mutations is extremely rare.  One can generate simulated tumors with software, such as BAMSurgeon\cite{bamsurgeon}, that inserts substitutions and indels into real sequencing data.  The virtues of this approach are first that the set of true mutations is known perfectly as it is specified by the program and secondly that all technical errors in the data are completely real, being the same unmodified errors that were present in the original BAM file.  While it is true that the mutations generated in silico are not real, they \textit{are} realistic, since a base changed in silico is indistinguishable from a base changed by mutation and sequenced correctly.  The only unrealistic aspect is that the types of mutations -- the relative amounts of different substitutions and indel sizes -- do not reflect a real tumor.  Nonetheless, as long as a good variety of mutations are simulated, data generated in this way present basically the same challenges of error detection as real data.
 
-Our simulated data includes the popular DREAM challenge WGS tumor-normal pairs\cite{dream}, as well as our own synthetic data that we generated from Illumina HiseqX and Novaseq whole genomes sequenced at the Broad Institute.  Whereas the DREAM challenge pairs split the reads from a single normal BAM file and add mutations in silico to one of the halves to form a ``tumor" and ``normal", our simulated tumor and normal come from independently-sequenced replicates of the same normal sample, adding a slight layer of extra realism.  To model different tumor purities, we generated synthetic tumors at various somatic mutation allele frequencies.
+Our simulated data includes the popular DREAM challenge WGS tumor-normal pairs\cite{dream}, which were made with BAMSurgeon, as well as our own synthetic data that we generated from Illumina HiSeq X and NovaSeq whole genomes and Twist whole exomes sequenced at the Broad Institute.  Whereas the DREAM challenge pairs split the reads from a single normal BAM file and add mutations in silico to one of the halves to form a ``tumor" and ``normal", our simulated tumor and normal come from independently-sequenced replicates of the same normal sample, adding a slight layer of extra realism.  We made our synthetic tumors with our own spike-in tool, which is part of the Permutect repository, rather than with BAMSurgeon.  It mutates every read of a mutant DNA fragment -- both mates and any duplicates -- on a single haplotype, phased where possible with nearby germline heterozygous SNPs, and realigns reads carrying indels with the original aligner and settings.  Each synthetic tumor has up to 4000 SNVs and 1000 indels of up to 50 bases.  To model different tumor purities, allele fractions within each tumor are drawn log-uniformly between 5\% and 50\%.
 
-% Put this where you want the figure
-\begin{figure}[htbp]
-  \dummyfig{Placeholder: Synthetic BAM results here}
-  \caption{Several sub-figures for allele fractions of 5\%, 10\%, 25\%, and 50\% synthetic (BAMSurgeon) tumor-only and tumor-normal calls.  Separate plots for SNV/indel, WES/WGS.  x-axis is tool, y-axis is sensitivity, precision, $F_1$.}
-  \label{fig:placeholder}
-\end{figure}
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/synthetic.pdf}
+  \caption{\textbf{\reporttitle{synthetic}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on synthetic tumors made by spiking 4,000 SNVs and 1,000 indels at allele fractions from 5\% to 50\% into whole genomes of GIAB samples (HiSeq X: HG001--HG004; NovaSeq: HG001--HG003) and ten Twist exomes of HG001, each paired with another sequencing run of the same individual as its normal.  Boxes span the interquartile range of the pairs, with a line at the median and a point per pair; the y axes differ between panels.  \reportmissing{synthetic} [TODO: AI-generated caption; rewrite.]}
+  \label{fig:synthetic}
+\end{figure*}
 
-% Put this where you want the figure
-\begin{figure}[htbp]
-  \dummyfig{Placeholder: DREAM challenge results here}
-  \caption{Several sub-figures for DREAM challenges 1, 2, 3, and 4 tumor-only and tumor-normal calls.  Separate plots for SNV/indel, WES/WGS.  x-axis is tool, y-axis is sensitivity, precision, $F_1$.}
-  \label{fig:placeholder}
-\end{figure}
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/dream.pdf}
+  \caption{\textbf{\reporttitle{dream}.} Recall, precision, and $F_1$ score per pair of SNV and indel calls, tumor-normal and tumor-only, on the four DREAM challenge in silico tumor--normal pairs (whole genomes; DREAM 1 and 2 have no truth indels).  Caveat: BAMSurgeon, which spiked the somatic variants into these tumors, does not respect mates: at spiked-in indels it often edits only one read of an overlapping read pair, so that one mate carries the indel while the other spans the site as reference.  Real tumors do not show this pattern, which resembles an artifact, so these pairs can penalize callers that use fragment-level evidence.  \reportmissing{dream}}
+  \label{fig:dream}
+\end{figure*}
 
 
 \subsection*{SEQC2 sample}
@@ -109,120 +118,157 @@ The SEQC2 Consortium\cite{seqc2} have meticulously created truth data for a brea
 
 Additionally, the SEQC2 cell line was prepared in FFPE conditions with different digestion times and sequenced.
 
-% Put this where you want the figure
-\begin{figure}[htbp]
-  \dummyfig{Placeholder: SEQC2 results here}
-  \caption{Sensitivity, precision, and $F_1$ scores on the SEQC2 HiSeqX and Novaseq replicates.  Separate plots for SNV/indel, WES/WGS.  x-axis is tool, y-axis is sensitivity, precision, $F_1$.}
-  \label{fig:placeholder}
-\end{figure}
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-wes-wgs.pdf}
+  \caption{\textbf{\reporttitle{seqc2-wes-wgs}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on SEQC2 HCC1395 replicate tumor--normal pairs: whole exomes (HiSeq 4000 and HiSeq 2500) and whole genomes (HiSeq 4000 and NovaSeq 6000).  Boxes span the interquartile range of the pairs, with a line at the median and a point per pair.  DeepSomatic, which was trained on these samples, is compared with the other callers on chromosome 1 in Figure~\ref{fig:seqc2-wes-wgs-chr1}.  \reportmissing{seqc2-wes-wgs}}
+  \label{fig:seqc2-wes-wgs}
+\end{figure*}
 
-% Put this where you want the figure
-\begin{figure}[htbp]
-  \dummyfig{Placeholder: SEQC2 FFPE results here}
-  \caption{Sensitivity, precision, and $F_1$ scores on the SEQC2 FFPE digestion time series.  Separate plots for SNV/indel, WES/WGS. x-axis is tool (with multiple bars for tool for digestion times of 2, 4, 6, and 24 hours), y-axis is sensitivity, precision, $F_1$.}
-  \label{fig:placeholder}
-\end{figure}
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-ffpe-wes.pdf}
+  \caption{\textbf{\reporttitle{seqc2-ffpe-wes}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on SEQC2 HCC1395 FFPE whole exomes, one tumor--normal pair per digestion time (1, 2, 6, and 24 hours), each tumor paired with a normal of the same digestion time.  The 24-hour tumor is paired with another sequencing center's library of the same normal sample, because the matched normal library contains about 7\% tumor DNA, and is evaluated only where that normal has at least 10 reads.  DeepSomatic is compared on chromosome 1 in Figure~\ref{fig:seqc2-ffpe-wes-chr1}.  \reportmissing{seqc2-ffpe-wes}}
+  \label{fig:seqc2-ffpe-wes}
+\end{figure*}
 
-% Put this where you want the figure
-\begin{figure}[htbp]
-  \dummyfig{Placeholder: SEQC2 depth and allele fraction series}
-  \caption{Sensitivity, precision, and $F_1$ scores on the SEQC2 WGS depth series.  Separate plots for SNV/indel and different tumor:normal ratios (1:1, 1:3, 1:9, 1:19). x-axis is tool (with multiple bars for tool for depth of 30x, 50x, 100x, and 300x), y-axis is sensitivity, precision, $F_1$.}
-  \label{fig:placeholder}
-\end{figure}
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-ffpe-wgs.pdf}
+  \caption{\textbf{\reporttitle{seqc2-ffpe-wgs}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on SEQC2 HCC1395 FFPE whole genomes, one tumor--normal pair per digestion time (1, 2, 6, and 24 hours), each tumor paired with its normal.  DeepSomatic is compared on chromosome 1 in Figure~\ref{fig:seqc2-ffpe-wgs-chr1}.  \reportmissing{seqc2-ffpe-wgs}}
+  \label{fig:seqc2-ffpe-wgs}
+\end{figure*}
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-purity.pdf}
+  \caption{\textbf{\reporttitle{seqc2-purity}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on the SEQC2 tumor purity titration: HCC1395 tumor DNA mixed with its matched normal, HCC1395BL, at tumor:normal ratios of 1:0, 3:1, 1:1, 1:4, 1:9, and 1:19 (100\% to 5\% tumor), sequenced to 100x (PCR-free whole genomes), each paired with the pure normal.  The truth set is the full SEQC2 truth set, so dilution lowers every caller's recall.  DeepSomatic is compared on chromosome 1 in Figure~\ref{fig:seqc2-purity-chr1}, and the same titration subsampled to 50x and 30x is in Figures~\ref{fig:seqc2-purity-50x}--\ref{fig:seqc2-purity-30x-chr1}.  \reportmissing{seqc2-purity}}
+  \label{fig:seqc2-purity}
+\end{figure*}
+
+\subsection*{GIAB HG008}
+[TODO: describe the GIAB HG008 evaluation (Figure~\ref{fig:giab-hg008}).]
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/giab-hg008.pdf}
+  \caption{\textbf{\reporttitle{giab-hg008}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on GIAB's HG008 pair: the pancreatic ductal adenocarcinoma cell line HG008-T with normal duodenal tissue of the same individual, sequenced by two centers (BCM and NYGC; PCR-free whole genomes on NovaSeq 6000).  The truth set is NIST's draft somatic benchmark V0.4, which covers clonal variants only, so real subclonal calls count as false positives.  43\% of its evaluated indels add to or remove from a germline indel in a poly-A/T run.  \reportmissing{giab-hg008}}
+  \label{fig:giab-hg008}
+\end{figure*}
+
+\subsection*{SMaHT COLO829}
+[TODO: describe the SMaHT COLO829 evaluations (Figures~\ref{fig:smaht-colo829-aviti} and~\ref{fig:smaht-colo829blt50}).]
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/smaht-colo829-aviti.pdf}
+  \caption{\textbf{\reporttitle{smaht-colo829-aviti}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on SMaHT's COLO829 benchmark: the melanoma cell line COLO829 with the lymphoblastoid cell line COLO829BL of the same individual as its normal, sequenced on Element AVITI (PCR-free whole genomes).  The truth set is SMaHT's for the pure tumor.  \reportmissing{smaht-colo829-aviti}}
+  \label{fig:smaht-colo829-aviti}
+\end{figure*}
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/smaht-colo829blt50.pdf}
+  \caption{\textbf{\reporttitle{smaht-colo829blt50}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on SMaHT's COLO829BLT50, a mixture of one part COLO829 cells to 50 parts COLO829BL (about 2\% tumor), sequenced by five centers on NovaSeq X, each paired with the same COLO829BL normal.  The truth set is SMaHT's for the pure tumor, with real mutations of the mixture's cells that it leaves out masked.  Each panel's y axis runs from 0 to just above its tallest bar.  VarNet and DeepSomatic, and Strelka2 on three of the pairs, were run on chromosome 1 only to save cost; those runs are compared in Figure~\ref{fig:smaht-colo829blt50-chr1}.  \reportmissing{smaht-colo829blt50}}
+  \label{fig:smaht-colo829blt50}
+\end{figure*}
 
 \subsection*{Computational Resources}
-We compared Permutect's RAM requirements and runtime against other tools.
+We compared the cost and the memory of each caller's complete Terra workflow, per pair (Figures~\ref{fig:cost} and~\ref{fig:memory}).
 
-% Put this where you want the figure
-\begin{figure}[htbp]
-  \dummyfig{Placeholder: RAM and CPU}
-  \caption{RAM requirements and CPU/GPU time for different tools' pipeline on WGS samples of different depths.  Two plots -- one RAM, one runtime -- each with multiple lines -- one line per tool.  x-axis is average depth 30x, 50x, 100x, 300x; y-axis is RAM in Gb or runtime in hours.}
-  \label{fig:placeholder}
-\end{figure}
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/cost.pdf}
+  \caption{\textbf{\reporttitle{cost}.} Estimated cost per pair of each caller's whole Terra workflow, tumor-normal and tumor-only, by data set, at Google Cloud list prices for VM time, GPUs, and persistent disks; for Permutect it includes candidate generation by \texttt{propose\_variants}.  Boxes span the interquartile range of the pairs, with a line at the median and a point per pair; hollow points are costs extrapolated from partial runs (DeepSomatic on the purity titrations, and the callers run on chromosome 1 only on SMaHT COLO829BLT50).  Logarithmic scale.  \reportmissing{cost}}
+  \label{fig:cost}
+\end{figure*}
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/memory.pdf}
+  \caption{\textbf{\reporttitle{memory}.} The largest memory requested by any task of each caller's Terra workflow, per pair, tumor-normal and tumor-only, by data set.  Terra does not record the memory that tasks actually use, so this is the memory a run must be given rather than its measured peak; Permutect's tasks size their memory from their inputs.  Hollow points are estimates for whole-genome runs of the callers run on chromosome 1 only.  \reportmissing{memory}}
+  \label{fig:memory}
+\end{figure*}
 
 \section*{Methods}
 \subsection*{Labeling training data} 
-One creates a Permutect dataset by running Mutect2\footnote{This is one good reason not to name it Mutect3.} in a special Permutect dataset mode.  If a germline truth VCF is available, any variant contained in that VCF is considered to be a non-artifact example\footnote{Recall that the Permutect neural network is responsible for classifying artifacts vs non-artifacts, not somatic vs germline variants.} while any Mutect2 call missing from that VCF is considered an artifact.  Otherwise, any variant that is common in the population and is supported by a sufficient fraction of reads is considered a non-artifact\footnote{Because germline variants are plentiful these thresholds can be fairly strict without sacrificing too much training data.} and anything called by Mutect2 (without running any subsequent artifact filtering such as FilterMutectCalls) that is supported by a small fraction of reads and is rare in the population is considered an artifact.  Everything else is considered unlabeled data and is used in semi-supervised learning.
+One creates a Permutect training dataset by running \texttt{propose\_variants}\footnote{\texttt{propose\_variants} is our port of Mutect2 from the GATK, written in Java, to a Rust tool in the Permutect repository.  In addition to greater speed, the Rust version has several algorithmic improvements.} in training dataset mode.  If a germline truth VCF is available, any variant contained in that VCF is considered to be a non-artifact example\footnote{Recall that the Permutect neural network is responsible for classifying artifacts vs non-artifacts, not somatic vs germline variants.} while any call missing from that VCF is considered an artifact if it is supported by fewer than 30\% of reads, and is otherwise unlabeled.  Otherwise, any variant that is common in the population (population allele frequency above 10\%) and is supported by a sufficient fraction of reads (above 35\% in the tumor and, if there is one, the normal) is considered a non-artifact\footnote{Because germline variants are plentiful these thresholds can be fairly strict without sacrificing too much training data.} and anything called (without running any subsequent artifact filtering such as FilterMutectCalls) that is supported by fewer than 20\% of reads and is absent from the germline resource is considered an artifact, as is any call at a site in the panel of normals.  One of each region's germline non-artifacts, chosen at random, is reverted as described in the Introduction and the region is called again; the reverted variant is the non-artifact datum, and the region's other germline variants are not used.  Any remaining call supported by fewer than 30\% of reads is unlabeled data, used in semi-supervised learning, and everything else is discarded.
 
-There are a few important subtleties to this.  First, ``called by Mutect2" means ``called by Mutect2 with sufficient log-odds".  The log-odds emitted by Mutect2 is the log likelihood ratio of a variant versus a sequencing error and is calculated using base qualities with the assumption of independent reads.  A sequencing error in Permutect is not the same thing as a technical artifact!  We define the latter as an error that is \textit{not} described by base qualities and the assumption of independent reads.  That is, a technical artifact depends on some hidden covariate that affects all reads.  For example, if there is a single non-reference read with a base quality of 30, the log-odds from Mutect2 will be roughly 3.  This is a sequencing error because it comes from nothing more nefarious than the possibility of error as described by the base quality.  The base qualities ``did their job", so to speak.  In contrast, 10 incorrect reads with base qualities of 30, amounting to a log-odds of 30 or so are overwhelmingly unlikely to be due to independent errors each within a probability of 1 in 1000.  It is much likelier that there is a common explanation, such as poor mappability, explaining all the reads' errors.  We consider such a case to be an artifact.  We do not need a neural network to learn how to translate from a phred-scaled base quality to an error probability, nor would we want our training data to drown in such trivial examples.  Permutect's neural network artifact model is only concerned with errors that would fool an independent-reads model.
+There are a few important subtleties to this.  First, ``called" means ``called by \texttt{propose\_variants} with sufficient log-odds".  The log-odds it emits is the log likelihood ratio of a variant versus a sequencing error and is calculated using base qualities with the assumption of independent reads.  A sequencing error in Permutect is not the same thing as a technical artifact!  We define the latter as an error that is \textit{not} described by base qualities and the assumption of independent reads.  That is, a technical artifact depends on some hidden covariate that affects all reads.  For example, if there is a single non-reference read with a base quality of 30, the log-odds from \texttt{propose\_variants} will be roughly 3.  This is a sequencing error because it comes from nothing more nefarious than the possibility of error as described by the base quality.  The base qualities ``did their job", so to speak.  In contrast, 10 incorrect reads with base qualities of 30, amounting to a log-odds of 30 or so are overwhelmingly unlikely to be due to independent errors each with a probability of 1 in 1000.  It is much likelier that there is a common explanation, such as poor mappability, explaining all the reads' errors.  We consider such a case to be an artifact.  We do not need a neural network to learn how to translate from a phred-scaled base quality to an error probability, nor would we want our training data to drown in such trivial examples.  Permutect's neural network artifact model is only concerned with errors that would fool an independent-reads model.
 
-The next subtlety is the balance of training data.  For most sequencing technologies, true technical artifacts (as opposed to sequencing error as described above) are much rarer than germline variants.  Thus we discard most non-artifact examples, which come from downsampling germline variants, in order to obtain, by default, 10 non-artifacts for every artifact in the training data.  When training the artifact model, Permutect counts the data for each label, ref read count, alt read count, and variant type, and balances the loss function automatically.  For example, if there are 8 times as many non-artifact substitutions supported by 3 alt reads and 11 ref reads in the training data, then the loss function for artifact substitutions with the same ref and alt read counts is weighted 8 times as strongly.
+The next subtlety is the balance of training data.  For most sequencing technologies, true technical artifacts (as opposed to sequencing error as described above) are much rarer than germline variants.  Thus we discard most non-artifact examples in order to obtain, by default, one non-artifact for every artifact of the same variant type (SNV, insertion, or deletion) in the training data.  When training the artifact model, Permutect downsamples the reads of each batch at random, choosing the downsampling fractions so that each label's distribution of ref and alt read counts is roughly flat.  It then counts the data for each label, data source, variant type, and bin of ref and alt read counts, and weights the loss function so that artifacts and non-artifacts carry equal total weight in each bin.  For example, if there are 8 times as many non-artifact substitutions supported by 3 alt reads and 5 ref reads in the training data, then each artifact substitution in the same bin is weighted 8 times as strongly as each such non-artifact.
 
-The final subtlety is the allele fraction criterion when no truth VCF is available to label training data.  Marking calls with low (high) non-reference read counts as artifacts (non-artifacts) seems to betray the principles of Permutect by hard-coding the very count dependence we seek to eliminate.  This is not the case because Permutect is incapable by design of acquiring such a bias.  In the artifact model's gated MLP attention, each read only sees the average of other reads, which erase knowledge of read counts. The scheme of downsampling and dataset balancing adds additional security against Permutect using allele fractions. This weak labeling may introduce some errors into the training data, but as long as technical artifacts \textit{generally} occur with low allele fractions the artifact model will still learn to recognize the correct patterns, though perhaps with less confidence than it should have.  
+The final subtlety is the allele fraction criterion when no truth VCF is available to label training data.  Marking calls with low (high) non-reference read counts as artifacts (non-artifacts) seems to betray the principles of Permutect by hard-coding the very count dependence we seek to eliminate.  This is not the case because Permutect is designed not to acquire such a bias.  In the artifact model's gated MLP attention, each read only sees averages over reads, which erase knowledge of read counts, and an adversarial network penalizes any read-count information that remains in the model's representation of the alt reads. The scheme of downsampling and dataset balancing adds additional security against Permutect using allele fractions. This weak labeling may introduce some errors into the training data, but as long as technical artifacts \textit{generally} occur with low allele fractions the artifact model will still learn to recognize the correct patterns, though perhaps with less confidence than it should have.  
 
 \subsection*{Preparing training data} 
-Next, data must be converted into tensors for computation.  We designed this with simplicity in mind and we expect fancier approaches to be fruitful in the future.  A single input\footnote{We ignore batching here for simplicity but in practice, a batch of candidate variants is the actual unit of processing.} to the artifact model consists of i) a set of reads supporting the reference allele (``ref"), and ii) a set of reads supporting the non-reference allele (``alt"), with each read encoded as a vector; iii) 21 bases of the reference and alt haplotypes, centered at the variant start position\footnote{21 bases is large enough to encompass almost any sequence motifs, such as homopolymers, that would predispose the sequencing machine to errors, and small enough for computational efficiency.  Centering the window at the variant start allows the model to learn that this is a privileged position.  A homopolymer where the variant begins is different from one ten bases away.}; and iv) a vector of additional features pertaining to the variant.  We will now describe each of these in detail,
+Next, data must be converted into tensors for computation.  We designed this with simplicity in mind and we expect fancier approaches to be fruitful in the future.  A single input\footnote{We ignore batching here for simplicity but in practice, a batch of candidate variants is the actual unit of processing.} to the artifact model consists of i) a set of reads supporting the reference allele (``ref"), and ii) a set of reads supporting the non-reference allele (``alt"), with each read encoded as a vector; iii) 21 bases of the reference and alt haplotypes, centered at the variant start position\footnote{21 bases is large enough to encompass almost any sequence motifs, such as homopolymers, that would predispose the sequencing machine to errors, and small enough for computational efficiency.  Centering the window at the variant start allows the model to learn that this is a privileged position.  A homopolymer where the variant begins is different from one ten bases away.}; and iv) a vector of additional features pertaining to the variant.  We will now describe each of these in detail.
 
-Reads are encoded as a vector of features: the read mapping quality, the base quality at the variant start, the binary read strand, the binary read pair orientation, the distance of the variant from the left and right ends of the read and of the fragment, the fragment length, and the number of substitution and indel mismatches of the read with respect to its assembled haplotype (not the reference haplotype!) at various distance thresholds from the variant.  The reference and alt haplotypes, which are assembled in Mutect2\footnote{Recall that Permutect data are derived from Mutect2, run with the Permutect dataset option enabled.}, are each represented as five-channel one-hot encodings, with one channel each for A, C, G, T and a fifth deletion channel.  An insertion in the alt haplotype relative to the reference is represented as a deletion in the reference allele.  For example, for reference sequence ACGTGCA an insertion T -> TT  is represented as a reference array ACGTDGC and an alt array ACGTTGC prior to one-hot encoding.  (The somatic variant caller NeuSomatic\cite{neusomatic} uses the same scheme.)  The extra information (``info") vector consists of one element each for the number of STR repeats of repeat length 1, 2, 3, 4, 5, and 6 adjacent to the left and right of the variant, and a few Mutect2 annotations describing the complexity of the local assembly, such as the proportions of reads that align to the three best locally-assembled haplotypes.  These features are empirically effective though possibly somewhat redundant; we leave their improvement to future work.
+Reads are encoded as a vector of features: the read mapping quality, the base quality at the variant start, the binary read strand, the binary read pair orientation, the distances of the variant from the nearer and farther ends of the read and from the two ends of the fragment, the fragment length, and, in three bands of distance from the variant (up to 5, 6 to 10, and 11 to 20 bases), the numbers of mismatched, inserted, and deleted bases of the read with respect to its best assembled haplotype (not the reference haplotype!) and the numbers of its bases with base quality below 10 and from 10 to 19.  The reference haplotype is the 21 bases of the reference genome centered at the variant start, and the alt haplotype is the same sequence with the alt allele in place of the reference allele (alleles longer than 10 bases are truncated).  They are each represented as five-channel one-hot encodings, with one channel each for A, C, G, T and a fifth deletion channel.  An insertion in the alt haplotype relative to the reference is represented as a deletion in the reference allele.  For example, for reference sequence ACGTGCA an insertion T -> TT  is represented as a reference array ACGTDGC and an alt array ACGTTGC prior to one-hot encoding.  (The somatic variant caller NeuSomatic\cite{neusomatic} uses the same scheme.)  The extra information (``info") vector describes the short tandem repeat (STR) context of the variant's own repeat unit, the complexity of the local assembly around the variant, and summaries over the alt reads of their read features.  These features are empirically effective though possibly somewhat redundant; we leave their improvement to future work.
 
-Finally, the non-binary elements of the read and info vectors are quantile normalized.  That is, an element in the eg 65th percentile of its corresponding feature is normalized to the point in the unit normal distribution at which the CDF is 0.65.  Binary elements such as strand and read orientation are not normalized.  After normalization, a single datum contains sets $\left\{ \mathbf{a}_i \right\}$ and $\left\{ \mathbf{r}_j \right\}$ of alt and ref reads, a two-dimensional (one dimension for the sequence, one for the channel) tensor $\mathbf{h}$ representing the ref and alt haplotypes, and a vector $\mathbf{e}$ for the extra info.
+Finally, most read and info features are discretized into one-hot bins, distances from the ends of the read and fragment are squashed with a hyperbolic tangent, and the fragment length is quantile normalized to a unit normal distribution.  After normalization, a single datum contains sets $\left\{ \mathbf{a}_i \right\}$ and $\left\{ \mathbf{r}_j \right\}$ of alt and ref reads, a two-dimensional (one dimension for the sequence, one for the channel) tensor $\mathbf{h}$ representing the ref and alt haplotypes, and a vector $\mathbf{e}$ for the extra info.
 
 \begin{figure}[h]
     \centering
-    \includegraphics[width=0.5\textwidth]{Figures/artifact.png}
-    \caption{Artifact model overall view.  NOTE: this figure comes from an AI tool to turn hand-drawn sketches into diagrams.  IT IS NOT FINAL!!!}
+    \input{Figures/artifact-model-overview}
+    \caption{Overview of the artifact model.  The reads, the info vector, and the haplotypes are embedded, and the info and haplotype embeddings are appended to every read (Figure~\ref{fig:before_sets}).  Gated MLP blocks let every read attend to the mean fields of the ref and alt reads (Figure~\ref{fig:gated_mlp}).  Each alt read is then reduced to a low-dimensional embedding, rotated and translated into a space where the reads of non-artifacts follow a Gaussian at the origin and the reads of each type of artifact deviate along that type's direction, and the log-likelihood ratio of artifact to non-artifact over the alt reads gives the logit.}
     \label{fig:artifact}
 \end{figure}
 
 \subsection*{Artifact Model Overview} 
-The artifact model (see Figure \ref{fig:artifact}) starts with the sets of ref and alt read vectors, the ref and alt haplotypes, and the variant feature vector.  It first processes all vectors independently, applying an MLP to all reads, a distinct MLP to the variant feature vector, and a one-dimensional convolutional network to the haplotypes.  Then the resulting transformed variant feature vectors and haplotype vectors are concatenated with each transformed read vector.  At this point, every read vector has been processed in isolation.  Next, the processed ref and alt reads are sent through several symmetric gated MLP blocks, which outputs new sets of ref and alt reads, each influenced by attention to other reads.  The symmetric gated MLP blocks are both permutation-invariant and count-agnostic.  That is, they are invariant to the order of ref and alt reads and each read only pays attention to the average of other reads, which erases knowledge of the total count of ref and alt reads.  After the gated MLP blocks, there are still sets of reads that need to be condensed into a single vector.  This is accomplished with a symmetric set pooling network, which is also permutation-invariant and count-agnostic.  Now the input sets are summarized into a single vector representation of the candidate variant, to which Permutect applies a linear transformation to obtain a single logit expressing the odds that the variant is an artifact.
+The artifact model (see Figure \ref{fig:artifact}) starts with the sets of ref and alt read vectors, the ref and alt haplotypes, and the variant feature vector.  It first processes all vectors independently, applying an MLP to all reads, a distinct MLP to the variant feature vector, and a one-dimensional convolutional network to the haplotypes.  Then the resulting transformed variant feature vectors and haplotype vectors are concatenated with each transformed read vector.  At this point, every read vector has been processed in isolation.  Next, the processed ref and alt reads are sent through several symmetric gated MLP blocks, which output new sets of ref and alt reads, each influenced by attention to other reads.  The symmetric gated MLP blocks are both permutation-invariant and count-agnostic.  That is, they are invariant to the order of ref and alt reads and each read only pays attention to averages over reads, which erase knowledge of the total count of ref and alt reads.  After the gated MLP blocks, a final MLP reduces each alt read to a low-dimensional embedding, and a learned rotation and translation place the embeddings in a common coordinate system.  Permutect treats the alt reads' embeddings as independent draws from either a non-artifact distribution or one of several artifact distributions, and sums the reads' log-likelihoods to obtain a single logit expressing the odds that the variant is an artifact.  [TODO: the two preceding sentences are AI-generated and need to be rewritten.]
 
 \begin{figure}[h]
     \centering
-    \includegraphics[width=0.5\textwidth]{Figures/independent-part.png}
-    \caption{Processing haplotypes context, variant features, and read vectors before gated MLP inter-read attention.}
+    \input{Figures/artifact-model-inputs}
+    \caption{Processing the reads, the variant's info vector, and its haplotypes before the gated MLP blocks.  One MLP embeds every ref read $\mathbf{r}_i$ and alt read $\mathbf{a}_i$, a second MLP embeds the info vector $\mathbf{e}$, and a one-dimensional CNN embeds the one-hot ref and alt haplotypes $\mathbf{h}$ (shown for the insertion example of the text, with D the deletion channel).  The info and haplotype embeddings are appended to every read's embedding, giving the sets $\{\mathbf{r}_i^{(2)}\}$ and $\{\mathbf{a}_i^{(2)}\}$ that the gated MLP blocks take as input.}
     \label{fig:before_sets}
 \end{figure}
 
 \subsection*{Artifact Model: bottom layers} 
-Before the artifact model processes the set of reads, it transforms each read vector independently (see Figure \ref{fig:before_sets}).  In this paper $\mathrm{MLP}$ denotes a multi-layer perceptron, a stack of linear transformations separated by a non-linear activation function.  We parameterize MLPs by their hidden and output dimensions, eg, $\mathrm{MLP}(10,20,10)$ has hidden layers of sizes 10 and 20 and 10-dimensional output.  We also allow for residual connections, encoded by negative numbers.  For example, suppose we have and MLP $\mathrm{Net} = \mathrm{MLP}(10, -2, 5)$ acting on 7-dimensional input.  Then $\mathrm{Net}$ contains four linear transformations $L_1 : \mathbb{R}_7 \rightarrow \mathbb{R}_{10}$, $L_2 : \mathbb{R}_{10} \rightarrow \mathbb{R}_{10}$, $L_3 : \mathbb{R}_{10} \rightarrow \mathbb{R}_{10}$, and $L_4 : \mathbb{R}_{10} \rightarrow \mathbb{R}_{5}$ as subnetworks, and the action on an input $\mathrm{x} \in \mathbb{R}_7$ is:
+Before the artifact model processes the set of reads, it transforms each read vector independently (see Figure \ref{fig:before_sets}).  In this paper $\mathrm{MLP}$ denotes a multi-layer perceptron, a stack of linear transformations separated by a non-linear activation function.  We parameterize MLPs by their hidden and output dimensions, e.g., $\mathrm{MLP}(10,20,10)$ has hidden layers of sizes 10 and 20 and 10-dimensional output.  We also allow for residual connections, encoded by negative numbers.  For example, suppose we have an MLP $\mathrm{Net} = \mathrm{MLP}(10, -2, 5)$ acting on 7-dimensional input.  Then $\mathrm{Net}$ contains four linear transformations $L_1 : \mathbb{R}^7 \rightarrow \mathbb{R}^{10}$, $L_2 : \mathbb{R}^{10} \rightarrow \mathbb{R}^{10}$, $L_3 : \mathbb{R}^{10} \rightarrow \mathbb{R}^{10}$, and $L_4 : \mathbb{R}^{10} \rightarrow \mathbb{R}^{5}$ as subnetworks, and the action on an input $\mathbf{x} \in \mathbb{R}^7$ is:
 \begin{align}
     \mathbf{x}_1 & = \psi(L_1(\mathbf{x})) \\
-    \mathbf{x}_2 & = \mathbf{x}_1 + \psi(L_3(\psi(L_2(\mathbf{x}_1)))) \\
-    \mathrm{Net}(\mathrm{x}) & = \psi(L_4(\mathbf{x}_2)),    
+    \mathbf{x}_2 & = \mathbf{x}_1 + \alpha L_3(\psi(L_2(\psi(\mathbf{x}_1)))) \\
+    \mathrm{Net}(\mathbf{x}) & = L_4(\mathbf{x}_2),
 \end{align}
-where $\psi$ in a nonlinear activation function.
+where $\psi$ is the SELU activation function and $\alpha$ is a learned scalar, initialized to 0.1 so that each residual block starts close to the identity.
 
 At the bottom of the artifact model, each read vector is transformed independently by an MLP, the info is transformed by a different MLP, and the haplotype data is transformed by a one-dimensional, 10-channel (5 each for ref and alt stacked together) convolutional network.  The output of each is a vector:
 \begin{align}
-    \mathbf{r}_i^{(1)} &= \mathrm{MLP}_\mathrm{ref} (\mathbf{r}_i) \\
-    \mathbf{a}_i^{(1)} &= \mathrm{MLP}_\mathrm{alt} (\mathbf{a}_i) \\
+    \mathbf{r}_i^{(1)} &= \mathrm{MLP}_\mathrm{read} (\mathbf{r}_i) \\
+    \mathbf{a}_i^{(1)} &= \mathrm{MLP}_\mathrm{read} (\mathbf{a}_i) \\
     \mathbf{e}^{(1)} &= \mathrm{MLP}_\mathrm{info} (\mathbf{e}) \\
-    \mathbf{s}^{(1)} &= \mathrm{CNN}_\mathrm{hap} (\mathbf{s}).
+    \mathbf{h}^{(1)} &= \mathrm{CNN}_\mathrm{hap} (\mathbf{h}).
 \end{align}
 The haplotype and info vectors are then concatenated onto each ref and alt read, independently, to obtain new sets of reads:
 \begin{align}
-    \mathbf{r}_i^{(2)} &= \mathrm{Concat}\left( \mathbf{r}_i^{(1)}, \mathbf{e}^{(1)}, \mathbf{s}^{(1)} \right) \\
-    \mathbf{a}_i^{(2)} &= \mathrm{Concat}\left( \mathbf{a}_i^{(1)}, \mathbf{e}^{(1)}, \mathbf{s}^{(1)} \right).
+    \mathbf{r}_i^{(2)} &= \mathrm{Concat}\left( \mathbf{r}_i^{(1)}, \mathbf{e}^{(1)}, \mathbf{h}^{(1)} \right) \\
+    \mathbf{a}_i^{(2)} &= \mathrm{Concat}\left( \mathbf{a}_i^{(1)}, \mathbf{e}^{(1)}, \mathbf{h}^{(1)} \right).
 \end{align}
 
 \begin{figure}[h]
     \centering
-    \includegraphics[width=0.5\textwidth]{Figures/sets-part.png}
-    \caption{Symmetric gated MLP block for attention between ref and alt reads.  For clarity, only one transformed ref read and one alt read are shown in the output.}
+    \input{Figures/gated-mlp-block}
+    \caption{One symmetric gated MLP block.  The stacked plates stand for every ref read $\mathbf{x}_i$ and every alt read $\mathbf{y}_i$, each processed identically.  The $\mathbf{v}$ vectors are averaged over all reads of each kind into the mean fields $\bar{\mathbf{v}}_x$, which includes the learned pseudo-read $w\boldsymbol{\rho}$, and $\bar{\mathbf{v}}_y$.  Each read's gate $\mathbf{g}$ combines its own $\mathbf{v}$ with the mean fields through the learned scalars $\alpha$, $\beta$, and $\gamma$; only the ref mean field reaches the alt reads' gates.  The gated $\mathbf{u}$ is projected back to the input dimension and added to the read.}
     \label{fig:gated_mlp}
 \end{figure}
 
 \subsection*{Artifact Model: set layers} 
-Next, the transformed reads are passed through a symmetric version of a gated MLP\cite{gated-mlp} with cross-attention between the alt and ref reads (see Figure \ref{fig:gated_mlp}).  We modify the gated MLP to be permutation-invariant and count-agnostic by restricting attention between reads to act on averages.  That is, each read is influenced only by the averages of functions of alt and ref reads.  Letting $\mathrm{LN}$ denote layer norm, $\mathrm{Lin}$ denote a single-layer linear transformation, and $\psi$ be some nonlinear activation function, one gated MLP block acts on input sets $\left\{ \mathbf{x}_i  \right\}$ and $\left\{ \mathbf{y}_i  \right\}$ as follows:  
+Next, the transformed reads are passed through a symmetric version of a gated MLP\cite{gated-mlp} with cross-attention between the alt and ref reads (see Figure \ref{fig:gated_mlp}).  We modify the gated MLP to be permutation-invariant and count-agnostic by restricting attention between reads to act on averages.  That is, each read is influenced only by the averages of functions of alt and ref reads.  Letting $\mathrm{LN}$ denote layer norm, $\mathrm{Lin}$ denote a single-layer linear transformation, and $\psi$ be some nonlinear activation function, one gated MLP block acts on input sets $\left\{ \mathbf{x}_i  \right\}$ and $\left\{ \mathbf{y}_i  \right\}$ of ref and alt reads, respectively, as follows:
 \begin{align}
-    \mathbf{u}_{x,i} &= \psi(\mathrm{Lin}_1(\mathrm{LN}(\mathbf{r}_i))) \\
-    \mathbf{v}_{x,i} &= \mathrm{LN}(\psi(\mathrm{Lin}_2(\mathrm{LN}(\mathbf{r}_i)))) \\
-    \mathbf{u}_{y,i} &= \psi(\mathrm{Lin}_3^{(n)}(\mathrm{LN}(\mathbf{a}_i^{(n)}))) \\
-    \mathbf{v}_{y,i} &= \mathrm{LN}(\psi(\mathrm{Lin}_4(\mathrm{LN}(\mathbf{a}_i)))).
+    \mathbf{u}_{x,i} &= \psi(\mathrm{Lin}_1(\mathrm{LN}(\mathbf{x}_i))) \\
+    \mathbf{v}_{x,i} &= \mathrm{LN}^\prime(\psi(\mathrm{Lin}_2(\mathrm{LN}(\mathbf{x}_i)))) \\
+    \mathbf{u}_{y,i} &= \psi(\mathrm{Lin}_3(\mathrm{LN}(\mathbf{y}_i))) \\
+    \mathbf{v}_{y,i} &= \mathrm{LN}^\prime(\psi(\mathrm{Lin}_4(\mathrm{LN}(\mathbf{y}_i)))).
 \end{align}
-The mean fields of two of these transformations are used to make gate vectors, which multiply the other two transformed vectors and are added to the inputs residually to obtain the output:
+The mean fields of the $\mathbf{v}$ vectors are used to make gate vectors, which multiply the $\mathbf{u}$ vectors; the results are projected back to the input dimension and added to the inputs residually to obtain the output:
 \begin{align}
-    \mathbf{g}_{x,i} &= \alpha_x \mathbf{v}_{x,i} + 
-    \beta_{xx} \mathbf{\bar{v}}_{x} +
-    \beta_{xy} \mathbf{\bar{v}}_{y} \\
-    \mathbf{g}_{y,i} &= \alpha_y \mathbf{v}_{y,i} + 
-    \beta_{yy} \mathbf{\bar{v}}_{y} +
-    \beta_{yx} \mathbf{\bar{v}}_{x} \\
-    \mathbf{x}_i^\prime &= \mathbf{x}_i + \mathbf{g}_{x,i} \odot \mathbf{u}_{x,i} \\
-    \mathbf{y}_i^\prime &= \mathbf{y}_i + \mathbf{g}_{y,i} \odot \mathbf{u}_{y,i}.
+    \mathbf{g}_{x,i} &= 1 + \alpha_x \mathbf{v}_{x,i} + \beta_x \bar{\mathbf{v}}_{x} \\
+    \mathbf{g}_{y,i} &= 1 + \alpha_y \mathbf{v}_{y,i} + \beta_y \bar{\mathbf{v}}_{y} + \gamma \bar{\mathbf{v}}_{x} \\
+    \mathbf{x}_i^\prime &= \mathbf{x}_i + \mathrm{Lin}_5(\mathbf{g}_{x,i} \odot \mathbf{u}_{x,i}) \\
+    \mathbf{y}_i^\prime &= \mathbf{y}_i + \mathrm{Lin}_6(\mathbf{g}_{y,i} \odot \mathbf{u}_{y,i}),
 \end{align}
-where $\mathbf{\bar{v}}_{x}$ etc denotes the average over all $\mathbf{\bar{v}}_{x,i}$ and $\odot$ is elementwise multiplication.  This entire process defines a gated MLP block:
+where $\bar{\mathbf{v}}_{y}$ is the average of the $\mathbf{v}_{y,i}$; $\bar{\mathbf{v}}_{x} = \left( \sum_i \mathbf{v}_{x,i} + w \boldsymbol{\rho} \right) / (n_x + w)$ is the average of the $\mathbf{v}_{x,i}$ regularized by a learned pseudo-read $\boldsymbol{\rho}$ with learned weight $w$, for variants with few or no ref reads; $\alpha$, $\beta$, and $\gamma$ are learned scalars; $\mathrm{LN}$ and $\mathrm{LN}^\prime$ are layer norms shared by ref and alt reads; $\psi$ is the SELU activation function; and $\odot$ is elementwise multiplication.  This entire process defines a gated MLP block:
 \begin{equation}
     \left( \left\{ \mathbf{x}_i^\prime  \right\}, \left\{ \mathbf{y}_i^\prime  \right\} \right) \equiv \mathrm{gMLP} \left( \left\{ \mathbf{x}_i  \right\}, \left\{ \mathbf{y}_i \right\} \right).
 \end{equation}
@@ -231,64 +277,79 @@ The artifact model composes several of these gated MLP blocks to obtain final tr
     \left( \left\{ \mathbf{r}_i^\prime  \right\}, \left\{ \mathbf{a}_i^\prime  \right\} \right) = \mathrm{gMLP} \circ \dots \circ \mathrm{gMLP} \left( \left\{ \mathbf{r}_i^{(2)}  \right\}, \left\{ \mathbf{a}_i^{(2)} \right\} \right).
 \end{equation}
 
-\begin{figure}[h]
-    \centering
-    \includegraphics[width=0.5\textwidth]{Figures/set-pooling.png}
-    \caption{Pooling a set of transformed reads into a single representation vector for the candidate variant.}
-    \label{fig:pooling}
-\end{figure}
-
-At this point we have transformed sets of ref and alt reads in a permutation-invariant manner, but we still need to reduce the set of transformed reads into a scalar.  Permutect achieves this with a generative likelihood model that assumes reads are conditionally i.i.d. given a discrete variable indicating different varieties of artifacts.  Each potential variant has a one-hot indicator variable $\mathbf{z}$ such that $z_0 = 1$ for non-artifacts and $z_k = 1$ for artifacts of type $k = 1, 2 \ldots K$.  If $z_0 = 1$, alt reads are assumed to follow an origin-centered normal distribution:
+At this point we have transformed sets of ref and alt reads in a permutation-invariant manner, but we still need to reduce the set of transformed reads into a scalar.  Permutect achieves this with a generative likelihood model that assumes reads are conditionally i.i.d. given a discrete variable indicating different varieties of artifacts.  Each potential variant has a one-hot indicator variable $\mathbf{z}$ such that $z_0 = 1$ for non-artifacts and $z_k = 1$ for artifacts of type $k = 1, 2 \ldots K$.  If $z_0 = 1$, the final embeddings $\mathbf{a}$ of alt reads (after the final MLP and the learned rotation and translation) are assumed to follow an origin-centered normal distribution:
 \begin{equation}
 \mathbf{a} \sim N(\mathbf{0}, \mathbf{\Sigma}), \label{eq:nonart}
 \end{equation}
-where $\mathbf{\Sigma}$ is a learned parameter.  Each artifact type $k$ is associated with a unit vector $\hat{\mathbf{v}}_k$ along which reads deviate from the origin.  Reads' projections along this direction are assumed to follow exponentially-modified Gaussian (EMG) distributions, while their components orthogonal to this direction are assumed to follow isotropic Gaussian distributions.  That is, if $z_k = 1$ for $k > 0$ we have:
+where $\mathbf{\Sigma}$ is a learned diagonal covariance matrix (the learned rotation makes a diagonal covariance no restriction).  Each artifact type $k$ is associated with a unit vector $\hat{\mathbf{v}}_k$ along which reads deviate from the origin.  Reads' projections along this direction are assumed to follow exponentially-modified Gaussian (EMG) distributions, while their components orthogonal to this direction are assumed to follow isotropic Gaussian distributions.  That is, if $z_k = 1$ for $k > 0$ we have:
 \begin{align}
 \mathbf{a} \cdot \hat{\mathbf{v}}_k &\sim \mathrm{EMG}(\mu_k, \sigma_k, \lambda_k) \label{eq:art_parallel} \\
-|\mathbf{a} - \mathbf{a} \cdot \hat{\mathbf{v}}_k| &\sim N(0, \tau_k) \label{eq:art_orthogonal}
+\mathbf{a} - (\mathbf{a} \cdot \hat{\mathbf{v}}_k) \hat{\mathbf{v}}_k &\sim N\left(\mathbf{0}, \tau_k^2 (I - \hat{\mathbf{v}}_k \hat{\mathbf{v}}_k^\top)\right) \label{eq:art_orthogonal}
 \end{align} 
-According to conditional independence, we sum the log-likelihoods of all alt reads given by Equations \ref{eq:nonart}, \ref{eq:art_parallel}, and \ref{eq:art_orthogonal} to obtain the likelihoods for the indicator $\mathbf{z}$, hence the likelihood and the binary logit for the call of artifact versus non-artifact.  In addition to conveniently and efficiently reducing the set of reads to a single binary logit for the variant as a whole, this generative approach automatically encodes a correct probabilistic treatment of different quantities of evidence and numbers of supporting reads.  Permutect is more confident of predictions based on more reads.  This is worth stressing: a trained Permutect model is not only accurate, its predictions are well-calibrated and its degree of confidence can be trusted.
-
-
-\section*{Training the artifact model}
-For labeled data the artifact model is trained with the usual cross-entropy loss function.  Unlabeled data are given an entropy-minimization loss function that promotes clustering:
+According to conditional independence, we sum the log-likelihoods of all alt reads given by Equations \ref{eq:nonart}, \ref{eq:art_parallel}, and \ref{eq:art_orthogonal} to obtain the likelihoods for the indicator $\mathbf{z}$.  The artifact types have learned mixture weights $\pi_k$, so the logit for the call of artifact versus non-artifact is
 \begin{equation}
-    \mathrm{entropy}(\mathrm{logit}) = -p \log(p) - (1-p) \log(1-p),
+\ell = \log \sum_{k=1}^{K} \pi_k \prod_i p_k(\mathbf{a}_i) - \sum_i \log p_0(\mathbf{a}_i), \label{eq:artifact_logit}
 \end{equation}
-where $p = \sigma(\mathrm{logit})$ is the mapping from logits to probabilities via the sigmoid function.
+where $p_0$ and $p_k$ are the non-artifact and type-$k$ artifact densities above and $i$ runs over alt reads.  To keep extreme logits from destabilizing training, Permutect outputs $20 \tanh(\ell / 20)$.  In addition to conveniently and efficiently reducing the set of reads to a single binary logit for the variant as a whole, this generative approach automatically encodes a correct probabilistic treatment of different quantities of evidence and numbers of supporting reads.  Permutect is more confident of predictions based on more reads.  This is worth stressing: a trained Permutect model is not only accurate, its predictions are well-calibrated and its degree of confidence can be trusted.
 
-The cross entropy loss is minimized when the output probabilities of the model match the actual artifact probabilities given the covariates.  Since we train on balanced data containing equal amounts of artifacts and non-artifacts, our training data has balanced prior probabilities, and therefore the learned probabilities that a variant is an artifact given the input data is proportional to the likelihood of the input data given that the variant is an artifact.  This observation, that a model trained on balanced data learns not just probabilities but likelihoods, enables the posterior model to use the output of the artifact model, as we shall see below.
+
+\subsection*{Training the artifact model}
+For labeled data the artifact model is trained with the usual cross-entropy loss function.  For unlabeled data, the generative model includes an outlier pseudo-cluster, a Gaussian with the same shape as the non-artifact Gaussian but twice as wide, and the loss is the cross-entropy for classifying the datum as not an outlier, which pushes unlabeled reads toward the high-density regions of the non-artifact and artifact distributions.  All data also contribute the adversarial loss of a small network that predicts the alt read count from the alt reads' mean embedding, through gradient reversal.  [TODO: the two preceding sentences are AI-generated and need to be rewritten.]
+
+The cross entropy loss is minimized when the output probabilities of the model match the actual artifact probabilities given the covariates.  Since the loss weights give artifacts and non-artifacts equal total weight for each variant type and bin of read counts, the effective prior probability of an artifact given the read counts is 1/2, and therefore the learned logit is the log likelihood ratio of the input data given that the variant is an artifact versus a non-artifact, conditional on the read counts.  [TODO: the preceding sentence is AI-generated and needs to be rewritten.]  This observation, that a model trained on balanced data learns not just probabilities but likelihoods, enables the posterior model to use the output of the artifact model, as we shall see below.
 
 \subsection*{Posterior Model}
 To be precise, the artifact model outputs a conditional log-likelihood ratio given the number of alt and ref reads:
 \begin{equation}
     \mathrm{log} \frac{\mathrm{P}(\mathrm{reads}|\mathrm{artifact}, n_a, n_r)}{\mathrm{P}(\mathrm{reads}|\mathrm{non\,artifact}, n_a, n_r)} \label{artifact_model_output}
 \end{equation}
-The end goal, however, is to compute posterior probabilities not only of a candidate variant being somatic or an artifact, but also of being a germline variant or a sequencing error\footnote{Recall the distinction made above between sequencing errors, which occur independently with an error rate given by base qualities, and artifacts.}.  In order to get posterior probabilities of these four categories of posterior calls we must have: 1) log likelihoods as in Eq. \ref{artifact_model_output} for the two remaining categories of sequencing error and germline variant, 2) prior probabilities for each category, and 3) allele fraction spectra $P(n_a, n_r|\mathrm{call})$ for each call.  Given these ingredients, posterior probabilities are obtained by normalizing:
+The end goal, however, is to compute posterior probabilities not only of a candidate variant being somatic or an artifact, but also of being a germline variant or a sequencing error\footnote{Recall the distinction made above between sequencing errors, which occur independently with an error rate given by base qualities, and artifacts.}.  Permutect also considers three further calls: a normal artifact, that is, an artifact that also appears in the matched normal; contamination, that is, alt reads from another individual's DNA; and polymerase slippage, a sequencing error endemic to short tandem repeats.  We focus on the four main calls here and describe the others at the end of this section.  [TODO: the two preceding sentences are AI-generated and need to be rewritten.]  In order to get posterior probabilities of these categories of posterior calls we must have: 1) log likelihoods as in Eq. \ref{artifact_model_output} for the two remaining categories of sequencing error and germline variant, 2) prior probabilities for each category, and 3) allele fraction spectra $P(n_a, n_r|\mathrm{call})$ for each call.  Given these ingredients, posterior probabilities are obtained by normalizing:
 \begin{equation}
     P(\mathrm{call} | \mathrm{reads}) \propto P(\mathrm{call}) P(n_a, n_r | \mathrm{call}) P(\mathrm{reads} | \mathrm{call}, n_a, n_r).
     \label{eq:posterior_prob}
 \end{equation}
-At this point, we must confess something that the reader may have suspected earlier. The elegant decoupling between the technology-dependent, machine learning-based artifact model, and the sample-specific, probabilistic posterior model only works because of precise definitions, especially where the two parts come together.  We could sweep all this pedantry under the rug with a single black-box model, but instead we persist in our semantic labor.  The quantity $P(\mathrm{reads} | \mathrm{artifact}, n_a, n_r)$ means: ``given that there exists an artifact appearing in $n_a$ reads, with $n_r$ reads matching the reference allele, what is the probability of observing the featurized read vectors that constitute the input to Permutect's artifact model?  Given this, it is clear that $P(\mathrm{reads} | \mathrm{call}, n_a, n_r)$ is the same whether the call is a somatic or germline variant, because in both cases the reads' features are nonanomalous.
+Figure~\ref{fig:posterior} shows how these ingredients, described below, combine for each of the seven calls.
 
-The priors $P(\mathrm{call})$ for somatic and artifact calls are learned parameters of the posterior model, with one prior probability each for the variant types substitution, single-base deletion, single-base insertion, multi-base deletion, and multi-base insertion.  Germline priors are determined by the population allele frequencies if the variant allele is present in a germline resource such as gnomAD [TODO: cite gnomAD 4], or otherwise by a small imputed germline prior.  The prior probability of a sequencing error is essentially 1, since the generative process of sequencing error is always present.
+\begin{figure*}[tbp]
+  \centering
+  \input{Figures/posterior-model}
+  \caption{How the posterior model combines its ingredients.  For each call $c$, the log prior, the log likelihoods of the tumor's and the matched normal's read counts, and, for artifacts, the artifact model's logit $\ell$ add up, and normalizing over the calls gives the posterior probabilities.  Shaded terms are learned anew for each sample by EM.  The others come from Permutect's other models and inputs: the local minor allele fractions and the contamination from the segmentation of the tumor and the normal, the population allele frequency $q$ from a germline resource, TLOD and NALOD from \texttt{propose\_variants}, slip rates from the slippage model, and damage rates from the read-orientation model.  The posterior bars are an illustrative example of a likely artifact.}
+  \label{fig:posterior}
+\end{figure*}
 
-We need to model the spectrum $P(n_a, n_r | \mathrm{call})$ for different call types.  We model the spectrum of artifacts for each aforementioned variant type as a beta binomial, the shapes of which are learned parameters of the posterior model.  Permutect can accept the copy number segmentation from the Mutect2 pipeline (the tool is CalculateContamination) as one of its inputs.  In this case, Permutect knows the local minor allele fraction $f$ of germline hets and averages two binomials, with alt probabilities $f$ and $1-f$, as the germline spectrum.  Otherwise it uses a minor allele fraction of 1/2, assuming a diploid sample without copy number variation.
+At this point, we must confess something that the reader may have suspected earlier. The elegant decoupling between the technology-dependent, machine learning-based artifact model, and the sample-specific, probabilistic posterior model only works because of precise definitions, especially where the two parts come together.  We could sweep all this pedantry under the rug with a single black-box model, but instead we persist in our semantic labor.  The quantity $P(\mathrm{reads} | \mathrm{artifact}, n_a, n_r)$ means: ``given that there exists an artifact appearing in $n_a$ reads, with $n_r$ reads matching the reference allele, what is the probability of observing the featurized read vectors that constitute the input to Permutect's artifact model?''  Given this, it is clear that $P(\mathrm{reads} | \mathrm{call}, n_a, n_r)$ is the same whether the call is a somatic or germline variant, because in both cases the reads' features are nonanomalous.
+
+The priors $P(\mathrm{call})$ for somatic, artifact, and normal-artifact calls are learned parameters of the posterior model, with one prior for each variant type (SNV, MNV, and single-base and multi-base insertions and deletions), learned separately for variants that are common or rare in the population and for indels of 1, 2--5, 6--9, and 10 or more bases.  Somatic and artifact SNV priors also depend on the substitution and its two flanking bases, with hierarchical priors that shrink each context's rate toward that of its substitution.  Germline priors are the probability $q(2-q)$ that an individual carries an allele whose population allele frequency in a germline resource is $q$ (we use dbSNP\cite{dbsnp}, plus common variants from All of Us\cite{allofus} for hg38, and the multi-nucleotide variants of gnomAD\cite{gnomad-mnv}), with a small imputed frequency for alleles absent from the resource.  [TODO: the three preceding sentences are AI-generated and need to be rewritten.]  The prior probability of a sequencing error is essentially 1, since the generative process of sequencing error is always present.
+
+We need to model the spectrum $P(n_a, n_r | \mathrm{call})$ for different call types.  We model the spectrum of artifacts for each aforementioned variant type and each of three ranges of depth (fewer than 10, 10 to 19, and 20 or more reads) as a beta binomial, the shapes of which are learned parameters of the posterior model.  Permutect segments the tumor, and the matched normal if there is one, by the minor allele fraction of germline heterozygous sites, using its own hidden Markov model on pileups of common SNPs, which also estimates contamination.  Permutect then knows the local minor allele fraction $f$ and averages two beta-binomials, with alt fractions near $f$ and $1-f$, as the germline het spectrum, jointly over the tumor and normal.  [TODO: the two preceding sentences are AI-generated and need to be rewritten.]  Without a segmentation it uses a minor allele fraction of 1/2, assuming a diploid sample without copy number variation.
 
 The somatic spectrum is a single distribution, not a distinct distribution for each variant type, because it depends only on (sub)clonal cell fractions and copy numbers.  It is impossible to design a perfect somatic allele fraction spectrum without solving the entire problem of tumor heterogeneity.  However, an effective model for the spectrum that accounts for both subclonality and copy number variation is
 \begin{align}
-    \theta &\sim \sum_k w_k \mathrm{Uniform}(c_k f, c_k (1-f)) \\
-    n_a &\sim \mathrm{Binom}(\theta, n),
+    \theta &\sim \sum_k w_k \mathrm{Uniform}(c_k f, c_k (1-f)) \label{eq:somatic-theta} \\
+    n_a &\sim \mathrm{Binom}(\theta, n), \label{eq:somatic-counts}
 \end{align}
-where $f$ is again the minor allele fraction.  In the absence of copy number variation the uniform distributions collapse to delta functions and we simply have a binomial mixture of different cell fractions $c_k$ with weights $w_k$.  The uniform distribution when minor allele fractions are not 1/2 acts to smear out somatic allele fractions when there is copy number variation.  To understand the rationale behind the form chosen, consider a locus with local copy number 5.  Somatic variants could occur on any number of the copies depending on the relative timing of the copy number amplification and the somatic mutation.  Excluding the possibility of a loss of heterogeneity deletion, followed by a homozygous somatic mutation on the remaining copy, followed by an amplification, which would yield a somatic mutation of all five copies, we allow for somatic copy numbers of 1, 2, 3, or 4, which we vaguely model as a uniform distribution between 1/5 and 4/5.
+where $f$ is again the minor allele fraction.  In the absence of copy number variation the uniform distributions collapse to delta functions and we simply have a binomial mixture of different cell fractions $c_k$ with weights $w_k$.  The uniform distribution when minor allele fractions are not 1/2 acts to smear out somatic allele fractions when there is copy number variation.  To understand the rationale behind the form chosen, consider a locus with local copy number 5.  Somatic variants could occur on any number of the copies depending on the relative timing of the copy number amplification and the somatic mutation.  Excluding the possibility of a loss of heterozygosity deletion, followed by a homozygous somatic mutation on the remaining copy, followed by an amplification, which would yield a somatic mutation of all five copies, we allow for somatic copy numbers of 1, 2, 3, or 4, which we vaguely model as a uniform distribution between 1/5 and 4/5.  By default there are five cell fractions $c_k$, and the spectrum also includes a fixed background component, with allele fractions uniform between 0 and 1 and weight $10^{-4}$, for somatic variants that fit none of the cell fractions.  Figure~\ref{fig:somatic-spectrum} illustrates the spectrum for three cell fractions at a site without and with a change in copy number, and the distribution of alt read counts that each implies.
 
-The adjustable parameters of the posterior model, the priors and spectra shapes for somatic variants and artifacts are learned via stochastic gradient descent to maximize the sum of log likelihoods given by Eq. \ref{eq:posterior_prob}.
+\begin{figure}[tbp]
+  \centering
+  \input{Figures/somatic-spectrum}
+  \caption{The somatic allele fraction spectrum (Equations~\ref{eq:somatic-theta} and~\ref{eq:somatic-counts}) for an illustrative mixture of three cell fractions $c_k = 1, 0.5, 0.2$ with weights $w_k = 0.5, 0.3, 0.2$.  (a) Where the local minor allele fraction is $f = 1/2$, each component is a point mass at $c_k/2$ (arrow heights proportional to $w_k$).  (b) Where a copy-number change gives $f = 0.2$, each component spreads uniformly over $[c_k f, c_k(1-f)]$, because the variant may lie on any number of the copies.  (c) The resulting distributions of the alt read count $n_a$ at depth $n = 40$: binomial sampling blurs the point masses of (a) into peaks, and the copy-number change of (b) smears them together.}
+  \label{fig:somatic-spectrum}
+\end{figure}
+
+The adjustable parameters of the posterior model, the priors and spectra shapes for somatic variants and artifacts, are fit anew for each sample to maximize the total log evidence of its candidate variants, $\sum_v \log \sum_{\mathrm{call}} P(\mathrm{call}) P(n_a, n_r | \mathrm{call}) P(\mathrm{reads} | \mathrm{call}, n_a, n_r)$, by expectation-maximization: each iteration updates the priors in closed form and the spectra by a few steps of L-BFGS, after a warm start of the spectra by gradient descent.  [TODO: the preceding sentence is AI-generated and needs to be rewritten.]
+
+After this fit, Permutect checks the calibration of the artifact model on the sample itself.  Germline heterozygous variants are never artifacts, so if their median artifact logit is higher than that of a calibrated model, all logits are shifted down by the difference, separately for SNVs and other variants, and the posterior model is fit again.  This corrects sample-specific miscalibration, for example in FFPE samples, that the fit cannot distinguish from a higher artifact prior.  [TODO: this paragraph is AI-generated and needs to be rewritten.]
 
 Finally, we cannot easily compute $P(n_a, n_r | \mathrm{call})$ and $P(\mathrm{reads} | \mathrm{call}, n_a, n_r)$ for sequencing error calls.  However, their product, or rather the ratio of their product to the corresponding product for somatic calls:
 \begin{equation}
     \log \frac{P(n_a, n_r | \mathrm{somatic}) P(\mathrm{reads} | \mathrm{somatic}, n_a, n_r)}{P(n_a, n_r | \mathrm{seq\,error}) P(\mathrm{reads} | \mathrm{seq\,error}, n_a, n_r)}
 \end{equation}
-is essentially the tumor log odds (TLOD) ouput of Mutect2.  Thus we have all the ingredients to compute posterior probabilities for somatic, germline, sequencing error, and artifact calls, allowing joint somatic and germline genotyping.
+is essentially the tumor log odds (TLOD) output of \texttt{propose\_variants}.  Thus we have all the ingredients to compute posterior probabilities for somatic, germline, sequencing error, and artifact calls, allowing joint somatic and germline genotyping.
+
+A normal artifact is an artifact that appears in both the tumor and the matched normal; like an artifact it receives the artifact model's logit, and its tumor allele fraction is tied to the normal's.  Contamination means that the sample is homozygous for the reference allele and its alt reads come from another individual's DNA, at the contamination fraction estimated during segmentation.  Polymerase slippage is the insertion or deletion of a repeat unit of a short tandem repeat during amplification, whose allele fractions follow a fixed beta-binomial or slip rates learned from a sample sequenced like the tumor.  [TODO: this paragraph is AI-generated and needs to be rewritten.]
+
+Finally, Permutect filters each variant whose probability of not being somatic exceeds a threshold, chosen separately for each variant type to maximize the expected $F_1$ score implied by the posterior probabilities, and names the filter after the variant's most likely non-somatic call.  [TODO: the preceding sentence is AI-generated and needs to be rewritten.]
 
 \begin{acknowledgements}
 We acknowledge Giles Hall for suggesting the use of memory-mapped datasets.
@@ -304,7 +365,134 @@ We acknowledge Giles Hall for suggesting the use of memory-mapped datasets.
 % Supplementary Information %
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \captionsetup*{format=largeformat}
-\section{Something about something} \label{note:Note1} 
+% every supplementary figure is numbered S1, S2, ...
+\setcounter{figure}{0}
+\renewcommand{\thefigure}{S\arabic{figure}}
+\section{Comparison of BAMSurgeon and spike-in synthetic tumors} \label{note:bamsurgeon}
+[TODO: summarize the BAMSurgeon vs. spike-in comparison.]
+
+\section{Auxiliary tools} \label{note:auxiliary-tools}
+Besides \texttt{propose\_variants} and the artifact and posterior models, the Permutect workflow runs auxiliary tools that estimate the sample-specific quantities that the posterior model needs.
+
+\subsection*{\texttt{segment\_pileups}: allele fraction segmentation and contamination}
+The germline, somatic, and contamination likelihoods of the posterior model depend on the local minor allele fraction (MAF) of germline heterozygous sites, which departs from 1/2 wherever the tumor has a copy-number change or a loss of heterozygosity, and on the fraction of reads that come from another individual.  \texttt{segment\_pileups} estimates both from the ref and alt read counts of the tumor, and optionally of its matched normal, at common biallelic SNPs, as tabulated by GATK GetPileupSummaries.
+
+It segments the genome with a hidden Markov model whose hidden state at each site is the local MAF, one of a grid of 51 values from 0 to 1/2 (Figure~\ref{fig:segmentation}).  Breakpoints between segments form a Poisson process along each chromosome with rate $\lambda$ per base, so between consecutive sites $\Delta$ bases apart the state is redrawn from a prior distribution $\pi$ over MAFs with probability $1 - e^{-\lambda\Delta}$ and otherwise stays the same.  Because the transition matrix is the identity plus a rank-one matrix, the forward--backward and Viterbi recursions cost $O(K)$ per site for $K$ states rather than $O(K^2)$.
+
+A site's alt count depends on its genotype: homozygous reference, heterozygous, or homozygous alt, with Hardy--Weinberg probabilities given the population allele frequency $q$.  These give alt fractions of 0, $f$ or $1-f$ (the phase being unknown), and 1.  Contamination $c$ mixes in reads from another individual, so that an expected alt fraction $x$ becomes $(1-c)x + cq$, which is further adjusted for reference bias and sequencing error.  The alt count is beta-binomial around this mean, with separate concentrations for homozygous and heterozygous sites, plus a small uniform component for outlier sites such as mismapped segmental duplications.
+
+Expectation-maximization fits the MAF prior $\pi$, the breakpoint rate $\lambda$, and the emission parameters: the error rate, the two concentrations, the reference bias, and the outlier weight.  A sparse Dirichlet prior on $\pi$ prunes MAF states that no segment needs, and adaptive over-relaxation speeds convergence.  The Viterbi path then gives the segments, each with an 80\% interval of its MAF's posterior.
+
+The contamination comes from the segments by the method of GATK CalculateContamination: a genotype model of the sites, using the segments' MAFs, finds homozygous alt sites, and the fraction of their reads that carry the reference allele, beyond sequencing error and divided by the reference allele's population frequency, estimates the contamination.  Since the segmentation itself depends on the contamination, \texttt{segment\_pileups} alternates the two, by default twice, each segmentation starting from the previous one's parameters.  A matched normal is segmented separately, assuming no contamination.  The segments of the tumor and the normal and the contamination go to \texttt{filter\_variants}, which looks up the local MAFs $f$ and $f_N$ of each candidate variant.  [TODO: this section is AI-generated and needs to be rewritten.]
+
+\begin{figure*}[tbp]
+  \centering
+  \input{Figures/segmentation}
+  \caption{How \texttt{segment\_pileups} segments a sample by minor allele fraction.  (a) A simulated chromosome of 1,500 common SNPs at a depth of about 60, with true MAFs of 0.5, 0.33, 0.5, and 0.1 and breakpoints at 35, 62, and 85 Mb, segmented by \texttt{segment\_pileups}'s own code.  Each dot is a site's alt fraction: homozygous sites lie near 0 and 1, and heterozygous sites near $f$ and $1-f$.  The blue lines are the inferred segments' $f$ and $1-f$, which recover the truth: MAFs of 0.50, 0.33, 0.50, and 0.095, with breakpoints at 35.4, 61.8, and 85.1 Mb.  (b) The model: a hidden MAF for each site, which between neighboring sites stays the same or, with a probability that grows with their distance, is redrawn; each site's alt count given its MAF, its population allele frequency, and the contamination; EM and Viterbi; and the alternation with the contamination estimate.}
+  \label{fig:segmentation}
+\end{figure*}
+
+\subsection*{\texttt{learn\_read\_orientation\_model}: read orientation artifacts}
+Damage to one strand of the original DNA before sequencing, such as the deamination of cytosine in formalin-fixed paraffin-embedded (FFPE) samples or the oxidation of guanine, gives alt reads that come from that strand alone.  Since read 1 of a pair begins at the 5$'$ end of the strand that its fragment descends from, pairs whose read 1 maps to the reference's forward strand (F1R2) come from the original + strand, and F2R1 pairs from the $-$ strand (Figure~\ref{fig:read-orientation}).  A site's reads thus fall into $n_1$ F1R2 and $n_2$ F2R1 reads, $a_1$ and $a_2$ of them alt.  \texttt{propose\_variants} tabulates these counts by the reference's three-base context: for each site with two or more reads of an alt base, and as histograms of depth for the far more numerous sites with zero or one alt read.  \texttt{learn\_read\_orientation\_model} fits a generative model of these counts to the sample, and the posterior model uses it in the likelihood of a sequencing error.
+
+The model has four steps.  First, hybrid capture recovers the two original strands unequally, by an amount that varies from site to site and library to library, so that $n_1$ is beta-binomial given the depth, with the sample's capture bias fit to all the reads of the tabulated sites.  Second, every strand of every site is damaged at some rate.  A damage process is named by the damaged strand's own context and the base it comes to read, eg ACG$\to$ATG on whichever strand reads ACG, so a site of context $c$ can be damaged on its + strand by $c \to x$ and on its $-$ strand by $\mathrm{rc}(c) \to \mathrm{rc}(x)$, where rc is the reverse complement.  Each of the 192 processes has its own beta distribution of rates across sites.  Third, the site's genotype is homozygous reference, a germline or somatic heterozygote, or homozygous alt, with priors learned for each pair of a context and its reverse complement.  Fourth, at a homozygous reference site each strand's alt reads are binomial at that strand's damage rate, so that damage puts alt reads in one orientation, while at a real variant the reads of both strands share one allele fraction, so that the alt reads split between the orientations like the reads overall.  The allele fractions of germline heterozygotes come from the \texttt{segment\_pileups} segments, which accounts for loss of heterozygosity.
+
+Expectation-maximization fits the genotype priors and the damage distributions.  Its M step for the damage distributions is exact, by Newton's method, with a hierarchical prior through which processes with few damaged reads borrow strength from the others, and with bounds that keep damage from imitating a heterozygote; SQUAREM accelerates convergence.  Unlike GATK's LearnReadOrientationModel, which makes an artifact a discrete state of a site with a fixed allele fraction and orientation bias, the model treats damage as a continuous rate on each strand, which sites without alt reads also inform.
+
+In \texttt{filter\_variants}, the sequencing-error likelihood of an SNV whose reads' orientations are known mixes the error likelihood from TLOD with the likelihood that its alt reads come from damage at a homozygous reference site, relative to the split between orientations that every real variant shares.  The workflow runs \texttt{learn\_read\_orientation\_model} on request, eg for FFPE samples.  [TODO: this subsection is AI-generated and needs to be rewritten.]
+
+\begin{figure*}[tbp]
+  \centering
+  \input{Figures/read-orientation}
+  \caption{How \texttt{learn\_read\_orientation\_model} models read orientation artifacts.  (a) A damaged base on one strand of the original fragment, here a cytosine deaminated to uracil, is read as the alt base T only by the read pairs that descend from that strand, which are all in one orientation (F1R2 for the + strand), while the pairs from the other strand read the reference.  A real variant's alt reads, by contrast, come from both strands in proportion to their reads.  (b) The generative model of a site's reads by orientation, which the tool fits to a sample's counts by EM, and which \texttt{filter\_variants} uses in the likelihood of a sequencing error.}
+  \label{fig:read-orientation}
+\end{figure*}
+
+\subsection*{\texttt{learn\_slippage\_model}: polymerase slippage}
+Polymerase slippage adds or removes repeat units of a short tandem repeat (STR) during PCR or sequencing.  Its rate depends on the repeat unit length, the STR's length, and the sequencing technology, and indel base qualities do not capture it.  By default \texttt{filter\_variants} follows FilterMutectCalls: an indel that changes by one the number of units of an STR of at least 8 reference bases can be slippage, and its tumor alt count given slippage is beta-binomial with fixed pseudocounts that approximate FilterMutectCalls' likelihood.  \texttt{learn\_slippage\_model} instead learns slip rates from one sample, such as a normal, sequenced with the same technology as the tumors, and its model serves every tumor of that technology and reference.
+
+Its input, from \texttt{collect\_str\_slippage\_counts}, a port of GATK CollectSTRSlippageCounts, lists each STR with a repeat unit of 1 to 5 bases and a length of at least 7 bases, the numbers of fragments spanning it whose length differs from the reference by $-4$ or fewer, $-3$, \ldots, or $+4$ or more units, or by part of a unit, and the STR's two most common changes, with their population allele frequencies.  Since an STR may carry a germline indel, the model gives each STR a hidden genotype: homozygous reference, heterozygous with the reference allele or the most common change on the minor haplotype, or homozygous for that change, with Hardy--Weinberg priors in the change's population allele frequency $q$ (Figure~\ref{fig:slippage}b).  A fragment comes from the reference allele with probability 1, $f$, $1-f$, or 0, where $f$ is the MAF of the STR's \texttt{segment\_pileups} segment, or 1/2 without one, and then slips by $-2$, $-1$, $+1$, or $+2$ units, with log odds parametrized to rise with the allele's length in bases and, at a fixed length, to fall with its unit length.  Each STR's counts are Dirichlet-multinomial with a single concentration, which lets slip rates vary between STRs, and L-BFGS maximizes the likelihood, summed over genotypes.  The learned rates differ greatly between technologies (Figure~\ref{fig:slippage}d,e).
+
+These rates are averages over all STRs, but a few hot STRs, mostly where reads mismap or where a panel of normals has indels, slip far more often than the rest.  A single distribution of slip probabilities would take its spread from them and give slippage a tail fat enough to explain real somatic indels.  So the tool also fits the bulk of the STRs, those without a common alt allele or a change of whole units in 15\% of their fragments, in two tiers: easy STRs, inside regions whose 151-mers are unique among hundreds of assemblies, less long low-complexity runs and the indel sites of a panel of normals, and hard STRs outside them, 16\% of hg38's STRs.  For each tier, unit length, and length bin, a beta-binomial of the fragments that slip by one or two units has its own maximum-likelihood mean and concentration.
+
+In \texttt{filter\_variants}, an indel that changes an STR by one or two units can be slippage (Figure~\ref{fig:slippage}a).  The STR has a slip probability $\theta \sim \mathrm{Beta}(c\mu, c(1-\mu))$, with $c$ and $\mu$ from the bulk beta-binomial of its tier, unit length, and length bin, and $\mu$ split among the slips in proportion to the learned rates.  The tumor and the matched normal share $\theta$, because how often an STR slips is a property of the STR more than of the library.  If $k_t$ of the tumor's $n_t$ reads and $k_n$ of the normal's $n_n$ reads have the indel, integrating out $\theta$ gives
+\begin{align*}
+P(k_t, k_n) = {} & \mathrm{BB}(k_n \mid n_n, c\mu, c(1-\mu)) \\
+& \times \mathrm{BB}(k_t \mid n_t, c\mu + k_n, c(1-\mu) + n_n - k_n),
+\end{align*}
+where BB is the beta-binomial.  The normal's reads thus update the prior of the tumor's slip probability, so that a normal without slips makes slippage at a high tumor allele fraction unlikely (Figure~\ref{fig:slippage}c).  Indels of one unit of STRs with longer units keep the default rule.  [TODO: this subsection is AI-generated and needs to be rewritten.]
+
+\begin{figure*}[tbp]
+  \centering
+  \input{Figures/slippage}
+  \caption{How \texttt{learn\_slippage\_model} models polymerase slippage.  (a) Fragments of a homopolymer of ten A's that lose or gain one A, and the likelihood of slippage in \texttt{filter\_variants}: the tumor and the matched normal share the STR's slip probability $\theta$, so that the normal's reads update the tumor's beta-binomial.  (b) The steps of the model.  (c) The probability, given slippage, that at least $k$ of a tumor's 60 reads lose one A of a homopolymer of ten A's, in the model learned from the SEQC2 normal sequenced on an Illumina HiSeq 4000: at an easy STR, at a hard STR, at a hard STR whose matched normal has none of 40 reads slipped, and under the default rule.  At an easy STR, slippage almost never reaches an allele fraction of 10\%.  (d) The learned probability that a fragment of a reference allele loses one repeat unit, by the allele's length and unit length, in the same model.  These rates are averages over all STRs, including the hot ones.  (e) The same for homopolymers, from normals sequenced on four platforms: Illumina HiSeq 4000 and NovaSeq 6000 (SEQC2), Element AVITI (SMaHT COLO829), and Ultima UG 100 (GIAB HG008).}
+  \label{fig:slippage}
+\end{figure*}
+
+\section{Supplementary figures} \label{note:supplementary-figures}
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-wes-wgs-chr1.pdf}
+  \caption{\textbf{\reporttitle{seqc2-wes-wgs-chr1}.} As Figure~\ref{fig:seqc2-wes-wgs}, on chromosome 1 only, which DeepSomatic's training held out, with DeepSomatic.  \reportmissing{seqc2-wes-wgs-chr1}}
+  \label{fig:seqc2-wes-wgs-chr1}
+\end{figure*}
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-ffpe-wes-chr1.pdf}
+  \caption{\textbf{\reporttitle{seqc2-ffpe-wes-chr1}.} As Figure~\ref{fig:seqc2-ffpe-wes}, on chromosome 1 only, which DeepSomatic's training held out, with DeepSomatic.  \reportmissing{seqc2-ffpe-wes-chr1}}
+  \label{fig:seqc2-ffpe-wes-chr1}
+\end{figure*}
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-ffpe-wgs-chr1.pdf}
+  \caption{\textbf{\reporttitle{seqc2-ffpe-wgs-chr1}.} As Figure~\ref{fig:seqc2-ffpe-wgs}, on chromosome 1 only, which DeepSomatic's training held out, with DeepSomatic.  \reportmissing{seqc2-ffpe-wgs-chr1}}
+  \label{fig:seqc2-ffpe-wgs-chr1}
+\end{figure*}
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-purity-chr1.pdf}
+  \caption{\textbf{\reporttitle{seqc2-purity-chr1}.} As Figure~\ref{fig:seqc2-purity}, on chromosome 1 only, which DeepSomatic's training held out, with DeepSomatic.  DeepSomatic was run on chromosome 1 only on the titrations.  \reportmissing{seqc2-purity-chr1}}
+  \label{fig:seqc2-purity-chr1}
+\end{figure*}
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-purity-50x.pdf}
+  \caption{\textbf{\reporttitle{seqc2-purity-50x}.} As Figure~\ref{fig:seqc2-purity}, with every BAM, the tumors' and the normal's, subsampled to half its reads (about 50x).  \reportmissing{seqc2-purity-50x}}
+  \label{fig:seqc2-purity-50x}
+\end{figure*}
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-purity-50x-chr1.pdf}
+  \caption{\textbf{\reporttitle{seqc2-purity-50x-chr1}.} As Figure~\ref{fig:seqc2-purity-50x}, on chromosome 1 only, with DeepSomatic.  \reportmissing{seqc2-purity-50x-chr1}}
+  \label{fig:seqc2-purity-50x-chr1}
+\end{figure*}
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-purity-30x.pdf}
+  \caption{\textbf{\reporttitle{seqc2-purity-30x}.} As Figure~\ref{fig:seqc2-purity}, with every BAM, the tumors' and the normal's, subsampled to 30\% of its reads (about 30x).  \reportmissing{seqc2-purity-30x}}
+  \label{fig:seqc2-purity-30x}
+\end{figure*}
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-purity-30x-chr1.pdf}
+  \caption{\textbf{\reporttitle{seqc2-purity-30x-chr1}.} As Figure~\ref{fig:seqc2-purity-30x}, on chromosome 1 only, with DeepSomatic.  \reportmissing{seqc2-purity-30x-chr1}}
+  \label{fig:seqc2-purity-30x-chr1}
+\end{figure*}
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/smaht-colo829blt50-chr1.pdf}
+  \caption{\textbf{\reporttitle{smaht-colo829blt50-chr1}.} As Figure~\ref{fig:smaht-colo829blt50}, on chromosome 1 only, with every caller, including those run on chromosome 1 only.  \reportmissing{smaht-colo829blt50-chr1}}
+  \label{fig:smaht-colo829blt50-chr1}
+\end{figure*}
 
 %TC:endignore
 %the command above ignores this section for word count
