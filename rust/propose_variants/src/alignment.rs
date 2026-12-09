@@ -260,7 +260,9 @@ const SW_PAD_LENGTH: usize = 10;
 /// go across the whole haplotypes.  This gave the CIGARs of aligning the whole haplotypes for every haplotype of the
 /// samples it was checked on, though nothing guarantees that Smith-Waterman breaks ties between equally good alignments
 /// the same way in the window.  A short window anchors its ends less strongly than the whole haplotypes do, so if
-/// Smith-Waterman doesn't align the window from end to end, the whole haplotypes are aligned instead.
+/// Smith-Waterman doesn't align the window from end to end, the whole haplotypes are aligned instead.  They are also
+/// aligned instead if indels end up next to each other, such as a deletion at the start of the window and an insertion
+/// at its end: left-alignment moves them together, if at all, where the whole haplotypes' alignment may put them apart.
 pub fn calculate_cigar(
     reference: &[u8],
     alternate: &[u8],
@@ -319,7 +321,11 @@ pub fn calculate_cigar(
     if suffix == 0 && window.trailing_deletion_bases_removed > 0 {
         non_standard.0.push(CigarElement::new(CigarOp::D, window.trailing_deletion_bases_removed));
     }
-    Some(left_align_keeping_end_deletions(&non_standard, reference, alternate, leading_deletions))
+    let cigar = left_align_keeping_end_deletions(&non_standard, reference, alternate, leading_deletions);
+    if cigar.elements().windows(2).any(|pair| pair[0].op.is_indel() && pair[1].op.is_indel()) {
+        return calculate_whole_cigar(reference, alternate, parameters, overhang);
+    }
+    Some(cigar)
 }
 
 /// [`calculate_cigar`] by aligning the whole haplotypes
@@ -573,9 +579,24 @@ mod tests {
     }
 
     #[test]
+    fn a_deletion_next_to_an_insertion_in_the_window_moves_left() {
+        // chr1:1362721-1362850 of GRCh38 and a haplotype of SEQC2 WGS_IL_TN_1 there with three of the twenty As
+        // deleted and TT inserted seven As later: in the window between the bases the haplotypes share, the deletion
+        // and the insertion are next to each other and don't move left together
+        let reference = "CAGTGAGCCGAGATCGTGCCGTTGCATTCCAGCCTGGGAAACAGAGTGAGACTCCATCTCAAAAAAAAAAAAAAAAAAAAGGGTTGGGCGCGGTGGCTC\
+                         ACATCGGTAATCCCAGCACCTTGGGAGGCCG";
+        let alternate = "CAGTGAGCCGAGATCGTGCCGTTGCATTCCAGCCTGGGAAACAGAGTGAGACTCCATCTCAAAAAAATTAAAAAAAAAAGGGTTGGGCGCGGTGGCTC\
+                         ACATCGGTAATCCCAGCACCTTGGGAGGCCG";
+        for overhang in [OverhangStrategy::SoftClip, OverhangStrategy::Indel] {
+            let actual = calculate_cigar(reference.as_bytes(), alternate.as_bytes(), &NEW_SW_PARAMETERS, overhang);
+            assert_eq!(actual, Some(cigar("60M3D7M2I60M")), "{overhang:?}");
+        }
+    }
+
+    #[test]
     fn aligning_the_window_between_shared_bases_is_aligning_the_whole_haplotypes() {
-        // references of short tandem repeats and random bases, and alternates with substitutions, deletions, insertions
-        // and tandem duplications
+        // references of short tandem repeats and random bases, and alternates with substitutions, deletions, insertions,
+        // tandem duplications and bases replaced by a different number of others
         let mut rng = fastrand::Rng::with_seed(14);
         let random_bases = |rng: &mut fastrand::Rng, length: usize| -> Vec<u8> {
             (0..length).map(|_| b"ACGT"[rng.usize(..4)]).collect()
@@ -594,11 +615,15 @@ mod tests {
             for _ in 0..rng.usize(1..=3) {
                 let at = rng.usize(..alternate.len());
                 let length = rng.usize(1..=(alternate.len() - at).min(40));
-                match rng.usize(..4) {
+                match rng.usize(..5) {
                     0 => alternate[at] = b"ACGT".iter().copied().find(|&base| base != alternate[at]).unwrap(),
                     1 => drop(alternate.drain(at..at + length)),
                     2 => drop(alternate.splice(at..at, random_bases(&mut rng, length))),
-                    _ => drop(alternate.splice(at..at, alternate[at..at + length].to_vec())),
+                    3 => drop(alternate.splice(at..at, alternate[at..at + length].to_vec())),
+                    _ => {
+                        let replacement_length = rng.usize(1..=10);
+                        drop(alternate.splice(at..at + length, random_bases(&mut rng, replacement_length)))
+                    }
                 }
             }
             for overhang in [OverhangStrategy::SoftClip, OverhangStrategy::Indel] {
