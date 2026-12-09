@@ -17,6 +17,7 @@ from permutect.architecture.posterior_model import DEFAULT_MIN_GERMLINE_HETS
 from permutect.architecture.posterior_model import DEFAULT_NUM_SPECTRUM_WARMUP_STEPS
 from permutect.architecture.posterior_model import DEFAULT_SPECTRUM_CONVERGENCE_THRESHOLD
 from permutect.architecture.posterior_model import DEFAULT_SPECTRUM_LEARNING_RATE
+from permutect.architecture.posterior_model import DEFAULT_SPECTRUM_SPARSITY_THRESHOLD
 from permutect.architecture.posterior_model import PosteriorModel
 from permutect.architecture.posterior_model_priors import DEFAULT_CONTEXT_DEPENDENT_ARTIFACT_PRIORS
 from permutect.data import plain_text_data
@@ -142,6 +143,15 @@ def parse_arguments(argv=None):
         default=DEFAULT_SPECTRUM_CONVERGENCE_THRESHOLD,
         help="fitting allele fraction spectra and priors stops when an EM iteration changes the mean log evidence per "
         "variant by less than this",
+    )
+    parser.add_argument(
+        "--" + constants.SPECTRUM_SPARSITY_THRESHOLD_NAME,
+        type=float,
+        default=DEFAULT_SPECTRUM_SPARSITY_THRESHOLD,
+        help="the EM that fits allele fraction spectra and priors leaves out of its L-BFGS passes the variants whose "
+        "posteriors of the calls with learned spectra (somatic, artifact, normal artifact) are all below this at the last "
+        "E step, which can't change the spectra, and evaluates the somatic spectrum only for variants whose somatic "
+        "posterior is above it.  0 turns this off.",
     )
     parser.add_argument(
         "--" + constants.GERMLINE_HET_LOGIT_REFERENCE_NAME,
@@ -297,6 +307,7 @@ def main_without_parsing(args):
         spectrum_batch_size=getattr(args, constants.SPECTRUM_BATCH_SIZE_NAME),
         num_spectrum_warmup_steps=getattr(args, constants.NUM_SPECTRUM_WARMUP_STEPS_NAME),
         spectrum_convergence_threshold=getattr(args, constants.SPECTRUM_CONVERGENCE_THRESHOLD_NAME),
+        spectrum_sparsity_threshold=getattr(args, constants.SPECTRUM_SPARSITY_THRESHOLD_NAME),
         germline_het_logit_reference=getattr(args, constants.GERMLINE_HET_LOGIT_REFERENCE_NAME),
         min_germline_hets=getattr(args, constants.MIN_GERMLINE_HETS_NAME),
         min_germline_het_logit_shift=getattr(args, constants.MIN_GERMLINE_HET_LOGIT_SHIFT_NAME),
@@ -342,6 +353,7 @@ def make_filtered_vcf(
     spectrum_batch_size: int = None,
     num_spectrum_warmup_steps: int = DEFAULT_NUM_SPECTRUM_WARMUP_STEPS,
     spectrum_convergence_threshold: float = DEFAULT_SPECTRUM_CONVERGENCE_THRESHOLD,
+    spectrum_sparsity_threshold: float = DEFAULT_SPECTRUM_SPARSITY_THRESHOLD,
     germline_het_logit_reference: float = DEFAULT_GERMLINE_HET_LOGIT_REFERENCE,
     min_germline_hets: int = DEFAULT_MIN_GERMLINE_HETS,
     min_germline_het_logit_shift: float = DEFAULT_MIN_GERMLINE_HET_LOGIT_SHIFT,
@@ -350,9 +362,9 @@ def make_filtered_vcf(
     :param num_processes: the number of processes that read and normalize chunks of the plain text test dataset at once
     :param spectrum_batch_size: the batch size for the warm start of fitting the spectra and for finding the thresholds,
         by default training_params.batch_size
-    :param num_spectrum_iterations, spectrum_learning_rate, num_spectrum_warmup_steps, spectrum_convergence_threshold:
-        the maximum number of EM iterations, the warm start's learning rate and minimum number of steps, and the
-        convergence threshold of PosteriorModel.learn_priors_and_spectra
+    :param num_spectrum_iterations, spectrum_learning_rate, num_spectrum_warmup_steps, spectrum_convergence_threshold,
+        spectrum_sparsity_threshold: the maximum number of EM iterations, the warm start's learning rate and minimum
+        number of steps, and the convergence and sparsity thresholds of PosteriorModel.learn_priors_and_spectra
     :param germline_het_logit_reference, min_germline_hets, min_germline_het_logit_shift: the reference median logit of
         germline hets, the fewest hets that shift the artifact logits, and the least shift, in
         PosteriorModel.learn_priors_and_spectra
@@ -435,6 +447,7 @@ def make_filtered_vcf(
         learning_rate=spectrum_learning_rate,
         num_warmup_steps=num_spectrum_warmup_steps,
         convergence_threshold=spectrum_convergence_threshold,
+        sparsity_threshold=spectrum_sparsity_threshold,
         full_pass_loader=posterior_batches.in_order(FULL_PASS_BATCH_SIZE),
         germline_het_logit_reference=germline_het_logit_reference,
         min_germline_hets=min_germline_hets,

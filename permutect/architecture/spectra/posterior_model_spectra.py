@@ -26,6 +26,10 @@ from permutect.utils.enums import is_indel_b
 # or the other, a priori equally likely.
 SEQ_ERROR_DAMAGE_WEIGHT = 0.5
 
+# the calls whose likelihoods depend on the learned spectra: the somatic spectrum, the artifact spectra and the normal
+# artifact spectrum.  The others' come from fixed models.
+LEARNED_CALLS = (Call.SOMATIC, Call.ARTIFACT, Call.NORMAL_ARTIFACT)
+
 
 def has_orientation_counts_b(batch: Batch) -> Tensor:
     """
@@ -72,7 +76,62 @@ class PosteriorModelSpectra(nn.Module):
 
     def spectra_log_likelihoods_bc(self, batch: Batch) -> tuple[torch.Tensor, torch.Tensor]:
         """
-        'bc' indexing denotes by datum within batch, then by Call type
+        The tumor's (spectra) and the normal's log likelihoods of each variant's reads given each call: the fixed ones of
+        fixed_log_likelihoods_bc with the learned ones of learned_log_likelihoods in their places.  'bc' indexing denotes
+        by datum within batch, then by Call type.
+        """
+        spectra_log_lks_bc, normal_log_lks_bc = self.fixed_log_likelihoods_bc(batch)
+        somatic_b, artifact_b, na_tumor_b, na_normal_b = self.learned_log_likelihoods(batch)
+        spectra_log_lks_bc[:, Call.SOMATIC] = somatic_b
+        spectra_log_lks_bc[:, Call.ARTIFACT] = artifact_b
+        spectra_log_lks_bc[:, Call.NORMAL_ARTIFACT] = na_tumor_b
+        normal_log_lks_bc[:, Call.NORMAL_ARTIFACT] = na_normal_b
+        return spectra_log_lks_bc, normal_log_lks_bc
+
+    def learned_log_likelihoods(
+        self, batch: Batch, somatic_indices: Tensor = None, cached_somatic_b: Tensor = None
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """
+        The log likelihoods that depend on the learned spectra (LEARNED_CALLS): the tumor's given SOMATIC, ARTIFACT and
+        NORMAL_ARTIFACT, and the normal's given NORMAL_ARTIFACT.  The somatic spectrum's quadrature makes it the costliest
+        likelihood: with somatic_indices, it's evaluated only for those of the batch's data, and the others' somatic log
+        likelihoods are those of cached_somatic_b.
+
+        :return: the tumor's somatic, artifact and normal artifact log likelihoods and the normal's normal artifact ones
+        """
+        var_types_b, mafs_b = batch.get(Data.VARIANT_TYPE), batch.get(Data.MAF)
+        depths_b, alt_counts_b = batch.get(Data.ORIGINAL_DEPTH), batch.get(Data.ORIGINAL_ALT_COUNT)
+        normal_depths_b, normal_alt_counts_b = (
+            batch.get(Data.ORIGINAL_NORMAL_DEPTH),
+            batch.get(Data.ORIGINAL_NORMAL_ALT_COUNT),
+        )
+        na_tumor_b, na_normal_b = self.normal_artifact_spectra.forward(
+            var_types_b=var_types_b,
+            tumor_alt_counts_b=alt_counts_b,
+            tumor_depths_b=depths_b,
+            normal_alt_counts_b=normal_alt_counts_b,
+            normal_depths_b=normal_depths_b,
+        )
+        # without alt reads in the normal, the variant isn't a normal artifact
+        na_normal_b = torch.where(normal_alt_counts_b < 1, constants.IMPOSSIBLE_LOG_PROB, na_normal_b)
+        if somatic_indices is None:
+            somatic_b = self.somatic_spectrum.forward(depths_b, alt_counts_b, mafs_b)
+        else:
+            somatic_b = cached_somatic_b.index_put(
+                (somatic_indices,),
+                self.somatic_spectrum.forward(
+                    depths_b[somatic_indices], alt_counts_b[somatic_indices], mafs_b[somatic_indices]
+                ),
+            )
+        artifact_b = self.artifact_spectra.forward(var_types_b, depths_b, alt_counts_b)
+        return somatic_b, artifact_b, na_tumor_b, na_normal_b
+
+    def fixed_log_likelihoods_bc(self, batch: Batch) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        The tumor's (spectra) and the normal's log likelihoods that don't depend on the learned spectra, those of the
+        germline, read orientation and slippage models, Mutect2's sequencing error and the normal's sequencing error, with
+        0 in place of the learned ones of learned_log_likelihoods.  'bc' indexing denotes by datum within batch, then by
+        Call type.
         """
         var_types_b, log_afs_b, mafs_b = (
             batch.get(Data.VARIANT_TYPE),
@@ -85,18 +144,7 @@ class PosteriorModelSpectra(nn.Module):
             batch.get(Data.ORIGINAL_NORMAL_ALT_COUNT),
         )
 
-        na_tumor_log_lks_b, na_normal_log_lks_b = self.normal_artifact_spectra.forward(
-            var_types_b=var_types_b,
-            tumor_alt_counts_b=alt_counts_b,
-            tumor_depths_b=depths_b,
-            normal_alt_counts_b=normal_alt_counts_b,
-            normal_depths_b=normal_depths_b,
-        )
-
         spectra_log_lks_bc = torch.zeros((batch.size(), len(Call)), device=self._device, dtype=self._dtype)
-        spectra_log_lks_bc[:, Call.SOMATIC] = self.somatic_spectrum.forward(depths_b, alt_counts_b, mafs_b)
-        spectra_log_lks_bc[:, Call.ARTIFACT] = self.artifact_spectra.forward(var_types_b, depths_b, alt_counts_b)
-        spectra_log_lks_bc[:, Call.NORMAL_ARTIFACT] = na_tumor_log_lks_b
         spectra_log_lks_bc[:, Call.SEQ_ERROR] = self.seq_error_log_likelihoods_b(batch)
         # the tumor and the normal share a germline genotype, so their germline likelihood is a joint one, which goes
         # here, and the normal's germline column below stays 0.  Indels have their own parameters, given their STRs'
@@ -140,9 +188,6 @@ class PosteriorModelSpectra(nn.Module):
         # the contaminant's reads are in the tumor alone
         normal_log_lks_bc[:, Call.CONTAMINATION] = normal_seq_error_log_lks
         normal_log_lks_bc[:, Call.SLIPPAGE] = normal_slippage_log_lks_b
-        normal_log_lks_bc[:, Call.NORMAL_ARTIFACT] = torch.where(
-            normal_alt_counts_b < 1, constants.IMPOSSIBLE_LOG_PROB, na_normal_log_lks_b
-        )
 
         return spectra_log_lks_bc, normal_log_lks_bc
 
