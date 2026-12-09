@@ -34,8 +34,8 @@ GTCCTGGACACGCTGTTGGCC
 from __future__ import annotations
 
 import collections
+import hashlib
 import io
-import math
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
@@ -69,6 +69,12 @@ LOG10_TO_LN = 2.30258509299
 
 NUM_RAW_DATA_TO_NORMALIZE_AT_ONCE = 10000
 
+# the fragment length's column in a read's line, after the read group index
+FRAGMENT_LENGTH_COLUMN = 7
+
+# the file index parses its ref reads' fragment lengths this many lines at a time
+NUM_READ_LINES_TO_PARSE_AT_ONCE = 100_000
+
 DISTANCE_FROM_END_SATURATION = 20
 
 
@@ -97,17 +103,20 @@ def next_nonblank_line(file):
 @dataclass(frozen=True)
 class PlainTextFileIndex:
     """
-    Where each datum with alt reads starts in a plain text dataset file, from a pass over the file that skips the rest
+    What preprocessing needs to know of a plain text dataset file before it normalizes any of its data: where each
+    datum with alt reads starts, and the transform of the file's fragment lengths, which is fit to those of all these
+    data's ref reads.  It comes from a pass over the file that parses only the ref reads' fragment lengths.
     """
 
     dataset_file: str
     source: int
     data_offsets: np.ndarray  # the byte offset of each datum's label line
     num_reads: int  # the ref and alt reads of these data, before their counts are capped
+    fragment_length_transform: ReadQuantileTransform | None  # None if the file has no data
 
     @classmethod
     def of(cls, dataset_file: str, source: int) -> PlainTextFileIndex:
-        num_reads, data_offsets = 0, []
+        num_reads, data_offsets, ref_read_lines, fragment_lengths = 0, [], [], []
         with open(dataset_file, "rb") as file:  # binary, so that tell() gives byte offsets
             while label_line := next_nonblank_line(file):  # the label line is the first line of each datum
                 offset = file.tell() - len(label_line)
@@ -120,8 +129,9 @@ class PlainTextFileIndex:
                     int, file.readline().split()
                 )
 
-                # skip the read tensors
-                for _ in range(ref_tensor_size + alt_tensor_size + normal_ref_tensor_size + normal_alt_tensor_size):
+                # keep the ref reads' lines and skip the other read tensors
+                datum_ref_read_lines = [file.readline() for _ in range(ref_tensor_size)]
+                for _ in range(alt_tensor_size + normal_ref_tensor_size + normal_alt_tensor_size):
                     file.readline()
 
                 file.readline()  # skip the original depths line
@@ -130,8 +140,17 @@ class PlainTextFileIndex:
                 if alt_tensor_size > 0:  # data with no alts is skipped
                     data_offsets.append(offset)
                     num_reads += ref_tensor_size + alt_tensor_size  # we don't use normal reads
+                    ref_read_lines += datum_ref_read_lines
+                    if len(ref_read_lines) >= NUM_READ_LINES_TO_PARSE_AT_ONCE:
+                        fragment_lengths.append(fragment_length_column(ref_read_lines))
+                        ref_read_lines = []
 
-        return cls(dataset_file, source, np.array(data_offsets, dtype=np.int64), num_reads)
+        if ref_read_lines:
+            fragment_lengths.append(fragment_length_column(ref_read_lines))
+        if data_offsets and not fragment_lengths:
+            raise ValueError(f"{dataset_file} has no ref reads, to whose fragment lengths its reads' are normalized.")
+        transform = ReadQuantileTransform(np.concatenate(fragment_lengths)) if fragment_lengths else None
+        return cls(dataset_file, source, np.array(data_offsets, dtype=np.int64), num_reads, transform)
 
     def __len__(self) -> int:
         return len(self.data_offsets)
@@ -158,40 +177,33 @@ class PlainTextSegment:
 @dataclass(frozen=True)
 class PlainTextChunk:
     """
-    Data of plain text dataset files that are normalized together: a segment of each file the chunk spans, and the seed
-    of its downsampling and quantile transform, so that any process, in any order, normalizes it the same
+    Data of a plain text dataset file that are read and normalized together: a segment of the file, the transform of
+    the file's fragment lengths, and the seed of the data's downsampling.  How a datum is normalized depends only on it,
+    the transform and the seed, so neither the chunks nor the processes that normalize them change any datum.
     """
 
-    segments: tuple[PlainTextSegment, ...]
+    segment: PlainTextSegment
+    fragment_length_transform: ReadQuantileTransform
     seed: int
 
     def normalize(self) -> StackedData:
-        raw = read_raw_stacked_data(self.segments, torch.Generator().manual_seed(self.seed))
-        return normalize_raw_data(raw, make_read_quantile_transform(raw, random_state=self.seed))
+        return normalize_raw_data(read_raw_stacked_data([self.segment], self.seed), self.fragment_length_transform)
 
 
 def plain_text_chunks(file_indices: list[PlainTextFileIndex], seed: int) -> list[PlainTextChunk]:
     """
-    The chunks of the data of plain text dataset files, as when the files were read in turn: of all the files' data in
-    order, ceil(num_data / NUM_RAW_DATA_TO_NORMALIZE_AT_ONCE) chunks of num_data // num_chunks data, the last of which also
-    takes the rest.  Chunk n has seed + n.
+    The chunks of the data of plain text dataset files, in order: the data of each file in turn,
+    NUM_RAW_DATA_TO_NORMALIZE_AT_ONCE at a time
     """
-    num_data = sum(len(file_index) for file_index in file_indices)
-    num_chunks = math.ceil(num_data / NUM_RAW_DATA_TO_NORMALIZE_AT_ONCE)
-    data_per_chunk = num_data // num_chunks
-    chunk_starts = [chunk * data_per_chunk for chunk in range(num_chunks)] + [num_data]
-
-    # the index of each file's first datum among all the files' data
-    file_starts = np.cumsum([0] + [len(file_index) for file_index in file_indices])
-    chunks = []
-    for n, (chunk_start, chunk_end) in enumerate(zip(chunk_starts[:-1], chunk_starts[1:])):
-        segments = tuple(
-            file_index.segment(max(chunk_start, file_start) - file_start, min(chunk_end, file_end) - file_start)
-            for file_index, file_start, file_end in zip(file_indices, file_starts[:-1], file_starts[1:])
-            if file_start < chunk_end and chunk_start < file_end
+    return [
+        PlainTextChunk(
+            file_index.segment(start, min(start + NUM_RAW_DATA_TO_NORMALIZE_AT_ONCE, len(file_index))),
+            file_index.fragment_length_transform,
+            seed,
         )
-        chunks.append(PlainTextChunk(segments, seed + n))
-    return chunks
+        for file_index in file_indices
+        for start in range(0, len(file_index), NUM_RAW_DATA_TO_NORMALIZE_AT_ONCE)
+    ]
 
 
 def normalized_in_order(chunks: list[PlainTextChunk], num_processes: int) -> Iterator[StackedData]:
@@ -214,12 +226,21 @@ def normalized_in_order(chunks: list[PlainTextChunk], num_processes: int) -> Ite
             yield pending.popleft().result()
 
 
-def read_raw_stacked_data(segments: Iterable[PlainTextSegment], generator: torch.Generator) -> StackedData:
+def downsampling_generator(seed: int, variant_line: str) -> torch.Generator:
+    """
+    The random number generator of a datum's downsampling, seeded by a hash of the seed and the datum's
+    contig:position,ref->alt line, so that the reads a datum keeps don't depend on the data before it
+    """
+    digest = hashlib.blake2b(f"{seed} {variant_line.strip()}".encode(), digest_size=8).digest()
+    return torch.Generator().manual_seed(int.from_bytes(digest, "little"))
+
+
+def read_raw_stacked_data(segments: Iterable[PlainTextSegment], seed: int) -> StackedData:
     """
     The data with alt reads of segments of plain text dataset files, in order.  Rather than making a Datum of each
     datum, it collects the lines of all the data and converts their numbers at once.  A datum with more ref or alt reads
-    than the caps on ref and alt counts keeps a random choice of its ref reads and of its alt reads, drawn from the
-    generator.
+    than the caps on ref and alt counts keeps a random choice of its ref reads and of its alt reads, drawn from its
+    downsampling_generator with the seed.
     """
     records, read_lines = [], []
     for segment in segments:
@@ -250,10 +271,11 @@ def read_raw_stacked_data(segments: Iterable[PlainTextSegment], generator: torch
     # of its alt reads.  The rows of the reads of data in between, which are all kept, are kept in runs.
     kept_ref_counts, kept_alt_counts = [cap_ref_count(n) for n in ref_counts], [cap_alt_count(n) for n in alt_counts]
     kept_rows, read_start, all_kept_from = [], 0, 0
-    for ref_count, alt_count, kept_ref_count, kept_alt_count in zip(
-        ref_counts, alt_counts, kept_ref_counts, kept_alt_counts
+    for variant_line, ref_count, alt_count, kept_ref_count, kept_alt_count in zip(
+        variant_lines, ref_counts, alt_counts, kept_ref_counts, kept_alt_counts
     ):
         if kept_ref_count < ref_count or kept_alt_count < alt_count:
+            generator = downsampling_generator(seed, variant_line)
             ref_rows = torch.randperm(ref_count, generator=generator)[:kept_ref_count].numpy()
             alt_rows = ref_count + torch.randperm(alt_count, generator=generator)[:kept_alt_count].numpy()
             kept_rows += [np.arange(all_kept_from, read_start), read_start + ref_rows, read_start + alt_rows]
@@ -343,21 +365,15 @@ NORMAL_QUANTILE_BOUNDS = tuple(
 
 class ReadQuantileTransform:
     """
-    Maps values to the standard normal quantiles of their quantiles among the values it is fit to, a random subsample of
-    at most SUBSAMPLE of them, interpolating between NUM_QUANTILES quantiles.  It is scikit-learn's (1.8 and 1.9)
-    QuantileTransformer(n_quantiles=100, output_distribution="normal") bit for bit, computing in the values' dtype as it
-    did, so that replacing it, which dropped scikit-learn and SciPy, didn't change preprocessing.
+    Maps values to the standard normal quantiles of their quantiles among all the values it is fit to, interpolating
+    between NUM_QUANTILES quantiles.  It is scikit-learn's (1.8 and 1.9) QuantileTransformer(n_quantiles=100,
+    output_distribution="normal", subsample=None) bit for bit, computing in the values' dtype as it did.
     """
 
     NUM_QUANTILES = 100
-    SUBSAMPLE = 10_000
 
-    def __init__(self, values: np.ndarray, random_state: int = None):
+    def __init__(self, values: np.ndarray):
         values = np.asarray(values).ravel()
-        if len(values) > self.SUBSAMPLE:
-            indices = np.arange(len(values))
-            np.random.RandomState(random_state).shuffle(indices)
-            values = values[indices[: self.SUBSAMPLE]]
         self.references = np.linspace(0, 1, max(1, min(self.NUM_QUANTILES, len(values))))
         self.quantiles = np.nanpercentile(values, self.references * 100)
 
@@ -381,27 +397,20 @@ class ReadQuantileTransform:
         return result.astype(values.dtype)
 
 
-def make_read_quantile_transform(raw: StackedData, random_state: int = None) -> ReadQuantileTransform:
-    """
-    :param random_state: the seed of the random subsample of the reads to which the transform is fit
-    """
-    # fit to the fragment lengths of the ref reads of every datum, which come first among its reads
-    ref_counts, read_starts = get_data_field(raw.int_array_ve, None, Data.REF_COUNT), raw.read_offsets[:-1]
-    ref_reads_re = np.vstack([raw.reads_re[start : start + count] for start, count in zip(read_starts, ref_counts)])
-    return ReadQuantileTransform(ref_reads_re[:, 6], random_state)
-
-
 def make_normalized_mmap_data(
     dataset_files, sources: List[int] = None, num_processes: int = 1, seed: int = 0
 ) -> MemoryMappedData:
     """
     The data with alt reads of unnormalized plain text dataset files from Mutect2, normalized into memory-mapped arrays,
-    which save_to_tarfile saves.  In addition to quantile-normalizing the reads it replaces the info with new features.
+    which save_to_tarfile saves.  In addition to quantile-normalizing the reads' fragment lengths, by a transform of
+    each file's, it replaces the info with new features.  A datum's normalized data depend only on it, its file's
+    transform and the seed, so a change to some data, or to the other files, leaves the rest as they were but for any
+    change to the transform, which is fit to all of a file's ref reads and so hardly moves.
 
     :param dataset_files: the plain text files, whose data are taken in order
     :param sources if None, source is set to 0; if singleton list, all files are given that source; otherwise one source per file
     :param num_processes: the number of processes that read and normalize chunks of the data at once
-    :param seed: chunk n is normalized with seed + n, so that the data don't depend on the number of processes
+    :param seed: with each datum's variant, the seed of the random choice of reads of a datum with more than the caps
     """
     # no sources gives every file source 0, a single source is every file's, and otherwise file n has source n
     file_sources = [0 if sources is None else sources[0 if len(sources) == 1 else n] for n in range(len(dataset_files))]
@@ -614,6 +623,13 @@ def lines_to_array(lines: list[str]) -> np.ndarray:
     parses each number as Python's float does, but several times faster.
     """
     return clipped(np.loadtxt(lines, dtype=np.float64, ndmin=2, comments=None))
+
+
+def fragment_length_column(read_lines: list) -> np.ndarray:
+    """
+    The fragment lengths of reads, from their lines (str or bytes), as lines_to_array gives them
+    """
+    return clipped(np.loadtxt(read_lines, dtype=np.float64, usecols=FRAGMENT_LENGTH_COLUMN, ndmin=1, comments=None))
 
 
 def read_float(line: str):
