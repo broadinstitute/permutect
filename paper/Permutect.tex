@@ -368,8 +368,16 @@ We acknowledge Giles Hall for suggesting the use of memory-mapped datasets.
 % every supplementary figure is numbered S1, S2, ...
 \setcounter{figure}{0}
 \renewcommand{\thefigure}{S\arabic{figure}}
-\section{Comparison of BAMSurgeon and spike-in synthetic tumors} \label{note:bamsurgeon}
-[TODO: summarize the BAMSurgeon vs. spike-in comparison.]
+\section{Making synthetic tumors without BAMSurgeon} \label{note:bamsurgeon}
+
+\subsection*{Why we replaced BAMSurgeon}
+Our first synthetic tumors were made with BAMSurgeon 1.4.1\cite{bamsurgeon}.  Compared read by read with the BAM it came from, one of them showed unrealistic signals that a caller could learn.  BAMSurgeon realigns the reads at each mutation on their own, so BWA estimates insert sizes from a few dozen pairs; 22\% of the changed reads fell below mapping quality 20, and 54\% lost proper pairing.  Mutant reads were chosen regardless of haplotype, so the alt allele appeared on both haplotypes at about three quarters of the sites near a germline heterozygous SNP.  Every supplementary alignment was dropped.  In the DREAM tumors, also made with BAMSurgeon, an indel is often added to only one read of an overlapping pair (Figure~\ref{fig:dream}).  Patching BAMSurgeon fixed most of this.  But it still realigns every read at a site, mutant or not, and never mutates the PCR duplicates of mutant reads.
+
+\subsection*{How \texttt{spike\_in} works}
+\texttt{spike\_in}, in the Permutect repository, mutates DNA molecules rather than reads.  At each site it groups the read pairs into molecules, with PCR duplicates joining their original, and phases them by nearby germline heterozygous SNPs.  It then makes the molecules of one random haplotype mutant with probability twice the target allele fraction.  Every read of a mutant molecule, both mates and all duplicates, carries the mutation, whatever its base quality.  SNVs are edited in place without realignment.  Indel reads keep their 5$'$ ends, read through the indel, and are realigned together in one BWA run with the original alignment's options and fixed insert-size statistics.  Sites within a few bases of a germline variant are skipped, so that no truth allele can be merged with a germline one, and so are poorly mapped sites.  The edited reads replace the originals in one streaming merge that leaves every other record untouched.
+
+\subsection*{Comparison with a patched BAMSurgeon}
+We spiked the same 6,000 mutations into the same HiSeq X genome with the patched BAMSurgeon and with \texttt{spike\_in}.  Permutect's accuracy was the same on the 5,282 sites in both truth sets (SNV recall 0.579 and 0.575, indel recall 0.605 and 0.598), and so was precision overall.  So we did not switch tools to flatter Permutect.  \texttt{spike\_in} realigns about 6\% as many reads and runs three times faster.  [TODO: this note is AI-generated and needs to be rewritten.]
 
 \section{Differences between \texttt{propose\_variants} and Mutect2} \label{note:propose-variants}
 \texttt{propose\_variants} began as a port of Mutect2 to Rust.  This note describes how it differs from Mutect2 in GATK \gatkversion{}, the version used in our comparisons.
