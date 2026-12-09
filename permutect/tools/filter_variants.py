@@ -35,10 +35,12 @@ from permutect.metrics.evaluation_metrics import EvaluationMetrics
 from permutect.metrics.evaluation_metrics import Mistake
 from permutect.metrics.loss_metrics import AccuracyMetrics
 from permutect.metrics.posterior_result import PosteriorResultTable
+from permutect.misc_utils import TextVcfEditor
 from permutect.misc_utils import Timer
 from permutect.misc_utils import VcfEditor
 from permutect.misc_utils import get_tumor_sample_index
 from permutect.misc_utils import gpu_if_available
+from permutect.misc_utils import is_uncompressed_vcf
 from permutect.misc_utils import overlapping_filters
 from permutect.misc_utils import position_key
 from permutect.misc_utils import report_device
@@ -405,7 +407,7 @@ def make_filtered_vcf(
         read_orientation_model=read_orientation_model,
         slippage_model=slippage_model,
     )
-    posterior_data_loader = make_posterior_data_loader(
+    posterior_data = make_posterior_data(
         annotated_dataset=annotated_dataset,
         model=model,
         batch_size=training_params.batch_size,
@@ -414,7 +416,7 @@ def make_filtered_vcf(
     # the fields that fitting the spectra and finding the thresholds read, as tensors on the GPU if they fit, so that
     # those passes don't build a Datum and a Batch of every variant each time.  Writing the VCF needs the other fields.
     posterior_batches = CompactPosteriorData.from_memory_mapped_data(
-        posterior_data_loader.dataset.memory_mapped_data,
+        posterior_data,
         batch_size=training_params.batch_size if spectrum_batch_size is None else spectrum_batch_size,
         device=device,
     )
@@ -422,14 +424,14 @@ def make_filtered_vcf(
     print("Learning AF spectra")
     summary_writer = SummaryWriter(tensorboard_dir)
 
-    num_ignored_sites = genomic_span - len(posterior_data_loader.dataset)
+    num_ignored_sites = genomic_span - len(posterior_data)
     # here is where pretrained artifact priors and spectra are used if given
 
     posterior_model.learn_priors_and_spectra(
         posterior_batches,
         num_iterations=num_spectrum_iterations,
         summary_writer=summary_writer,
-        ignored_to_non_ignored_ratio=num_ignored_sites / len(posterior_data_loader.dataset),
+        ignored_to_non_ignored_ratio=num_ignored_sites / len(posterior_data),
         learning_rate=spectrum_learning_rate,
         num_warmup_steps=num_spectrum_warmup_steps,
         convergence_threshold=spectrum_convergence_threshold,
@@ -449,7 +451,7 @@ def make_filtered_vcf(
         output_vcf,
         contig_index_to_name_map,
         error_probability_thresholds,
-        posterior_data_loader,
+        PosteriorDataInOrder(posterior_data, training_params.batch_size),
         posterior_model,
         summary_writer=summary_writer,
         germline_mode=germline_mode,
@@ -549,12 +551,12 @@ def make_annotated_dataset(
 
 
 @torch.inference_mode()
-def make_posterior_data_loader(
+def make_posterior_data(
     annotated_dataset: ReadsDataset,
     model: ArtifactModel,
     batch_size: int,
     num_workers: int,
-):
+) -> MemoryMappedData:
     # Generate Datum objects without reads or haplotypes, where the INFO array holds the embedding and that of a
     # simulated twin, and with the cached artifact logit computed from the model
     posterior_generator = generate_posterior_data(annotated_dataset, model, batch_size, num_workers)
@@ -562,11 +564,31 @@ def make_posterior_data_loader(
         posterior_generator, estimated_num_data=len(annotated_dataset), estimated_num_reads=0
     )
     print(f"Size of filtering dataset: {len(posterior_mmap)}")
+    report_memory_usage("Finished creating posterior data.")
+    return posterior_mmap
 
-    posterior_dataset = ReadsDataset(posterior_mmap)
-    report_memory_usage("Finished creating posterior ReadsDataset.")
-    pin_memory = model._device.type == "cuda"
-    return posterior_dataset.make_data_loader(batch_size, pin_memory=pin_memory, num_workers=num_workers)
+
+class PosteriorDataInOrder:
+    """
+    Batches of posterior data, with their INFO vectors of embeddings, in the order in which they're stored, read from the
+    memory-mapped files a batch at a time.  A DataLoader of a ReadsDataset built a Datum of each variant and shuffled
+    them, which took about 30% of the CPU time of the first pass of writing the VCF.
+    """
+
+    def __init__(self, memory_mapped_data: MemoryMappedData, batch_size: int):
+        self.memory_mapped_data, self.batch_size = memory_mapped_data, batch_size
+
+    def __len__(self) -> int:
+        return math.ceil(len(self.memory_mapped_data) / self.batch_size)
+
+    def __iter__(self):
+        int_mmap, float_mmap = self.memory_mapped_data.int_mmap, self.memory_mapped_data.float_mmap
+        for start in range(0, len(self.memory_mapped_data), self.batch_size):
+            end = start + self.batch_size
+            # widened to long and float32, as a Batch of Datums is
+            int_be = torch.from_numpy(np.array(int_mmap[start:end])).long()
+            float_be = torch.from_numpy(np.array(float_mmap[start:end])).float()
+            yield Batch.without_reads(int_be, float_be)
 
 
 def most_likely_error_calls_b(posterior_probabilities_bc: torch.Tensor, passing_call_type: Call) -> torch.Tensor:
@@ -766,7 +788,9 @@ def apply_filtering_to_vcf(
     filter_descriptions = {name: name for n, name in enumerate(FILTER_NAMES) if n != passing_call_type}
     if posterior_model.spectra.read_orientation_model is not None:
         filter_descriptions[ORIENTATION_FILTER] = "sequencing error only because of damage to one strand"
-    editor = VcfEditor(input_vcf, output_vcf, info_fields, filter_descriptions)
+    # an uncompressed VCF is edited as text, which is faster, and gives the same output for one written by htslib
+    plain_text = is_uncompressed_vcf(input_vcf) and is_uncompressed_vcf(output_vcf)
+    editor = (TextVcfEditor if plain_text else VcfEditor)(input_vcf, output_vcf, info_fields, filter_descriptions)
 
     labeled_truth = False
     embedding_metrics = EmbeddingMetrics()  # only if there is labeled truth for evaluation

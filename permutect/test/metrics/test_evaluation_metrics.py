@@ -6,6 +6,8 @@ import pytest
 import torch
 from matplotlib import pyplot as plt
 from torch.utils.tensorboard import SummaryWriter
+from torch.utils.tensorboard import _embedding
+from torch.utils.tensorboard import writer as tensorboard_writer
 
 from permutect import misc_utils
 from permutect.architecture.artifact_model import record_embeddings
@@ -18,6 +20,7 @@ from permutect.data.datum import Data
 from permutect.data.datum import Datum
 from permutect.metrics.evaluation_metrics import EmbeddingMetrics
 from permutect.metrics.evaluation_metrics import EvaluationMetrics
+from permutect.metrics.evaluation_metrics import write_tensors_tsv
 from permutect.sets.ragged_sets import RaggedSets
 from permutect.utils.enums import Epoch
 from permutect.utils.enums import Label
@@ -178,6 +181,63 @@ def test_projections_keep_a_bounded_uniform_sample():
     assert len(set(projected_indices.tolist())) == 50
     # from throughout the data, not only the first ones: the mean of 50 uniform indices is 1000 +- 82
     assert 700 < projected_indices.mean().item() < 1300
+
+
+def test_samples_are_the_same_however_the_data_are_split_into_batches():
+    num_data = 300
+    labels = [Label(n % 3) for n in range(num_data)]
+    variant_types = [Variation(n % 2) for n in range(num_data)]
+    alt_counts = [n % 17 for n in range(num_data)]
+    correctness = [(EmbeddingMetrics.UNKNOWN, EmbeddingMetrics.TRUE_POSITIVE)[n % 5 == 0] for n in range(num_data)]
+    features_be = torch.arange(num_data, dtype=torch.float32).unsqueeze(1)
+
+    def record(batch_sizes) -> EmbeddingMetrics:
+        np.random.seed(0)
+        metrics, start = EmbeddingMetrics(sample_size=8), 0
+        for size in batch_sizes:
+            batch = slice(start, start + size)
+            metrics.record_batch(
+                labels[batch],
+                variant_types[batch],
+                alt_counts[batch],
+                features_be[batch],
+                correctness=correctness[batch],
+            )
+            start += size
+        return metrics
+
+    whole, split = record([num_data]), record([1, 7, 100, 2, 190])
+    assert split.counts == whole.counts
+    assert split.samples.keys() == whole.samples.keys()
+    for group, samples in whole.samples.items():
+        for sample, split_sample in zip(samples, split.samples[group], strict=True):
+            assert [(datum.metadata, datum.features.item()) for datum in split_sample] == [
+                (datum.metadata, datum.features.item()) for datum in sample
+            ]
+    # every group's sample is full, and so has had data replaced
+    assert all(len(sample) == 8 for samples in whole.samples.values() for sample in samples if sample)
+
+
+def test_tensors_tsv_is_what_tensorboard_writes(tmp_path):
+    mat = np.random.default_rng(0).standard_normal((20, 3)).astype(np.float32)
+    mat[0], mat[1] = [0.0, -0.0, 1e-30], [3.4e38, -1e-7, 123456.789]
+    for directory in ("tensorboard", "permutect"):
+        (tmp_path / directory).mkdir()
+    _embedding.make_mat(mat, str(tmp_path / "tensorboard"))
+    write_tensors_tsv(mat, str(tmp_path / "permutect"))
+    assert (tmp_path / "permutect" / "tensors.tsv").read_bytes() == (
+        tmp_path / "tensorboard" / "tensors.tsv"
+    ).read_bytes()
+
+
+def test_projections_leave_tensorboard_as_it_was(tmp_path):
+    make_mat = tensorboard_writer.make_mat
+    summary_writer = SummaryWriter(log_dir=str(tmp_path))
+    make_embedding_metrics([Variation.SNV] * 6).output_to_summary_writer(summary_writer)
+    summary_writer.close()
+    assert tensorboard_writer.make_mat is make_mat
+    # embeddings and ref embeddings for the variant type group and the alt count group
+    assert len(list(tmp_path.glob("*/*/tensors.tsv"))) == 4
 
 
 @pytest.mark.parametrize("sample_size", [10000, 50])

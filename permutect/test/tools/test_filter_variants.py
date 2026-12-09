@@ -19,7 +19,10 @@ from permutect.architecture.posterior_model import PosteriorModel
 from permutect.architecture.posterior_model_priors import NUM_PRIOR_STRATA
 from permutect.data.batch import Batch
 from permutect.data.compact_posterior_data import CompactPosteriorData
+from permutect.data.datum import COMPRESSED_READS_ARRAY_DTYPE
 from permutect.data.datum import Data
+from permutect.data.datum import Datum
+from permutect.data.memory_mapped_data import MemoryMappedData
 from permutect.metrics.evaluation_metrics import EmbeddingMetrics
 from permutect.metrics.evaluation_metrics import EvaluationMetrics
 from permutect.metrics.posterior_result import PosteriorResultTable
@@ -302,6 +305,26 @@ def test_error_only_because_of_damage(error_probability_without_damage, error_ca
     )
 
 
+def test_posterior_data_in_order_are_the_stored_data_a_batch_at_a_time():
+    # posterior data have no reads, and their INFO vectors hold the embeddings
+    data = []
+    for position in range(100, 105):
+        datum = make_datum_with_alleles(0, position, "C", "T")
+        empty_reads = np.zeros((0, 0), dtype=COMPRESSED_READS_ARRAY_DTYPE)
+        data.append(Datum(datum.get_int_array(), datum.get_float_array(), reads_re=empty_reads, compressed=True))
+    in_order = filter_variants.PosteriorDataInOrder(MemoryMappedData.from_generator(data, len(data), 0), batch_size=2)
+
+    batches = list(in_order)
+    assert len(in_order) == len(batches) == 3
+    for batch, batch_data in zip(batches, (data[:2], data[2:4], data[4:]), strict=True):
+        # as a Batch of the data holds them
+        int_be = torch.from_numpy(np.vstack([datum.get_int_array() for datum in batch_data])).long()
+        float_be = torch.from_numpy(np.vstack([datum.get_float_array() for datum in batch_data])).float()
+        assert torch.equal(batch.int_tensor, int_be)
+        torch.testing.assert_close(batch.float_tensor, float_be, rtol=0, atol=0, equal_nan=True)
+        assert batch.size() == len(batch_data)
+
+
 def test_projection_data_records_the_embeddings_as_one_variant_at_a_time_would():
     # in batches, including a partial one, the reservoir samples are those of recording each variant by itself, in order
     embedding_dimension, num_variants = 3, 50
@@ -321,7 +344,7 @@ def test_projection_data_records_the_embeddings_as_one_variant_at_a_time_would()
     ]
 
     one_at_a_time, batched = EmbeddingMetrics(sample_size=8), EmbeddingMetrics(sample_size=8)
-    random.seed(1)
+    np.random.seed(1)
     for row, label, variant_type, correctness in variants:
         one_at_a_time.record_batch(
             [label],
@@ -332,7 +355,7 @@ def test_projection_data_records_the_embeddings_as_one_variant_at_a_time_would()
             simulated_features_be=torch.from_numpy(row["simulated_embedding"].copy()),
             simulated_sources=[filter_variants.component_name(int(row["simulated_component"]))],
         )
-    random.seed(1)
+    np.random.seed(1)
     projection_data = filter_variants.ProjectionData(batched, batch_size=16)
     for variant in variants:
         projection_data.add(*variant)
@@ -619,14 +642,15 @@ def test_germline_mode_records_a_missed_artifact_as_a_germline_call(tmp_path, mo
     assert mistaken_calls == [Call.GERMLINE]
 
 
-def test_variants_without_a_posterior_keep_their_filters(tmp_path):
+@pytest.mark.parametrize("output_name", ["filtered.vcf", "filtered.vcf.gz"])  # edited as text and with cyvcf2
+def test_variants_without_a_posterior_keep_their_filters(tmp_path, output_name):
     # such as those missing from the dataset, which keep the filters they had in the input instead of becoming PASS
     datum = make_datum_with_alleles(0, 100, "C", "T")
     datum.set(Data.LOG_ALLELE_FREQUENCY, math.log(0.01))
     for data_field in (Data.MAF, Data.NORMAL_MAF):
         datum.set(data_field, 0.5)
     datum.set(Data.CACHED_ARTIFACT_LOGIT, 0.0)
-    input_vcf, output_vcf = tmp_path / "input.vcf", str(tmp_path / "filtered.vcf")
+    input_vcf, output_vcf = tmp_path / "input.vcf", str(tmp_path / output_name)
     lines = [
         vcf_line("C", "T", pos=100, filters="germline") + "\tAD\t10,0\t6,3",
         vcf_line("C", "G", pos=200, filters="germline;normal_artifact") + "\tAD\t10,0\t6,3",

@@ -24,11 +24,13 @@ from permutect.data.datum import gatk_variant_features
 from permutect.metrics.evaluation_metrics import EvaluationMetrics
 from permutect.metrics.loss_metrics import AccuracyMetrics
 from permutect.metrics.loss_metrics import LossMetrics
+from permutect.misc_utils import TextVcfEditor
 from permutect.misc_utils import Timer
 from permutect.misc_utils import VcfEditor
 from permutect.misc_utils import float_dtype
 from permutect.misc_utils import get_first_numeric_element
 from permutect.misc_utils import get_tumor_sample_index
+from permutect.misc_utils import is_uncompressed_vcf
 from permutect.misc_utils import overlapping_filters
 from permutect.misc_utils import position_key
 from permutect.misc_utils import report_device
@@ -279,6 +281,63 @@ def test_vcf_editor(tmp_path):
         assert [output.get_header_type(key)["Number"] for key in ("SCORE", "PER_ALT")] == ["1", "A"]
         assert '##FILTER=<ID=low_score,Description="the score is low">' in output.raw_header
         assert [(v.POS, v.INFO["SCORE"], v.FILTER) for v in output] == [(100, 1, None), (200, 2, "low_score")]
+
+
+def write_with_htslib(path, text: str):
+    """a VCF of the given text as htslib writes it, as pre_permutect_filtering writes filter_variants' input"""
+    path.with_suffix(".text.vcf").write_text(text)
+    vcf = cyvcf2.VCF(str(path.with_suffix(".text.vcf")))
+    writer = cyvcf2.Writer(str(path), vcf)
+    for v in vcf:
+        writer.write_record(v)
+    writer.close()
+    vcf.close()
+
+
+def edit_as_filter_variants_does(editor_type, input_vcf, output_vcf) -> list:
+    """
+    edit a VCF as filter_variants does, setting each record's FILTER and adding INFO values, one of which some records
+    already have, and new header lines, some of which it already has, and return what the editor read
+    """
+    info_fields = {"POST": ("Float", 2, "new posterior"), "NEW": ("Float", "A", "a new value")}
+    filters = {"germline": "germline again", "artifact": "an artifact"}
+    editor = editor_type(str(input_vcf), str(output_vcf), info_fields, filters)
+    read = [editor.tumor_sample_index]
+    for v in editor:
+        f1r2 = v.format("F1R2")  # absent from some records
+        f1r2 = None if f1r2 is None else f1r2.tolist()
+        read.append((v.CHROM, v.POS, v.REF, v.ALT, v.FILTER, v.format("AD").tolist(), f1r2, tumor_depths(v, 1)))
+        v.INFO["NEW"] = "0.100"
+        if v.POS != 300:
+            v.INFO["POST"] = "0.500,0.500"
+        v.FILTER = "PASS" if v.POS == 100 else "artifact;germline"
+    return read
+
+
+def test_text_vcf_editor_writes_what_vcf_editor_does(tmp_path):
+    # for a VCF written by htslib, with the edge cases of an INFO key that the record has, INFO and FILTER ".", missing
+    # AD values, which htslib gives as negative sentinels, and no FORMAT/DP header line, which both editors add
+    header = TUMOR_NORMAL_VCF_HEADER.replace(
+        "##FILTER=<ID=germline",
+        '##INFO=<ID=POST,Number=2,Type=Float,Description="old posterior">\n##FILTER=<ID=germline',
+    ).replace("##tumor_sample", '##FORMAT=<ID=F1R2,Number=R,Type=Integer,Description="F1R2 reads">\n##tumor_sample')
+    lines = [
+        vcf_line("A", "T", pos=100, info="DP=19;POST=1,2;POPAF=3.25") + "\tAD:F1R2\t10,0:5,0\t6,3:2,1",
+        vcf_line("C", "G,T", pos=200, filters="germline") + "\tAD\t.\t5,.,2",
+        vcf_line("C", "CA", pos=300, filters="normal_artifact;weak_evidence", info="DP=8") + "\tAD\t8,0\t5",
+    ]
+    input_vcf = tmp_path / "input.vcf"
+    write_with_htslib(input_vcf, header + "".join(line + "\n" for line in lines))
+
+    expected = edit_as_filter_variants_does(VcfEditor, input_vcf, tmp_path / "cyvcf2.vcf")
+    assert edit_as_filter_variants_does(TextVcfEditor, input_vcf, tmp_path / "text.vcf") == expected
+    assert (tmp_path / "text.vcf").read_text() == (tmp_path / "cyvcf2.vcf").read_text()
+    assert "##FORMAT=<ID=DP" in (tmp_path / "text.vcf").read_text()
+
+
+def test_only_uncompressed_vcfs_are_edited_as_text():
+    assert is_uncompressed_vcf("calls.vcf")
+    assert not any(is_uncompressed_vcf(path) for path in ("calls.vcf.gz", "calls.bcf"))
 
 
 @pytest.fixture

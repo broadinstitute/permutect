@@ -1,5 +1,6 @@
 import os
 import random
+import re
 import time
 from datetime import timedelta
 from typing import Iterator
@@ -221,11 +222,15 @@ def declare_format_dp(vcf: cyvcf2.VCF):
 
 
 def get_tumor_sample_index(vcf: cyvcf2.VCF) -> int:
+    return tumor_sample_index_of_header(vcf.raw_header)
+
+
+def tumor_sample_index_of_header(raw_header: str) -> int:
     # This is specific to Mutect2, which outputs a line:
     # ##tumor_sample=___________
     tumor_sample_name = ""
     all_samples = []
-    for header_line in vcf.raw_header.split("\n"):
+    for header_line in raw_header.split("\n"):
         if header_line.startswith("##tumor_sample"):
             tumor_sample_name = header_line.split("=")[-1]
             print(tumor_sample_name)
@@ -303,6 +308,133 @@ class VcfEditor:
         finally:
             self.writer.close()
             self.vcf.close()
+
+
+def is_uncompressed_vcf(path) -> bool:
+    return str(path).endswith(".vcf")
+
+
+# htslib's missing integer and the end of a vector shorter than others, as cyvcf2 gives them
+MISSING_INT32, INT32_VECTOR_END = -(2**31), -(2**31) + 1
+
+
+class TextVcfRecord:
+    """
+    A record of an uncompressed VCF, read as text, with what filter_variants reads and edits of a cyvcf2.Variant: CHROM,
+    POS, REF, ALT, FILTER, which may be set, INFO, to which string values may be assigned, and integer FORMAT fields.
+    Its line, edited, is that of the input with the new FILTER and the new INFO values, which replace those of keys that
+    the record has and follow the others in the order in which they were set, as htslib writes a record edited by cyvcf2.
+    """
+
+    __slots__ = ("_fields", "CHROM", "POS", "REF", "ALT", "INFO", "_new_filter")
+
+    def __init__(self, line: str):
+        # CHROM, POS, ID, REF, ALT, QUAL, FILTER, INFO, and then FORMAT and the samples, if any, unsplit
+        self._fields = line.rstrip("\n").split("\t", 8)
+        self.CHROM, self.POS, self.REF = self._fields[0], int(self._fields[1]), self._fields[3]
+        self.ALT = [] if self._fields[4] == "." else self._fields[4].split(",")
+        self.INFO = {}  # the new INFO values, by key
+        self._new_filter = None
+
+    @property
+    def FILTER(self) -> str | None:
+        """the input's filters, separated by semicolons, or None if it passes, as cyvcf2 gives them"""
+        filters = self._fields[6]
+        return None if filters == "PASS" or filters == "." else filters
+
+    @FILTER.setter
+    def FILTER(self, filters: str):
+        self._new_filter = filters
+
+    def format(self, key: str) -> np.ndarray | None:
+        """
+        The values of an integer FORMAT field by sample, as cyvcf2 gives them, with htslib's missing integer for each
+        missing value and its vector end after a sample's last value, or None if the record lacks the field
+        """
+        if len(self._fields) < 9:
+            return None
+        columns = self._fields[8].split("\t")
+        keys = columns[0].split(":")
+        if key not in keys:
+            return None
+        index = keys.index(key)
+        values = []
+        for sample in columns[1:]:
+            sample_values = sample.split(":")
+            text = sample_values[index] if index < len(sample_values) else "."
+            values.append([MISSING_INT32 if value == "." else int(value) for value in text.split(",")])
+        width = max(len(sample_values) for sample_values in values)
+        padded = [sample_values + [INT32_VECTOR_END] * (width - len(sample_values)) for sample_values in values]
+        return np.array(padded, dtype=np.int32)
+
+    def line(self) -> str:
+        fields = self._fields
+        if self._new_filter is not None:
+            fields[6] = self._new_filter
+        if self.INFO:
+            info = fields[7]
+            if info == ".":
+                fields[7] = ";".join(key + "=" + value for key, value in self.INFO.items())
+            elif any(key in info for key in self.INFO):  # perhaps a key the record has
+                items = info.split(";")
+                slots = {item.split("=", 1)[0]: n for n, item in enumerate(items)}
+                for key, value in self.INFO.items():
+                    if key in slots:
+                        items[slots[key]] = key + "=" + value
+                    else:
+                        items.append(key + "=" + value)
+                fields[7] = ";".join(items)
+            else:
+                fields[7] = info + ";" + ";".join(key + "=" + value for key, value in self.INFO.items())
+        return "\t".join(fields) + "\n"
+
+
+class TextVcfEditor:
+    """
+    VcfEditor for an uncompressed VCF, read and written as text: each record's line is copied with only its edits, and
+    the header gets the lines that htslib adds, after the input's, so that for a VCF written by htslib, as
+    pre_permutect_filtering writes filter_variants' input, the output is the same as VcfEditor's.  With VcfEditor, cyvcf2
+    parsed each record and htslib wrote it anew, which took about a quarter of the CPU time of filter_variants' loop over
+    the records.
+    """
+
+    def __init__(self, input_vcf, output_vcf, info_fields: dict = None, filters: dict = None):
+        self._input = open(input_vcf)
+        header = []
+        for line in self._input:
+            header.append(line)
+            if line.startswith("#CHROM"):
+                break
+        self.tumor_sample_index = tumor_sample_index_of_header("".join(header))
+
+        declared = set()  # (INFO, FILTER or FORMAT, ID) of each line that declares one
+        for line in header:
+            if line.startswith(("##INFO=<ID=", "##FILTER=<ID=", "##FORMAT=<ID=")):
+                kind, definition = line[2:].split("=<ID=", 1)
+                declared.add((kind, re.split("[,>]", definition, maxsplit=1)[0]))
+        # likewise declare_format_dp, and then the given lines, as cyvcf2 formats them
+        new_lines = [("FORMAT", "DP", '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="depth">')]
+        for info_id, (info_type, number, description) in (info_fields or {}).items():
+            new_lines.append(
+                ("INFO", info_id, f'##INFO=<ID={info_id},Number={number},Type={info_type},Description="{description}">')
+            )
+        for filter_id, description in (filters or {}).items():
+            new_lines.append(("FILTER", filter_id, f'##FILTER=<ID={filter_id},Description="{description}">'))
+        added = [line + "\n" for kind, line_id, line in new_lines if (kind, line_id) not in declared]
+
+        self._output = open(output_vcf, "w")
+        self._output.writelines(header[:-1] + added + header[-1:])
+
+    def __iter__(self) -> Iterator[TextVcfRecord]:
+        try:
+            write = self._output.write
+            for line in tqdm(self._input, mininterval=60):
+                record = TextVcfRecord(line)
+                yield record
+                write(record.line())
+        finally:
+            self._output.close()
+            self._input.close()
 
 
 def check_for_nan(model: torch.nn.Module):
