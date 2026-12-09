@@ -180,6 +180,41 @@ def test_projections_keep_a_bounded_uniform_sample():
     assert 700 < projected_indices.mean().item() < 1300
 
 
+def test_samples_are_the_same_however_the_data_are_split_into_batches():
+    num_data = 300
+    labels = [Label(n % 3) for n in range(num_data)]
+    variant_types = [Variation(n % 2) for n in range(num_data)]
+    alt_counts = [n % 17 for n in range(num_data)]
+    correctness = [(EmbeddingMetrics.UNKNOWN, EmbeddingMetrics.TRUE_POSITIVE)[n % 5 == 0] for n in range(num_data)]
+    features_be = torch.arange(num_data, dtype=torch.float32).unsqueeze(1)
+
+    def record(batch_sizes) -> EmbeddingMetrics:
+        np.random.seed(0)
+        metrics, start = EmbeddingMetrics(sample_size=8), 0
+        for size in batch_sizes:
+            batch = slice(start, start + size)
+            metrics.record_batch(
+                labels[batch],
+                variant_types[batch],
+                alt_counts[batch],
+                features_be[batch],
+                correctness=correctness[batch],
+            )
+            start += size
+        return metrics
+
+    whole, split = record([num_data]), record([1, 7, 100, 2, 190])
+    assert split.counts == whole.counts
+    assert split.samples.keys() == whole.samples.keys()
+    for group, samples in whole.samples.items():
+        for sample, split_sample in zip(samples, split.samples[group], strict=True):
+            assert [(datum.metadata, datum.features.item()) for datum in split_sample] == [
+                (datum.metadata, datum.features.item()) for datum in sample
+            ]
+    # every group's sample is full, and so has had data replaced
+    assert all(len(sample) == 8 for samples in whole.samples.values() for sample in samples if sample)
+
+
 @pytest.mark.parametrize("sample_size", [10000, 50])
 def test_filter_variants_projections_keep_interesting_data_and_some_boring_ones(sample_size):
     # every interesting datum and a third as many boring ones, but at least 100, up to the sample size in all

@@ -344,7 +344,7 @@ def test_projection_data_records_the_embeddings_as_one_variant_at_a_time_would()
     ]
 
     one_at_a_time, batched = EmbeddingMetrics(sample_size=8), EmbeddingMetrics(sample_size=8)
-    random.seed(1)
+    np.random.seed(1)
     for row, label, variant_type, correctness in variants:
         one_at_a_time.record_batch(
             [label],
@@ -355,7 +355,7 @@ def test_projection_data_records_the_embeddings_as_one_variant_at_a_time_would()
             simulated_features_be=torch.from_numpy(row["simulated_embedding"].copy()),
             simulated_sources=[filter_variants.component_name(int(row["simulated_component"]))],
         )
-    random.seed(1)
+    np.random.seed(1)
     projection_data = filter_variants.ProjectionData(batched, batch_size=16)
     for variant in variants:
         projection_data.add(*variant)

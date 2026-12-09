@@ -1,6 +1,5 @@
 import functools
 import math
-import random
 from collections import defaultdict
 from typing import List
 from typing import NamedTuple
@@ -37,6 +36,13 @@ VARIATION_NAMES = {variant_type: variant_type.name for variant_type in Variation
 def alt_count_bin_name_of_count(alt_count: int) -> str:
     """the name of an alt count's bin in the metadata of the projections"""
     return alt_count_bin_name(alt_count_bin_index(alt_count))
+
+
+# the groups of data with their own projections, by variant type and by alt count bin
+VARIANT_TYPE_GROUP_NAMES = {variant_type.value: "variant type " + variant_type.name for variant_type in Variation}
+ALT_COUNT_GROUP_NAMES = {
+    count_bin: "alt count " + alt_count_bin_name(count_bin) for count_bin in range(NUM_ALT_COUNT_BINS)
+}
 
 
 class Mistake(NamedTuple):
@@ -281,8 +287,7 @@ class EmbeddingMetrics:
     @staticmethod
     def group_names() -> list[str]:
         """the groups of data with their own projections: each variant type, then each alt count bin"""
-        variant_types = ["variant type " + var_type.name for var_type in Variation]
-        return variant_types + ["alt count " + alt_count_bin_name(count_bin) for count_bin in range(NUM_ALT_COUNT_BINS)]
+        return list(VARIANT_TYPE_GROUP_NAMES.values()) + list(ALT_COUNT_GROUP_NAMES.values())
 
     def __init__(self, sample_size: int = NUM_DATA_FOR_TENSORBOARD_PROJECTION):
         """
@@ -322,47 +327,72 @@ class EmbeddingMetrics:
         features_be = torch.atleast_2d(features_be)
         ref_features_be = None if ref_features_be is None else torch.atleast_2d(ref_features_be)
         simulated_features_be = None if simulated_features_be is None else torch.atleast_2d(simulated_features_be)
-        for n, (label, variant_type, alt_count) in enumerate(zip(labels, variant_types, alt_counts, strict=True)):
-            status = EmbeddingMetrics.UNKNOWN if correctness is None else correctness[n]
-            metadata = (
-                LABEL_NAMES[label],
-                status,
-                VARIATION_NAMES[variant_type],
-                alt_count_bin_name_of_count(alt_count),
-            )
-            interesting = status in EmbeddingMetrics.INTERESTING_STATUSES
-            groups = ("variant type " + metadata[2], "alt count " + metadata[3])
-            slots = [(group, self._sample_slot(group, interesting)) for group in groups]
-            if all(slot is None for _, slot in slots):
-                continue
+        num_data = len(labels)
+        assert len(variant_types) == num_data and len(alt_counts) == num_data
+        statuses = [EmbeddingMetrics.UNKNOWN] * num_data if correctness is None else correctness
+        interesting_b = np.fromiter(
+            (status in EmbeddingMetrics.INTERESTING_STATUSES for status in statuses), dtype=bool, count=num_data
+        )
+        variant_types_b = np.fromiter(variant_types, dtype=np.int64, count=num_data)
+        alt_count_bins_b = alt_count_bin_index(torch.tensor(alt_counts, dtype=torch.long)).numpy()
+        # two uniform random numbers for each datum, for its variant type's sample and its alt count bin's, drawn whether
+        # or not they're needed, so that the samples are the same however the data are split into batches
+        uniforms_b2 = np.random.random((num_data, 2))
 
-            # copies, so that the sample doesn't keep whole batches in memory
-            datum = EmbeddingDatum(
-                metadata,
-                features_be[n].clone(),
-                None if ref_features_be is None else ref_features_be[n].clone(),
-                None if simulated_features_be is None else simulated_features_be[n].clone(),
-                None if simulated_features_be is None else "model " + simulated_sources[n],
-            )
-            for group, slot in slots:
+        data = {}  # the EmbeddingDatum of each datum in a sample, by its index, one even if it's in both of its groups'
+
+        def datum_of(n: int) -> EmbeddingDatum:
+            if n not in data:
+                metadata = (
+                    LABEL_NAMES[labels[n]],
+                    statuses[n],
+                    VARIATION_NAMES[variant_types[n]],
+                    alt_count_bin_name_of_count(alt_counts[n]),
+                )
+                # copies, so that the sample doesn't keep whole batches in memory
+                data[n] = EmbeddingDatum(
+                    metadata,
+                    features_be[n].clone(),
+                    None if ref_features_be is None else ref_features_be[n].clone(),
+                    None if simulated_features_be is None else simulated_features_be[n].clone(),
+                    None if simulated_features_be is None else "model " + simulated_sources[n],
+                )
+            return data[n]
+
+        for kind, (groups_b, group_names) in enumerate(
+            ((variant_types_b, VARIANT_TYPE_GROUP_NAMES), (alt_count_bins_b, ALT_COUNT_GROUP_NAMES))
+        ):
+            # the samples of a group's boring and interesting data are independent of each other and of other groups'
+            streams_b = 2 * groups_b + interesting_b
+            for stream in np.unique(streams_b).tolist():
+                group, interesting = group_names[stream // 2], bool(stream % 2)
+                indices = np.flatnonzero(streams_b == stream)
                 sample = self.samples[group][interesting]
-                if slot == len(sample):
-                    sample.append(datum)
-                elif slot is not None:
-                    sample[slot] = datum
+                kept, slots = self._sample_slots(group, interesting, uniforms_b2[indices, kind])
+                for n, slot in zip(indices[kept].tolist(), slots, strict=True):
+                    if slot == len(sample):
+                        sample.append(datum_of(n))
+                    else:
+                        sample[slot] = datum_of(n)
 
-    def _sample_slot(self, group: str, interesting: bool) -> int | None:
+    def _sample_slots(self, group: str, interesting: bool, uniforms: np.ndarray) -> tuple[np.ndarray, list[int]]:
         """
-        Count a new datum of a group and kind, and choose where it goes in their sample, by reservoir sampling: the next
-        slot while the sample isn't full, and then the slot of a random datum that it replaces, or None to leave it out,
-        so that the sample is always uniform
+        Count new data of a group and kind, and choose where each goes in their sample, in order, by reservoir sampling:
+        the next slot while the sample isn't full, and then the slot of a random datum that it replaces, if any, so that
+        the sample is always uniform.  The nth datum of all those counted replaces the datum in slot floor(u n), for its
+        uniform random number u, if there is one.
+
+        :param uniforms: a uniform random number in [0, 1) for each new datum
+        :return: the indices of the new data that go in the sample, in order, and their slots
         """
-        self.counts[group][interesting] += 1
-        sample = self.samples[group][interesting]
-        if len(sample) < self.sample_size:
-            return len(sample)
-        slot = random.randrange(self.counts[group][interesting])
-        return slot if slot < self.sample_size else None
+        num_before, sample_length = self.counts[group][interesting], len(self.samples[group][interesting])
+        self.counts[group][interesting] += len(uniforms)
+        counts = num_before + 1 + np.arange(len(uniforms))
+        slots = np.floor(uniforms * counts).astype(np.int64)
+        num_filling = min(max(self.sample_size - sample_length, 0), len(uniforms))
+        slots[:num_filling] = sample_length + np.arange(num_filling)
+        kept = np.flatnonzero(slots < self.sample_size)
+        return kept, slots[kept].tolist()
 
     def projection_data(self, group: str, is_filter_variants: bool) -> list[EmbeddingDatum]:
         """
