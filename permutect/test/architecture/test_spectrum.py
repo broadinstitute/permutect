@@ -1,10 +1,15 @@
+import math
+
 import matplotlib
 import numpy as np
 import pytest
 import torch
 from matplotlib import pyplot as plt
 
+from permutect.architecture.spectra.artifact_spectra import BACKGROUND_WEIGHT_BOUNDS
+from permutect.architecture.spectra.artifact_spectra import INITIAL_BACKGROUND_WEIGHT
 from permutect.architecture.spectra.artifact_spectra import MAX_BETA_PARAMETER
+from permutect.architecture.spectra.artifact_spectra import MAX_CONCENTRATION
 from permutect.architecture.spectra.artifact_spectra import ArtifactSpectra
 from permutect.architecture.spectra.normal_artifact_spectrum import NormalArtifactSpectrum
 from permutect.architecture.spectra.somatic_spectrum import SomaticSpectrum
@@ -62,19 +67,86 @@ def test_artifact_spectra_concentrations_are_bounded():
     # alt counts no more dispersed than a binomial's have their maximum likelihood at infinite concentration, toward which
     # the posterior model's EM overflowed the spectra's alpha and beta into NaN (Permutect Backlog BG-08)
     spectra, normal_artifact = ArtifactSpectra(), NormalArtifactSpectrum()
-    assert torch.allclose(spectra.alpha_dv, torch.tensor(2.0), rtol=1e-4)
-    assert torch.allclose(spectra.beta_dv, torch.tensor(30.0), rtol=1e-4)
+    initial_types, initial_depths = torch.tensor([Variation.SNV, Variation.DELETION]), torch.tensor([5, 500])
+    alpha_b, beta_b = spectra.alpha_and_beta_b(initial_types, initial_depths)
+    assert torch.allclose(alpha_b, torch.tensor(2.0), rtol=1e-4)
+    assert torch.allclose(beta_b, torch.tensor(30.0), rtol=1e-4)
     with torch.no_grad():
         for spectrum in (spectra, normal_artifact.normal_spectrum):
-            spectrum.parametrizations.alpha_dv.original.fill_(1e6)
-            spectrum.parametrizations.beta_dv.original.fill_(1e6)
+            spectrum.concentration_logit_v.fill_(1e6)
+            spectrum.concentration_logit_slope_v.fill_(1e6)
+            spectrum.parametrizations.background_weight_v.original.fill_(1e6)
         normal_artifact.parametrizations.concentration_v.original.fill_(1e6)
-    assert torch.all(spectra.alpha_dv <= MAX_BETA_PARAMETER) and torch.all(spectra.beta_dv <= MAX_BETA_PARAMETER)
-    assert torch.all(normal_artifact.concentration_v <= 2 * MAX_BETA_PARAMETER)
-
     var_types = torch.tensor([Variation.SNV, Variation.DELETION])
     depths, alt_counts = torch.tensor([30.0, 1000.0]), torch.tensor([4.0, 150.0])
+    alpha_b, beta_b = spectra.alpha_and_beta_b(var_types, depths)
+    assert torch.all(alpha_b + beta_b <= MAX_CONCENTRATION * (1 + 1e-6))
+    assert torch.all(spectra.background_weight_v <= BACKGROUND_WEIGHT_BOUNDS[1])
+    assert torch.all(normal_artifact.concentration_v <= 2 * MAX_BETA_PARAMETER)
+
     normal_depths, normal_alts = torch.tensor([30.0, 500.0]), torch.tensor([2.0, 20.0])
     assert torch.isfinite(spectra.forward(var_types, depths, alt_counts)).all()
     tumor_log_lks, normal_log_lks = normal_artifact.forward(var_types, alt_counts, depths, normal_alts, normal_depths)
     assert torch.isfinite(tumor_log_lks).all() and torch.isfinite(normal_log_lks).all()
+
+
+def test_artifact_spectra_learn_allele_fractions_that_fall_with_depth():
+    # artifacts' alt counts grow as the square root of depth, as in real samples, so their allele fractions fall with depth
+    torch.manual_seed(0)
+    depths = torch.randint(8, 400, (4000,))
+    fractions = torch.distributions.Beta(4.0, 4.0 * (depths.float().sqrt() - 1)).sample()
+    alt_counts = torch.distributions.Binomial(depths.float(), fractions).sample()
+    var_types = torch.full_like(depths, Variation.SNV)
+    spectra = ArtifactSpectra()
+    optimizer = torch.optim.LBFGS(spectra.parameters(), max_iter=200, line_search_fn="strong_wolfe")
+
+    def closure():
+        optimizer.zero_grad()
+        loss = -torch.mean(spectra.forward(var_types, depths, alt_counts))
+        loss.backward()
+        return loss
+
+    optimizer.step(closure)
+    alpha_b, beta_b = spectra.alpha_and_beta_b(var_types[:2], torch.tensor([16, 256]))
+    means = alpha_b / (alpha_b + beta_b)
+    # the true means are 1/4 and 1/16
+    assert means[0].item() == pytest.approx(0.25, abs=0.04) and means[1].item() == pytest.approx(1 / 16, abs=0.015)
+
+
+def test_artifact_spectra_learn_the_background_weight():
+    # 5% of SNV artifacts at a uniform allele fraction, the rest Beta(2, 30): the learned SNV weight is about the share
+    # that the beta-binomial misses, and the types without data keep their initial weight
+    torch.manual_seed(0)
+    num_data = 8000
+    depths = torch.randint(20, 400, (num_data,))
+    outliers = torch.rand(num_data) < 0.05
+    fractions = torch.where(outliers, torch.rand(num_data), torch.distributions.Beta(2.0, 30.0).sample((num_data,)))
+    alt_counts = torch.distributions.Binomial(depths.float(), fractions).sample()
+    var_types = torch.full_like(depths, Variation.SNV)
+    spectra = ArtifactSpectra()
+    optimizer = torch.optim.LBFGS(spectra.parameters(), max_iter=200, line_search_fn="strong_wolfe")
+
+    def closure():
+        optimizer.zero_grad()
+        loss = -torch.mean(spectra.forward(var_types, depths, alt_counts))
+        loss.backward()
+        return loss
+
+    optimizer.step(closure)
+    weights = spectra.background_weight_v.detach()
+    assert 0.025 < weights[Variation.SNV].item() < 0.075
+    others = torch.arange(len(Variation)) != Variation.SNV
+    assert torch.allclose(weights[others], torch.tensor(INITIAL_BACKGROUND_WEIGHT))
+
+
+def test_artifact_spectra_background_bounds_the_log_likelihood():
+    # however concentrated the beta-binomial, no alt count is less likely than under the flat background
+    spectra = ArtifactSpectra()
+    with torch.no_grad():
+        spectra.concentration_logit_v.fill_(20.0)
+    depths, alt_counts = torch.tensor([400.0, 400.0]), torch.tensor([100.0, 25.0])
+    log_lks = spectra.forward(torch.tensor([Variation.BIG_DELETION] * 2), depths, alt_counts)
+    floor = math.log(INITIAL_BACKGROUND_WEIGHT) - math.log(401)
+    assert torch.all(log_lks >= floor - 1e-4)
+    # an alt count near the mean is still far more likely than the background
+    assert log_lks[1].item() > floor + 1
