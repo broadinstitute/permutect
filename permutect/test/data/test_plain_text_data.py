@@ -172,6 +172,33 @@ def test_alt_read_medians_and_means_are_those_of_each_datum():
         assert means[n].tobytes() == np.mean(booleans_re[alt_reads], axis=0).tobytes()
 
 
+def first_datum_with(contig: int, original_counts: list[int]) -> str:
+    """the first datum with alt reads of the small dataset, as plain text, with another contig and original counts"""
+    with open(SMALL_PLAIN_TEXT_DATA) as file:
+        while True:
+            lines = [plain_text_data.next_nonblank_line(file)] + [file.readline() for _ in range(4)]
+            lines[1] = f"{contig}:{lines[1].split(':', 1)[1]}"
+            ref_count, alt_count, normal_ref_count, normal_alt_count = map(int, lines[-1].split())
+            lines += [file.readline() for _ in range(ref_count + alt_count + normal_ref_count + normal_alt_count)]
+            file.readline()  # the original counts
+            lines += [" ".join(map(str, original_counts)) + "\n", file.readline(), file.readline()]
+            if alt_count > 0:
+                return "".join(lines)
+
+
+def test_deep_sites_and_many_contigs_fit(tmp_path):
+    # depths and alt counts of 32,768 or more, and contig indices, which int16 can't hold, stopped preprocessing with an
+    # OverflowError
+    dataset_file = tmp_path / "deep.dataset"
+    original_counts = [40_000, 35_000, 50_000, 33_000]
+    dataset_file.write_text(first_datum_with(contig=40_000, original_counts=original_counts))
+    datum = plain_text_data.make_normalized_mmap_data([str(dataset_file)]).get_datum(0)
+    fields = (Data.ORIGINAL_DEPTH, Data.ORIGINAL_ALT_COUNT, Data.ORIGINAL_NORMAL_DEPTH, Data.ORIGINAL_NORMAL_ALT_COUNT)
+    assert [datum.get(field) for field in fields] == original_counts and datum.get(Data.CONTIG) == 40_000
+    # including the average-quality feature, which the depth and alt count give
+    assert np.isfinite(datum.get_info_1d()).all()
+
+
 def test_normalized_data_have_the_dtypes_of_a_datum():
     # the float arrays used to be float64, four times the space, although a Datum made of them holds float16
     normalized = plain_text_data.make_normalized_mmap_data([SMALL_PLAIN_TEXT_DATA])

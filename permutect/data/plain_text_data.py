@@ -501,8 +501,9 @@ def normalize_raw_data(raw: StackedData, read_quantile_transform) -> StackedData
     )
 
     tlod_over_nalt = all_info_ve[:, 4]
-    orig_alt_counts = np.array(get_data_field(int_array_ve, None, Data.ORIGINAL_ALT_COUNT))
-    orig_depths = np.array(get_data_field(int_array_ve, None, Data.ORIGINAL_DEPTH))
+    # in float32, as numpy computed the float16 INFO and the counts when these were int16, so the feature is unchanged
+    orig_alt_counts = get_data_field(int_array_ve, None, Data.ORIGINAL_ALT_COUNT).astype(np.float32)
+    orig_depths = get_data_field(int_array_ve, None, Data.ORIGINAL_DEPTH).astype(np.float32)
 
     natural_log_tlod = LOG10_TO_LN * tlod_over_nalt * orig_alt_counts
     tlod_correction = log_binomial_coefficient(torch.from_numpy(orig_depths), torch.from_numpy(orig_alt_counts)).numpy()

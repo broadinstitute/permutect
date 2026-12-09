@@ -18,6 +18,7 @@ from permutect.utils.allele_utils import trim_alleles_on_right
 # and rounded to the nearest integer)
 # haplotypes are represented as A = 0, C = 1, G = 2, T = 3 so 16 bits are easily enough (and we could compress further)
 # the position needs 32 bits (to get up to 2 billion or so) so we give it two int16s
+# as do the original depths and alt counts, which deep sequencing takes past 32,767, and the contig index
 # the ref and alt alleles also need 32 bits to handle up to 13 bases
 INTEGER_DTYPE = np.int16
 LARGE_INTEGER_DTYPE = np.uint32
@@ -65,18 +66,18 @@ class Data(enum.Enum):
     LABEL = (INTEGER_DTYPE, 2)
     VARIANT_TYPE = (INTEGER_DTYPE, 3)
     SOURCE = (INTEGER_DTYPE, 4)
-    ORIGINAL_DEPTH = (INTEGER_DTYPE, 5)
-    ORIGINAL_ALT_COUNT = (INTEGER_DTYPE, 6)
-    ORIGINAL_NORMAL_DEPTH = (INTEGER_DTYPE, 7)
-    ORIGINAL_NORMAL_ALT_COUNT = (INTEGER_DTYPE, 8)
-    CONTIG = (INTEGER_DTYPE, 9)
-    POSITION = (LARGE_INTEGER_DTYPE, 10)  # NOTE: uint32 takes TWO uint16s!
-    REF_ALLELE_AS_BASE_5 = (LARGE_INTEGER_DTYPE, 12)  # NOTE: uint32 takes TWO uint16s!
-    ALT_ALLELE_AS_BASE_5 = (LARGE_INTEGER_DTYPE, 14)  # NOTE: uint32 takes TWO uint16s!
+    ORIGINAL_DEPTH = (LARGE_INTEGER_DTYPE, 5)  # NOTE: uint32 takes TWO uint16s!
+    ORIGINAL_ALT_COUNT = (LARGE_INTEGER_DTYPE, 7)  # NOTE: uint32 takes TWO uint16s!
+    ORIGINAL_NORMAL_DEPTH = (LARGE_INTEGER_DTYPE, 9)  # NOTE: uint32 takes TWO uint16s!
+    ORIGINAL_NORMAL_ALT_COUNT = (LARGE_INTEGER_DTYPE, 11)  # NOTE: uint32 takes TWO uint16s!
+    CONTIG = (LARGE_INTEGER_DTYPE, 13)  # NOTE: uint32 takes TWO uint16s!
+    POSITION = (LARGE_INTEGER_DTYPE, 15)  # NOTE: uint32 takes TWO uint16s!
+    REF_ALLELE_AS_BASE_5 = (LARGE_INTEGER_DTYPE, 17)  # NOTE: uint32 takes TWO uint16s!
+    ALT_ALLELE_AS_BASE_5 = (LARGE_INTEGER_DTYPE, 19)  # NOTE: uint32 takes TWO uint16s!
     # the variant's allele_key, of its whole alleles, in two halves of 31 bits (see allele_key_halves): the base-5
     # alleles above keep only 13 bases, which eg long deletions at one position share
-    ALLELE_KEY_HIGH = (LARGE_INTEGER_DTYPE, 16)
-    ALLELE_KEY_LOW = (LARGE_INTEGER_DTYPE, 18)
+    ALLELE_KEY_HIGH = (LARGE_INTEGER_DTYPE, 21)
+    ALLELE_KEY_LOW = (LARGE_INTEGER_DTYPE, 23)
     # after this, at the end of the int16 array comes the sub-array containing the ref sequence haplotype
 
     # float array elements
@@ -140,8 +141,9 @@ Data.INFO_START_IDX = Data.NUM_SCALAR_FLOAT_ELEMENTS
 # The version of the layout of the int and float arrays, which saved data record, so that data saved with another
 # layout fail to load rather than being misread.  Version 2 added REPEAT_UNIT_LENGTH and REPEAT_LENGTH, which moved the
 # INFO vector, version 3 likewise added ALT_F1R2_COUNT, ALT_F2R1_COUNT and REPEAT_COUNT_CHANGE, and version 4
-# REF_F1R2_COUNT and REF_F2R1_COUNT, and version 5 ALLELE_KEY_HIGH and ALLELE_KEY_LOW, which moved the haplotypes.
-DATA_LAYOUT_VERSION = 5
+# REF_F1R2_COUNT and REF_F2R1_COUNT, version 5 ALLELE_KEY_HIGH and ALLELE_KEY_LOW, which moved the haplotypes, and
+# version 6 two slots each for the original depths and alt counts and the contig.
+DATA_LAYOUT_VERSION = 6
 
 
 def allele_key_halves(key):
