@@ -1,3 +1,4 @@
+import functools
 import math
 import random
 from collections import defaultdict
@@ -18,7 +19,6 @@ from permutect.data.count_binning import alt_count_bin_name
 from permutect.data.count_binning import ref_count_bin_name
 from permutect.metrics import plotting
 from permutect.metrics.loss_metrics import AccuracyMetrics
-from permutect.metrics.posterior_result import PosteriorResult
 from permutect.misc_utils import resolve_device
 from permutect.utils.enums import Call
 from permutect.utils.enums import Epoch
@@ -26,6 +26,17 @@ from permutect.utils.enums import Label
 from permutect.utils.enums import Variation
 
 NUM_DATA_FOR_TENSORBOARD_PROJECTION = 10000
+
+# the names of labels and variant types in the metadata of the projections, looked up by enum or int, which is much faster
+# than making the enum
+LABEL_NAMES = {label: label.name for label in Label}
+VARIATION_NAMES = {variant_type: variant_type.name for variant_type in Variation}
+
+
+@functools.cache
+def alt_count_bin_name_of_count(alt_count: int) -> str:
+    """the name of an alt count's bin in the metadata of the projections"""
+    return alt_count_bin_name(alt_count_bin_index(alt_count))
 
 
 class Mistake(NamedTuple):
@@ -78,18 +89,8 @@ class EvaluationMetrics:
         )
 
     # track bad calls when filtering is given an optional evaluation truth VCF
-    def record_mistake(self, posterior_result: PosteriorResult, call: Call):
-        # only the values in the histograms rather than the whole result, which has embeddings and lists of values
-        self.mistakes.append(
-            Mistake(
-                call=call,
-                variant_type=posterior_result.variant_type,
-                alt_count=posterior_result.alt_count,
-                depth=posterior_result.depth,
-                artifact_logit=posterior_result.artifact_logit,
-                call_probability=posterior_result.posterior_probabilities[call],
-            )
-        )
+    def record_mistake(self, mistake: Mistake):
+        self.mistakes.append(mistake)
 
     def make_mistake_histograms(self, summary_writer: SummaryWriter):
         assert self.has_been_sent_to_cpu, "Can't make plots before sending to CPU"
@@ -324,10 +325,10 @@ class EmbeddingMetrics:
         for n, (label, variant_type, alt_count) in enumerate(zip(labels, variant_types, alt_counts, strict=True)):
             status = EmbeddingMetrics.UNKNOWN if correctness is None else correctness[n]
             metadata = (
-                Label(label).name,
+                LABEL_NAMES[label],
                 status,
-                Variation(variant_type).name,
-                alt_count_bin_name(alt_count_bin_index(alt_count)),
+                VARIATION_NAMES[variant_type],
+                alt_count_bin_name_of_count(alt_count),
             )
             interesting = status in EmbeddingMetrics.INTERESTING_STATUSES
             groups = ("variant type " + metadata[2], "alt count " + metadata[3])

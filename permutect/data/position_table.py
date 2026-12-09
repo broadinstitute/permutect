@@ -54,8 +54,11 @@ class PositionTable:
         if self._num_rows == 0:
             self._rows = self.new_rows(0)  # an empty file can't be memory-mapped
         else:
-            self._rows = np.memmap(self._file.name, dtype=self.dtype, mode="r+", shape=(self._num_rows,))
-            self._rows.sort(order=["position_key", "allele_key", "sequence"], kind="quicksort")
+            rows = np.memmap(self._file.name, dtype=self.dtype, mode="r+", shape=(self._num_rows,))
+            rows.sort(order=["position_key", "allele_key", "sequence"], kind="quicksort")
+            # a plain ndarray view of the memory map, whose elements are read without np.memmap's __getitem__, which is
+            # Python, and took more than half the time of finding each row
+            self._rows = np.asarray(rows)
         self._position_keys, self._allele_keys = self._rows["position_key"], self._rows["allele_key"]
 
     def find_in_order(self, position_key: int, allele_key: int | None):

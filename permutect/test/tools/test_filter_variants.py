@@ -20,8 +20,9 @@ from permutect.architecture.posterior_model_priors import NUM_PRIOR_STRATA
 from permutect.data.batch import Batch
 from permutect.data.compact_posterior_data import CompactPosteriorData
 from permutect.data.datum import Data
+from permutect.metrics.evaluation_metrics import EmbeddingMetrics
 from permutect.metrics.evaluation_metrics import EvaluationMetrics
-from permutect.metrics.posterior_result import PosteriorResult
+from permutect.metrics.posterior_result import PosteriorResultTable
 from permutect.misc_utils import get_tumor_sample_index
 from permutect.misc_utils import str_repeat_count_change
 from permutect.misc_utils import str_repeat_lengths
@@ -117,17 +118,17 @@ def seqc2_filtering(tmp_path_factory) -> SimpleNamespace:
         filter_variants.main_without_parsing(parse_filtering_arguments(filtering_args))
         return output_vcf
 
-    recorded = SimpleNamespace(compact_data=[], posterior_results=[], writers=[])
+    recorded = SimpleNamespace(compact_data=[], projection_batches=[], writers=[])
 
     class RecordedCompactPosteriorData(CompactPosteriorData):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             recorded.compact_data.append(self)
 
-    class RecordedPosteriorResult(PosteriorResult):
-        def __init__(self, **kwargs):
-            super().__init__(**kwargs)
-            recorded.posterior_results.append(self)
+    class RecordedEmbeddingMetrics(EmbeddingMetrics):
+        def record_batch(self, **kwargs):
+            recorded.projection_batches.append(SimpleNamespace(**kwargs))
+            super().record_batch(**kwargs)
 
     class RecordedSummaryWriter(SummaryWriter):
         def __init__(self, *args, **kwargs):
@@ -141,7 +142,7 @@ def seqc2_filtering(tmp_path_factory) -> SimpleNamespace:
 
     with pytest.MonkeyPatch.context() as monkeypatch, contextlib.redirect_stdout(io.StringIO()) as output:
         monkeypatch.setattr(filter_variants, "CompactPosteriorData", RecordedCompactPosteriorData)
-        monkeypatch.setattr(filter_variants, "PosteriorResult", RecordedPosteriorResult)
+        monkeypatch.setattr(filter_variants, "EmbeddingMetrics", RecordedEmbeddingMetrics)
         monkeypatch.setattr(filter_variants, "SummaryWriter", RecordedSummaryWriter)
         first_vcf = run("first")
     return SimpleNamespace(
@@ -165,22 +166,18 @@ def test_filtering_records_and_closes_what_it_makes(seqc2_filtering):
     # fitting the spectra and finding the thresholds use the spectrum batch size, not the data loaders' batch size of 64
     assert [data.batch_size for data in seqc2_filtering.compact_data] == [256]
 
-    # the values written to the VCF are plain numbers copied from the device once per batch.  Rows of device tensors
-    # were read number by number while writing the VCF, which made the CPU wait for the GPU many times per variant.
-    posterior_results = seqc2_filtering.posterior_results
-    assert posterior_results
-    for result in posterior_results:
-        for values in (result.posterior_probabilities, result.log_priors, result.spectra_lls, result.normal_lls):
-            assert isinstance(values, list) and all(isinstance(value, float) for value in values)
-        assert result.embedding.device.type == "cpu"
-
-    # each variant has a twin simulated from the feature clustering model, from the nonartifact component or an artifact
-    # cluster but not the outlier pseudocluster
-    for result in posterior_results:
-        assert result.simulated_embedding.shape == result.embedding.shape
-        assert torch.isfinite(result.simulated_embedding).all()
-        assert re.fullmatch(r"nonartifact|artifact cluster \d+", result.simulated_source), result.simulated_source
-    assert any(result.simulated_source.startswith("artifact cluster") for result in posterior_results)
+    # the embeddings for the projections are recorded a batch of variants at a time, from the table of posterior results
+    # on the CPU, and each variant has a twin simulated from the feature clustering model, from the nonartifact component
+    # or an artifact cluster but not the outlier pseudocluster
+    batches = seqc2_filtering.projection_batches
+    assert batches and any(len(batch.labels) > 1 for batch in batches)
+    for batch in batches:
+        assert batch.features_be.device.type == "cpu"
+        assert batch.simulated_features_be.shape == batch.features_be.shape
+        assert torch.isfinite(batch.simulated_features_be).all()
+        for source in batch.simulated_sources:
+            assert re.fullmatch(r"nonartifact|artifact cluster \d+", source), source
+    assert any(source.startswith("artifact cluster") for batch in batches for source in batch.simulated_sources)
 
 
 def test_filtering_on_seqc2_wes_chr20(seqc2_filtering):
@@ -274,50 +271,84 @@ def test_filtering_is_deterministic(seqc2_filtering):
 FILTER_NAMES_OF_CALLS = filter_variants.FILTER_NAMES
 
 
-def posterior_result_with(probabilities: list, error_probability: float, without_damage=None) -> PosteriorResult:
-    return PosteriorResult(
-        artifact_logit=0.0,
-        posterior_probabilities=probabilities,
-        error_probability=error_probability,
-        log_priors=None,
-        spectra_lls=None,
-        normal_lls=None,
-        label=None,
-        alt_count=6,
-        depth=100,
-        var_type=Variation.SNV,
-        embedding=None,
-        simulated_embedding=None,
-        simulated_source="",
-        without_damage=without_damage,
-    )
-
-
 def one_hot(call: Call, probability: float = 0.9) -> list:
     """posterior probabilities of probability for the given call and the rest spread evenly over the others"""
     return [probability if c == call else (1 - probability) / (len(Call) - 1) for c in Call]
 
 
-def test_most_likely_error_call():
-    assert filter_variants.most_likely_error_call(one_hot(Call.SEQ_ERROR), Call.SOMATIC) == Call.SEQ_ERROR
+def test_most_likely_error_calls():
     # the passing call doesn't count
-    probabilities = one_hot(Call.SOMATIC)
-    probabilities[Call.ARTIFACT] += 0.01
-    assert filter_variants.most_likely_error_call(probabilities, Call.SOMATIC) == Call.ARTIFACT
+    passes_but_artifact_is_next = one_hot(Call.SOMATIC)
+    passes_but_artifact_is_next[Call.ARTIFACT] += 0.01
+    probabilities_bc = torch.tensor([one_hot(Call.SEQ_ERROR), passes_but_artifact_is_next])
+    error_calls_b = filter_variants.most_likely_error_calls_b(probabilities_bc, Call.SOMATIC)
+    assert error_calls_b.tolist() == [Call.SEQ_ERROR, Call.ARTIFACT]
 
 
 @pytest.mark.parametrize(
-    "without_damage, expected",
+    "error_probability_without_damage, error_call_without_damage, expected",
     [
-        (None, False),  # without a read orientation model
-        ((one_hot(Call.SEQ_ERROR), 0.9), False),  # a sequencing error anyway
-        ((one_hot(Call.SOMATIC), 0.1), True),  # it would pass
-        ((one_hot(Call.ARTIFACT), 0.9), True),  # another call
+        (0.9, Call.SEQ_ERROR, False),  # a sequencing error anyway
+        (0.1, Call.SEQ_ERROR, True),  # it would pass
+        (0.9, Call.ARTIFACT, True),  # another call
     ],
 )
-def test_error_only_because_of_damage(without_damage, expected):
-    posterior_result = posterior_result_with(one_hot(Call.SEQ_ERROR), 0.9, without_damage)
-    assert filter_variants.is_error_only_because_of_damage(posterior_result, 0.5, Call.SOMATIC) == expected
+def test_error_only_because_of_damage(error_probability_without_damage, error_call_without_damage, expected):
+    assert (
+        filter_variants.is_error_only_because_of_damage(
+            error_probability_without_damage, error_call_without_damage, 0.5
+        )
+        == expected
+    )
+
+
+def test_projection_data_records_the_embeddings_as_one_variant_at_a_time_would():
+    # in batches, including a partial one, the reservoir samples are those of recording each variant by itself, in order
+    embedding_dimension, num_variants = 3, 50
+    table = PosteriorResultTable(embedding_dimension)
+    rows = table.new_rows(num_variants)
+    rows["position_key"] = np.arange(num_variants)
+    rows["alt_count"] = np.arange(num_variants) % 7 + 1
+    rows["embedding"] = np.arange(num_variants * embedding_dimension).reshape(num_variants, embedding_dimension)
+    rows["simulated_embedding"] = -rows["embedding"]
+    rows["simulated_component"] = np.arange(num_variants) % 3
+    table.append(rows)
+    table.sort()
+    statuses = (EmbeddingMetrics.UNKNOWN, *EmbeddingMetrics.INTERESTING_STATUSES)
+    variants = [
+        (table.find_in_order(n, 0), Label(n % 3), Variation(n % 2), statuses[n % len(statuses)])
+        for n in range(num_variants)
+    ]
+
+    one_at_a_time, batched = EmbeddingMetrics(sample_size=8), EmbeddingMetrics(sample_size=8)
+    random.seed(1)
+    for row, label, variant_type, correctness in variants:
+        one_at_a_time.record_batch(
+            [label],
+            [variant_type],
+            [int(row["alt_count"])],
+            torch.from_numpy(row["embedding"].copy()),
+            correctness=[correctness],
+            simulated_features_be=torch.from_numpy(row["simulated_embedding"].copy()),
+            simulated_sources=[filter_variants.component_name(int(row["simulated_component"]))],
+        )
+    random.seed(1)
+    projection_data = filter_variants.ProjectionData(batched, batch_size=16)
+    for variant in variants:
+        projection_data.add(*variant)
+    projection_data.flush()
+    table.close()
+
+    assert batched.counts == one_at_a_time.counts
+    assert batched.samples.keys() == one_at_a_time.samples.keys()
+    for group, samples in one_at_a_time.samples.items():
+        for sample, batched_sample in zip(samples, batched.samples[group], strict=True):
+            assert len(batched_sample) == len(sample)
+            for datum, batched_datum in zip(sample, batched_sample):
+                assert batched_datum.metadata == datum.metadata
+                assert batched_datum.simulated_source == datum.simulated_source
+                assert torch.equal(batched_datum.features, datum.features)
+                assert torch.equal(batched_datum.simulated_features, datum.simulated_features)
 
 
 def tumor_sample(vcf_path) -> str:
@@ -572,7 +603,7 @@ def test_germline_mode_records_a_missed_artifact_as_a_germline_call(tmp_path, mo
     input_vcf.write_text(VCF_HEADER + vcf_line("C", "T", pos=100) + "\n")
 
     mistaken_calls = []
-    monkeypatch.setattr(EvaluationMetrics, "record_mistake", lambda self, result, call: mistaken_calls.append(call))
+    monkeypatch.setattr(EvaluationMetrics, "record_mistake", lambda self, mistake: mistaken_calls.append(mistake.call))
     model = PosteriorModel(-10, -10, device=torch.device("cpu"))
     nothing_is_an_error = {var_type: 1.0 for var_type in Variation}
     filter_variants.apply_filtering_to_vcf(
