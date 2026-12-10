@@ -1,4 +1,6 @@
 import math
+import statistics
+import time
 
 import torch
 from matplotlib import pyplot as plt
@@ -13,6 +15,7 @@ from permutect.architecture.posterior_model_priors import DEFAULT_CONTEXT_DEPEND
 from permutect.architecture.posterior_model_priors import NUM_PRIOR_STRATA
 from permutect.architecture.posterior_model_priors import PosteriorModelPriors
 from permutect.architecture.posterior_model_priors import prior_strata_b
+from permutect.architecture.spectra.posterior_model_spectra import LEARNED_CALLS
 from permutect.architecture.spectra.posterior_model_spectra import PosteriorModelSpectra
 from permutect.data.batch import Batch
 from permutect.data.batch import BatchIndices
@@ -43,6 +46,11 @@ DEFAULT_NUM_SPECTRUM_WARMUP_STEPS = 300
 DEFAULT_SPECTRUM_CONVERGENCE_THRESHOLD = 1e-4
 # the L-BFGS iterations on the spectra in each EM iteration, a generalized EM's partial maximization
 LBFGS_ITERATIONS_PER_EM_ITERATION = 5
+# The EM's L-BFGS passes skip the variants whose posteriors of the learned calls are all below this, and evaluate the
+# somatic spectrum only for those whose SOMATIC posterior is above it (FullPassCache).  On SPP_GT_30x tumor-normal and
+# tumor-only and WES_IL tumor-normal, 1e-6 and 1e-4 changed at most 10 calls of 34,000 against passes over all the data,
+# while refitting with another seed changed 22-27, and 1e-4 cut the CPU time of the EM about 2-6x.  0 turns this off.
+DEFAULT_SPECTRUM_SPARSITY_THRESHOLD = 1e-4
 
 # The germline het calibration of the artifact logits, which the posteriors take as log likelihood ratios of ARTIFACT to
 # SOMATIC.  How much more artifact-like the artifact model finds a sample's real variants than its training data's
@@ -143,6 +151,111 @@ class EStepTotals:
         return (self.log_evidence / max(self.count, 1)).item()
 
 
+def nonzero_by_part(masks: list[Tensor]) -> list[Tensor]:
+    """
+    the indices of the True elements of each of a list of 1D boolean tensors, as torch.nonzero gives them, with two waits
+    for the device however many tensors there are, rather than one for each
+    """
+    if not masks:
+        return []
+    flat_indices = torch.nonzero(torch.cat(masks)).squeeze(-1)
+    counts = torch.stack([mask.sum() for mask in masks]).tolist()
+    offsets = [0]
+    for mask in masks[:-1]:
+        offsets.append(offsets[-1] + len(mask))
+    return [indices - offset for indices, offset in zip(torch.split(flat_indices, counts), offsets)]
+
+
+class FullPassCache:
+    """
+    What the EM's passes over all the data, in a loader's fixed order, reuse, which makes it a sparse EM (Neal and Hinton,
+    "A view of the EM algorithm that justifies incremental, sparse, and other variants", 1998):
+
+    1. The log likelihoods that don't depend on the learned spectra (PosteriorModelSpectra.fixed_log_likelihoods_bc),
+       which the first E step computes and later passes look up, in this fit and in the refit after the germline het
+       calibration.
+    2. Which data the L-BFGS passes can skip.  A variant's gradient for the spectra is the sum, over the calls whose
+       likelihoods the spectra give (LEARNED_CALLS), of its posterior of the call times the gradient of the call's log
+       likelihood.  So after each E step, the passes keep only the variants whose posterior of a learned call exceeds the
+       sparsity threshold, which leaves out obvious germline variants and sequencing errors, and evaluate the somatic
+       spectrum, the costliest likelihood, only for those whose SOMATIC posterior exceeds it.  The others' somatic log
+       likelihoods are the E step's.
+
+    The E steps are full passes, so that the priors' M step and the convergence test see every variant's posteriors.
+    """
+
+    def __init__(self, model: "PosteriorModel", loader):
+        """
+        :param loader: the batches of the passes, in an order that mustn't change, such as CompactPosteriorData.in_order
+        """
+        self._model, self._loader = model, loader
+        # each batch's fixed log likelihoods, the tumor's plus the normal's, and its somatic log likelihoods at the last E
+        # step, on the model's device
+        self._fixed_log_lks_bc, self._somatic_log_lks_b = None, []
+        # each batch's indices of the data in the L-BFGS passes, and of those of them whose somatic spectrum is evaluated
+        self._active_indices, self._somatic_indices = [], []
+        self.num_data, self.num_active, self.num_somatic = 0, 0, 0
+
+    @torch.no_grad()
+    def e_step(self, sparsity_threshold: float) -> EStepTotals:
+        """
+        A full pass for the E step, which also chooses the data of the next L-BFGS passes
+
+        :return: the E step's totals for the M step
+        """
+        model = self._model
+        first_pass = self._fixed_log_lks_bc is None
+        if first_pass:
+            self._fixed_log_lks_bc = []
+        totals = EStepTotals(model._device)
+        active_masks, somatic_masks, somatic_log_lks = [], [], []
+        for batch_index, batch in enumerate(batches_on_device(self._loader, device=model._device)):
+            if first_pass:
+                spectra_log_lks_bc, normal_log_lks_bc = model.spectra.fixed_log_likelihoods_bc(batch)
+                self._fixed_log_lks_bc.append(spectra_log_lks_bc + normal_log_lks_bc)
+            learned = model.spectra.learned_log_likelihoods(batch)
+            log_posteriors_bc = model.log_posteriors_from_likelihoods_bc(
+                batch, self._fixed_log_lks_bc[batch_index], learned
+            )
+            totals.record(batch, log_posteriors_bc)
+            posteriors_bc = torch.softmax(log_posteriors_bc, dim=-1)
+            active_masks.append(posteriors_bc[:, LEARNED_CALLS].amax(dim=-1) > sparsity_threshold)
+            somatic_masks.append(posteriors_bc[:, Call.SOMATIC] > sparsity_threshold)
+            somatic_log_lks.append(learned[0])
+        self._somatic_log_lks_b = somatic_log_lks
+        self._active_indices = nonzero_by_part(active_masks)
+        self._somatic_indices = nonzero_by_part(
+            [somatic_mask[active] for somatic_mask, active in zip(somatic_masks, self._active_indices)]
+        )
+        self.num_data = sum(len(mask) for mask in active_masks)
+        self.num_active = sum(len(indices) for indices in self._active_indices)
+        self.num_somatic = sum(len(indices) for indices in self._somatic_indices)
+        return totals
+
+    def negative_mean_log_evidence(self, num_data: int) -> Tensor:
+        """
+        The loss of the L-BFGS passes, minus the mean log evidence of the data chosen by the last E step, up to the
+        others' constant, and its gradient, which accumulates over the batches
+        """
+        model = self._model
+        total = torch.zeros((), device=model._device)
+        for batch_index, batch in enumerate(batches_on_device(self._loader, device=model._device)):
+            active = self._active_indices[batch_index]
+            if len(active) == 0:
+                continue
+            active_batch = Batch.without_reads(batch.int_tensor[active], batch.float_tensor[active])
+            learned = model.spectra.learned_log_likelihoods(
+                active_batch, self._somatic_indices[batch_index], self._somatic_log_lks_b[batch_index][active]
+            )
+            log_posteriors_bc = model.log_posteriors_from_likelihoods_bc(
+                active_batch, self._fixed_log_lks_bc[batch_index][active], learned
+            )
+            loss = -torch.sum(torch.logsumexp(log_posteriors_bc, dim=1)) / num_data
+            loss.backward()
+            total += loss.detach()
+        return total
+
+
 class PosteriorModel(torch.nn.Module):
     """ """
 
@@ -226,9 +339,31 @@ class PosteriorModel(torch.nn.Module):
         # normal log likelihoods contain everything going on in the matched normal sample
         log_priors_bc = self.priors.log_priors_bc(batch)
         spectra_log_lks_bc, normal_log_lks_bc = self.spectra.spectra_log_likelihoods_bc(batch)
+        log_posteriors_bc = self.with_artifact_logits_bc(batch, log_priors_bc + spectra_log_lks_bc + normal_log_lks_bc)
+        return log_priors_bc, spectra_log_lks_bc, normal_log_lks_bc, log_posteriors_bc
 
-        log_posteriors_bc = log_priors_bc + spectra_log_lks_bc + normal_log_lks_bc
+    def log_posteriors_from_likelihoods_bc(
+        self, batch: Batch, fixed_log_lks_bc: Tensor, learned_log_lks: tuple[Tensor, Tensor, Tensor, Tensor]
+    ) -> Tensor:
+        """
+        The log relative posteriors, as log_relative_posteriors_bc gives them, from the batch's fixed log likelihoods, the
+        tumor's plus the normal's of PosteriorModelSpectra.fixed_log_likelihoods_bc, and its learned ones, of
+        PosteriorModelSpectra.learned_log_likelihoods
+        """
+        somatic_b, artifact_b, na_tumor_b, na_normal_b = learned_log_lks
+        learned_log_lks_bc = torch.zeros_like(fixed_log_lks_bc)
+        learned_log_lks_bc[:, Call.SOMATIC] = somatic_b
+        learned_log_lks_bc[:, Call.ARTIFACT] = artifact_b
+        learned_log_lks_bc[:, Call.NORMAL_ARTIFACT] = na_tumor_b + na_normal_b
+        return self.with_artifact_logits_bc(
+            batch, self.priors.log_priors_bc(batch) + (fixed_log_lks_bc + learned_log_lks_bc)
+        )
 
+    def with_artifact_logits_bc(self, batch: Batch, log_posteriors_bc: Tensor) -> Tensor:
+        """
+        The log relative posteriors from the log priors plus the log likelihoods, with the artifact model's logits,
+        which this adds in place
+        """
         # an infinite artifact logit marks a known artifact, eg a variant with a trusted upstream artifact filter, which
         # can only be an artifact or a normal artifact.  Since both get the same logit, any finite value works for them.
         artifact_logits_b = batch.get(Data.CACHED_ARTIFACT_LOGIT)
@@ -244,8 +379,7 @@ class PosteriorModel(torch.nn.Module):
             log_posteriors_bc[:, call] = torch.where(
                 known_artifacts_b, constants.IMPOSSIBLE_LOG_PROB, log_posteriors_bc[:, call]
             )
-
-        return log_priors_bc, spectra_log_lks_bc, normal_log_lks_bc, log_posteriors_bc
+        return log_posteriors_bc
 
     def log_relative_posteriors_bc(self, batch: Batch) -> Tensor:
         return self.log_posterior_and_ingredients(batch)[-1]
@@ -263,26 +397,30 @@ class PosteriorModel(torch.nn.Module):
         germline_het_logit_reference: float = DEFAULT_GERMLINE_HET_LOGIT_REFERENCE,
         min_germline_hets: int = DEFAULT_MIN_GERMLINE_HETS,
         min_germline_het_logit_shift: float = DEFAULT_MIN_GERMLINE_HET_LOGIT_SHIFT,
+        sparsity_threshold: float = DEFAULT_SPECTRUM_SPARSITY_THRESHOLD,
     ) -> tuple[int, bool]:
         """
         Fit the spectra and priors (fit_priors_and_spectra, whose arguments these are) with unshifted artifact logits,
         then calibrate the logits with the germline hets (germline_het_logit_shifts_v) and, if that shifts any, fit
-        again from there with the shifted logits.
+        again from there with the shifted logits.  The two fits share a FullPassCache.
 
         :return: the number of EM iterations of the last fit and whether it converged
         """
         with torch.no_grad():
             self.artifact_logit_shifts_v.zero_()
+        full_pass_loader = posterior_loader if full_pass_loader is None else full_pass_loader
         fit_args = (posterior_loader, num_iterations, ignored_to_non_ignored_ratio, summary_writer, learning_rate)
         fit_kwargs = dict(
             num_warmup_steps=num_warmup_steps,
             convergence_threshold=convergence_threshold,
             full_pass_loader=full_pass_loader,
+            sparsity_threshold=sparsity_threshold,
+            full_pass_cache=FullPassCache(self, full_pass_loader) if sparsity_threshold > 0 else None,
         )
         result = self.fit_priors_and_spectra(*fit_args, **fit_kwargs)
 
         shifts_v, num_hets_g = self.germline_het_logit_shifts_v(
-            posterior_loader if full_pass_loader is None else full_pass_loader,
+            full_pass_loader,
             germline_het_logit_reference,
             min_germline_hets,
             min_germline_het_logit_shift,
@@ -360,6 +498,8 @@ class PosteriorModel(torch.nn.Module):
         num_warmup_steps: int = DEFAULT_NUM_SPECTRUM_WARMUP_STEPS,
         convergence_threshold: float = DEFAULT_SPECTRUM_CONVERGENCE_THRESHOLD,
         full_pass_loader=None,
+        sparsity_threshold: float = DEFAULT_SPECTRUM_SPARSITY_THRESHOLD,
+        full_pass_cache: FullPassCache = None,
     ) -> tuple[int, bool]:
         """
         Fit the spectra, whose parameters maximize the evidence, and the priors, whose M step uses the E step's posterior
@@ -370,11 +510,15 @@ class PosteriorModel(torch.nn.Module):
         2. A full-batch EM.  Each iteration takes a few L-BFGS iterations on the spectra given the priors, each needing a
            pass over all the data, then a pass for the E step and the priors' M step.  It stops when an iteration changes
            the mean log evidence per variant by less than convergence_threshold, or after num_iterations iterations.  The
-           change is absolute, since the evidence leaves out the ignored sites and needn't increase.
+           change is absolute, since the evidence leaves out the ignored sites and needn't increase.  With a positive
+           sparsity_threshold, the passes reuse what they can and the L-BFGS passes skip what can't matter
+           (FullPassCache).
 
         :param posterior_loader: an iterable of batches with a length, such as a CompactPosteriorData
         :param full_pass_loader: the batches of a pass over all the data for the EM, in a fixed order and as big as fit
             in memory, by default posterior_loader
+        :param full_pass_cache: the FullPassCache of full_pass_loader, if sparsity_threshold is positive, by default a new
+            one
         :param ignored_to_non_ignored_ratio: ratio of sites in which no evidence of variation was found to sites in which
         sufficient evidence was found to emit test data.  Without this parameter (i.e. if it were set to zero) we would
         underestimate the frequency of sequencing error, hence overestimate the prior probability of variation.
@@ -385,6 +529,7 @@ class PosteriorModel(torch.nn.Module):
         full_pass_loader = posterior_loader if full_pass_loader is None else full_pass_loader
         self.priors.enable_context_dependent_snv_priors()
 
+        start_time = time.monotonic()
         optimizer = torch.optim.Adam(parameters, lr=learning_rate)
         num_epochs = max(1, math.ceil(num_warmup_steps / max(len(posterior_loader), 1)))
         for epoch in trange(1, num_epochs + 1, desc="AF spectra warm-start epoch"):
@@ -399,14 +544,24 @@ class PosteriorModel(torch.nn.Module):
             if summary_writer is not None:
                 summary_writer.add_scalar("spectra warm-start mean log evidence", totals.mean_log_evidence(), epoch)
         num_data = totals.count
+        warm_start_seconds = time.monotonic() - start_time
 
         lbfgs = torch.optim.LBFGS(
             parameters, lr=1, max_iter=LBFGS_ITERATIONS_PER_EM_ITERATION, history_size=20, line_search_fn="strong_wolfe"
         )
+        cache = None
+        if sparsity_threshold > 0:
+            cache = FullPassCache(self, full_pass_loader) if full_pass_cache is None else full_pass_cache
+            # with the warm start's spectra and priors, to choose the data of the first L-BFGS passes
+            cache.e_step(sparsity_threshold)
+        # the fractions of the data in the L-BFGS passes and of those whose somatic spectrum they evaluate, by iteration
+        active_fractions, somatic_fractions = [], []
 
         def negative_mean_log_evidence() -> Tensor:
             # the gradient accumulates over the batches, of which only one at a time is in memory
             lbfgs.zero_grad()
+            if cache is not None:
+                return cache.negative_mean_log_evidence(num_data)
             total = torch.zeros((), device=self._device)
             for full_pass_batch in batches_on_device(full_pass_loader, device=self._device):
                 log_posteriors_bc = self.log_relative_posteriors_bc(full_pass_batch)
@@ -415,14 +570,23 @@ class PosteriorModel(torch.nn.Module):
                 total += loss.detach()
             return total
 
+        def e_step() -> EStepTotals:
+            if cache is not None:
+                return cache.e_step(sparsity_threshold)
+            e_step_totals = EStepTotals(self._device)
+            with torch.no_grad():
+                for full_pass_batch in batches_on_device(full_pass_loader, device=self._device):
+                    e_step_totals.record(full_pass_batch, self.log_relative_posteriors_bc(full_pass_batch))
+            return e_step_totals
+
         iteration, converged, previous_mean_log_evidence, undone_iteration = 0, False, None, None
         for iteration in trange(1, num_iterations + 1, desc="AF spectra EM iteration"):
             previous_parameters = [parameter.detach().clone() for parameter in parameters]
+            if cache is not None:
+                active_fractions.append(cache.num_active / max(cache.num_data, 1))
+                somatic_fractions.append(cache.num_somatic / max(cache.num_data, 1))
             lbfgs.step(negative_mean_log_evidence)
-            iteration_totals = EStepTotals(self._device)
-            with torch.no_grad():
-                for full_pass_batch in batches_on_device(full_pass_loader, device=self._device):
-                    iteration_totals.record(full_pass_batch, self.log_relative_posteriors_bc(full_pass_batch))
+            iteration_totals = e_step()
             mean_log_evidence = iteration_totals.mean_log_evidence()
             # L-BFGS's line search accepts a step to non-finite parameters or loss, after which the E step would make
             # the priors, and then every parameter, NaN.  Such an iteration is undone, before its M step, and ends the EM.
@@ -451,7 +615,17 @@ class PosteriorModel(torch.nn.Module):
             outcome = "converged"
         else:
             outcome = f"stopped without converging at the maximum of {num_iterations}"
-        print(f"AF spectra: {num_epochs} warm-start epochs, then {iteration} EM iterations, {outcome}")
+        em_seconds = time.monotonic() - start_time - warm_start_seconds
+        sparsity = ""
+        if active_fractions:
+            sparsity = (
+                f"; the L-BFGS passes kept {statistics.mean(active_fractions):.1%} of the variants and evaluated the "
+                f"somatic spectrum for {statistics.mean(somatic_fractions):.1%}"
+            )
+        print(
+            f"AF spectra: {num_epochs} warm-start epochs ({warm_start_seconds:.1f} s), then {iteration} EM iterations "
+            f"({em_seconds:.1f} s), {outcome}{sparsity}"
+        )
         if summary_writer is not None:
             self.plot_spectra_and_priors(summary_writer, totals.snv_context_totals_rrra, num_epochs + iteration)
         return iteration, converged

@@ -6,8 +6,11 @@ import torch
 from scipy.stats import betabinom
 
 from permutect import constants
+from permutect.architecture import posterior_model
+from permutect.architecture.posterior_model import FullPassCache
 from permutect.architecture.posterior_model import PosteriorModel
 from permutect.architecture.posterior_model import best_error_probability_threshold
+from permutect.architecture.posterior_model import nonzero_by_part
 from permutect.architecture.posterior_model_priors import PosteriorModelPriors
 from permutect.data.batch import Batch
 from permutect.data.count_binning import COUNT_BIN_SKIP
@@ -680,3 +683,149 @@ def test_learning_fits_again_only_if_the_germline_hets_shift_the_logits(monkeypa
     assert num_fits(loader, min_hets=1)[0] == 2
     assert num_fits(loader, min_hets=1)[1] != 0
     assert num_fits(loader, min_hets=100) == (1, 0.0)
+
+
+def mixed_batches(num_batches: int = 3) -> list:
+    """
+    tumor-normal batches of variants at depth 60 with every combination of tumor alt count, normal alt count, population
+    allele frequency and artifact logit, including known artifacts: some are obviously germline or sequencing errors,
+    whose posteriors of the learned calls are negligible, and some aren't
+    """
+    rows = []
+    for alt in (1, 3, 8, 20, 30):
+        for normal_alt in (0, 2, 30):
+            for logit in (-3.0, 0.0, 3.0, math.inf):
+                # sequencing errors explain the alt reads worse the more of them there are
+                values = PLAUSIBLE_VALUES | {
+                    Data.ORIGINAL_DEPTH: 60,
+                    Data.ORIGINAL_ALT_COUNT: alt,
+                    Data.SEQ_ERROR_LOG_LK: -5 * alt,
+                    Data.ORIGINAL_NORMAL_DEPTH: 60,
+                    Data.ORIGINAL_NORMAL_ALT_COUNT: normal_alt,
+                    Data.NORMAL_SEQ_ERROR_LOG_LK: -5 * normal_alt,
+                }
+                batch = make_batch([1e-6, 0.3], values)
+                batch.float_tensor[:, Data.CACHED_ARTIFACT_LOGIT.idx] = logit
+                rows.append(batch)
+    return [
+        Batch.without_reads(
+            torch.cat([batch.int_tensor for batch in rows[part::num_batches]]),
+            torch.cat([batch.float_tensor for batch in rows[part::num_batches]]),
+        )
+        for part in range(num_batches)
+    ]
+
+
+def test_log_posteriors_from_fixed_and_learned_likelihoods_are_the_posterior_models():
+    model = make_posterior_model("cpu")
+    with torch.no_grad():
+        model.artifact_logit_shifts_v.copy_(torch.linspace(-1, 1, len(Variation)))
+    for batch in mixed_batches():
+        spectra_log_lks_bc, normal_log_lks_bc = model.spectra.fixed_log_likelihoods_bc(batch)
+        log_posteriors_bc = model.log_posteriors_from_likelihoods_bc(
+            batch, spectra_log_lks_bc + normal_log_lks_bc, model.spectra.learned_log_likelihoods(batch)
+        )
+        torch.testing.assert_close(log_posteriors_bc, model.log_relative_posteriors_bc(batch))
+
+
+def test_learned_log_likelihoods_evaluate_the_somatic_spectrum_only_where_asked(monkeypatch):
+    model = make_posterior_model("cpu")
+    batch = mixed_batches(1)[0]
+    with torch.no_grad():
+        somatic_b = model.spectra.learned_log_likelihoods(batch)[0]
+        sizes = []
+        forward = model.spectra.somatic_spectrum.forward
+        monkeypatch.setattr(
+            model.spectra.somatic_spectrum,
+            "forward",
+            lambda depths_b, *a: sizes.append(len(depths_b)) or forward(depths_b, *a),
+        )
+        indices = torch.tensor([0, 5, 7])
+        cached_b = torch.full_like(somatic_b, -7.0)
+        partial_b = model.spectra.learned_log_likelihoods(batch, indices, cached_b)[0]
+    assert sizes == [3]
+    torch.testing.assert_close(partial_b[indices], somatic_b[indices])
+    others = torch.ones_like(somatic_b, dtype=torch.bool)
+    others[indices] = False
+    assert torch.all(partial_b[others] == -7.0)
+
+
+def test_nonzero_by_part_gives_each_masks_nonzero_indices():
+    masks = [torch.tensor([True, False, True]), torch.tensor([False, False]), torch.tensor([True])]
+    assert [indices.tolist() for indices in nonzero_by_part(masks)] == [[0, 2], [], [0]]
+    assert nonzero_by_part([]) == []
+
+
+def test_sparse_passes_give_the_gradient_of_passes_over_all_the_data():
+    model = make_posterior_model("cpu")
+    loader = mixed_batches()
+    num_data = sum(batch.size() for batch in loader)
+    parameters = [parameter for parameter in model.spectra.parameters() if parameter.requires_grad]
+
+    def gradients(loss_fn):
+        for parameter in parameters:
+            parameter.grad = None
+        loss_fn()
+        return [
+            parameter.grad.clone() if parameter.grad is not None else torch.zeros_like(parameter)
+            for parameter in parameters
+        ]
+
+    def dense_loss():
+        for batch in loader:
+            (-torch.sum(torch.logsumexp(model.log_relative_posteriors_bc(batch), dim=1)) / num_data).backward()
+
+    cache = FullPassCache(model, loader)
+    cache.e_step(sparsity_threshold=1e-4)
+    # some variants are left out, and the somatic spectrum is evaluated for fewer still
+    assert cache.num_data == num_data
+    assert 0 < cache.num_somatic < cache.num_active < num_data
+    for sparse, dense in zip(gradients(lambda: cache.negative_mean_log_evidence(num_data)), gradients(dense_loss)):
+        torch.testing.assert_close(sparse, dense, atol=1e-4, rtol=1e-3)
+
+
+def test_sparse_em_fits_the_spectra_and_priors_of_passes_over_all_the_data():
+    def fit(sparsity_threshold: float) -> tuple[PosteriorModel, tuple]:
+        model = make_posterior_model("cpu")
+        result = model.learn_priors_and_spectra(
+            mixed_batches(), 50, 10, num_warmup_steps=30, sparsity_threshold=sparsity_threshold
+        )
+        return model, result
+
+    dense_model, (_, dense_converged) = fit(0)
+    sparse_model, (_, sparse_converged) = fit(1e-4)
+    assert dense_converged and sparse_converged
+    for batch in mixed_batches():
+        torch.testing.assert_close(
+            sparse_model.posterior_probabilities_bc(batch),
+            dense_model.posterior_probabilities_bc(batch),
+            atol=0.01,
+            rtol=0,
+        )
+
+
+def test_a_sparsity_threshold_of_0_passes_over_all_the_data(monkeypatch):
+    def no_cache(*args, **kwargs):
+        raise AssertionError("FullPassCache with a sparsity threshold of 0")
+
+    monkeypatch.setattr(posterior_model, "FullPassCache", no_cache)
+    model = make_posterior_model("cpu")
+    model.learn_priors_and_spectra(mixed_batches(), 2, 10, num_warmup_steps=1, sparsity_threshold=0)
+
+
+def test_the_refit_after_the_germline_het_calibration_reuses_the_fixed_log_likelihoods(monkeypatch):
+    model = make_posterior_model("cpu")
+    caches = []
+    fit = model.fit_priors_and_spectra
+    monkeypatch.setattr(
+        model, "fit_priors_and_spectra", lambda *a, **k: caches.append(k["full_pass_cache"]) or fit(*a, **k)
+    )
+    loader = [germline_het_batch([0.0, 0.0, 1.0]), germline_het_batch([0.5, 2.0])]
+    model.learn_priors_and_spectra(loader, 2, 10, num_warmup_steps=1, min_germline_hets=1)
+    # both fits share one cache, which computed its fixed log likelihoods once
+    assert len(caches) == 2 and caches[0] is caches[1] and caches[0] is not None
+    fixed_passes = []
+    fixed = model.spectra.fixed_log_likelihoods_bc
+    monkeypatch.setattr(model.spectra, "fixed_log_likelihoods_bc", lambda batch: fixed_passes.append(1) or fixed(batch))
+    caches[0].e_step(sparsity_threshold=1e-4)
+    assert fixed_passes == []
