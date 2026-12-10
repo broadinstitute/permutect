@@ -300,6 +300,8 @@ def test_permutect_filtering_gives_filter_variants_its_models():
     # become
     models = {constants.GERMLINE_MODEL_NAME: "germline.pt", constants.READ_ORIENTATION_MODEL_NAME: "orientation.pt"}
     models[constants.SLIPPAGE_MODEL_NAME] = "slippage.pt"
+    # and propose_variants' stats, to which filter_variants fits the overdispersion of sequencing errors
+    models[constants.PROPOSAL_STATS_NAME] = "proposal.stats"
     command = fill_placeholders(task_command(PERMUTECT_WDL, "PermutectFiltering"), defaultdict(lambda: None, models))
     words = shlex.split(command.replace("\\\n", " "))
     tool_words = words[words.index("filter_variants") :]
@@ -573,11 +575,17 @@ def test_split_multiallelics_stops_when_bcftools_fails(tmp_path, bcftools_exit_c
 
 
 def test_merging_proposals(tmp_path):
-    # the scatters' VCFs are concatenated in order, their counts of callable sites summed, which over a genome's scatters
-    # exceeds a 32-bit integer, and their tables of pileups concatenated in order, under the first table's header
+    # the scatters' VCFs are concatenated in order, their stats summed, including counts of callable sites, which over a
+    # genome's scatters exceed a 32-bit integer, and statistics that only some scatters have, and their tables of pileups
+    # concatenated in order, under the first table's header
     stats, tumor_pileups = [], []
-    for n, callable_sites in enumerate([2_000_000_000, 1_000_000_001]):
-        (tmp_path / f"scatter-{n}.stats").write_text(f"statistic\tvalue\ncallable\t{callable_sites}\n")
+    scatter_stats = [
+        [("callable", "2000000000"), ("seq_error_bases", "100"), ("seq_error_points:C>A:-30:0", "5")],
+        [("callable", "1000000001"), ("seq_error_bases", "150"), ("seq_error_points:T>G:-40:1", "2")],
+        [("callable", "0"), ("seq_error_error_sum", "0.25"), ("seq_error_points:C>A:-30:0", "3")],
+    ]
+    for n, rows in enumerate(scatter_stats):
+        (tmp_path / f"scatter-{n}.stats").write_text("statistic\tvalue\n" + "".join(f"{s}\t{v}\n" for s, v in rows))
         stats.append(f"scatter-{n}.stats")
     header = "#<METADATA>SAMPLE=tumor\ncontig\tposition\tref_count\talt_count\tother_alt_count\tallele_frequency\n"
     rows = [["chr1\t100\t10\t0\t0\t0.1\n", "chr1\t200\t12\t1\t0\t0.2\n"], [], ["chr2\t50\t9\t0\t0\t0.3\n"]]
@@ -598,7 +606,11 @@ def test_merging_proposals(tmp_path):
         "bcftools concat --no-version -Oz -o merged.vcf.gz scatter-0.vcf.gz scatter-1.vcf.gz",
         "bcftools index -t merged.vcf.gz",
     ]
-    assert (tmp_path / "merged.stats").read_text() == "statistic\tvalue\ncallable\t3000000001\n"
+    # in the order in which they first appear
+    merged_stats = [("callable", "3000000001"), ("seq_error_bases", "250"), ("seq_error_points:C>A:-30:0", "8")]
+    merged_stats += [("seq_error_points:T>G:-40:1", "2"), ("seq_error_error_sum", "0.25")]
+    expected_stats = "statistic\tvalue\n" + "".join(f"{s}\t{v}\n" for s, v in merged_stats)
+    assert (tmp_path / "merged.stats").read_text() == expected_stats
     merged_rows = "".join(row for scatter_rows in rows for row in scatter_rows)
     assert (tmp_path / "tumor-pileups.tsv").read_text() == header + merged_rows
     assert not (tmp_path / "normal-pileups.tsv").exists()

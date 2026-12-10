@@ -17,6 +17,7 @@ from permutect.architecture.posterior_model_priors import PosteriorModelPriors
 from permutect.architecture.posterior_model_priors import prior_strata_b
 from permutect.architecture.spectra.posterior_model_spectra import LEARNED_CALLS
 from permutect.architecture.spectra.posterior_model_spectra import PosteriorModelSpectra
+from permutect.architecture.spectra.seq_error_dispersion import SeqErrorDispersion
 from permutect.data.batch import Batch
 from permutect.data.batch import BatchIndices
 from permutect.data.batches_on_device import batches_on_device
@@ -281,6 +282,7 @@ class PosteriorModel(torch.nn.Module):
         read_orientation_model: ReadOrientationModel = None,
         slippage_model: SlippageModel = None,
         context_dependent_artifact_priors: bool = DEFAULT_CONTEXT_DEPENDENT_ARTIFACT_PRIORS,
+        seq_error_dispersion: SeqErrorDispersion = None,
     ):
         """
         :param germline_model: from segment_pileups, for germline likelihoods.  Without one, the MAF is 1/2
@@ -290,6 +292,8 @@ class PosteriorModel(torch.nn.Module):
         :param slippage_model: which variants can be slippage and their likelihoods, by default as in FilterMutectCalls
         :param context_dependent_artifact_priors: whether SNV artifacts' prior depends on the substitution and its
         flanking bases, learned like the somatic SNV priors, rather than one prior for all SNVs
+        :param seq_error_dispersion: the overdispersion of the tumor's sequencing errors, which multiplies Mutect2's
+        likelihood of an SNV's alt reads as errors.  Without one, it's Mutect2's alone.
         """
         super(PosteriorModel, self).__init__()
 
@@ -298,7 +302,9 @@ class PosteriorModel(torch.nn.Module):
         self.no_germline_mode = no_germline_mode
 
         slippage_model = SlippageModel() if slippage_model is None else slippage_model
-        self.spectra = PosteriorModelSpectra(germline_model, self._device, read_orientation_model, slippage_model)
+        self.spectra = PosteriorModelSpectra(
+            germline_model, self._device, read_orientation_model, slippage_model, seq_error_dispersion
+        )
         self.priors = PosteriorModelPriors(
             variant_log_prior,
             artifact_log_prior,

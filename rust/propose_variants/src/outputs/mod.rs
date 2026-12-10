@@ -1,11 +1,12 @@
 //! The outputs that propose_variants collects as it traverses the loci, besides its calls: the stats, which count the
-//! callable sites, and, if requested, the F1R2 counts of the tumor samples and the pileup summaries of the tumor and
-//! the normal.
+//! callable sites and tally the tumor's sequencing errors, and, if requested, the F1R2 counts of the tumor samples and
+//! the pileup summaries of the tumor and the normal.
 //! The traversal feeds each contig's loci to their collectors through a [`ContigOutputs`], and the outputs are written
 //! once it ends.
 
 pub mod f1r2;
 pub mod pileup_summaries;
+pub mod seq_error_counts;
 pub mod stats;
 pub mod table;
 
@@ -17,6 +18,7 @@ use crate::args::ProposeVariantsArgs;
 use crate::genome::Contigs;
 use f1r2::{F1R2Args, F1R2CountsCollector};
 use pileup_summaries::{PileupSummaryArgs, PileupSummaryCollector, PileupSummarySites};
+use seq_error_counts::SeqErrorCounts;
 
 /// The arguments of the outputs collected during the traversal
 #[derive(clap::Args, Debug, Clone)]
@@ -38,6 +40,7 @@ impl OutputArgs {
 /// The collectors of the outputs of a traversal
 pub struct TraversalOutputs {
     stats: PathBuf,
+    seq_error_counts: SeqErrorCounts,
     f1r2: Option<F1R2CountsCollector>,
     pileup_summaries: Option<PileupSummaryCollector>,
 }
@@ -50,12 +53,14 @@ impl TraversalOutputs {
         let f1r2 = F1R2CountsCollector::new(&args.outputs.f1r2, &args.reference, contigs, tumor_samples)?;
         let pileup_summaries =
             PileupSummaryCollector::new(&args.outputs.pileup_summaries, contigs, samples, is_normal)?;
-        Ok(Self { stats: stats::stats_path(&args.output), f1r2, pileup_summaries })
+        let stats = stats::stats_path(&args.output);
+        Ok(Self { stats, seq_error_counts: SeqErrorCounts::default(), f1r2, pileup_summaries })
     }
 
     /// The collectors of the loci of a contig from a locus on
     pub fn for_contig(&mut self, contig: usize, start: i64, contig_length: i64) -> ContigOutputs<'_> {
         ContigOutputs {
+            seq_error_counts: Some(&mut self.seq_error_counts),
             f1r2: self.f1r2.as_mut(),
             pileup_summaries: self
                 .pileup_summaries
@@ -66,7 +71,7 @@ impl TraversalOutputs {
 
     /// Write the outputs, given the number of callable sites
     pub fn write(self, callable_sites: u64) -> Result<()> {
-        stats::write_stats(&self.stats, callable_sites)?;
+        stats::write_stats(&self.stats, callable_sites, &self.seq_error_counts)?;
         if let Some(f1r2) = self.f1r2 {
             f1r2.finish()?;
         }
@@ -80,6 +85,8 @@ impl TraversalOutputs {
 /// The collectors of the outputs of a contig's loci, which its evidence feeds as reads are added and loci decided
 #[derive(Default)]
 pub struct ContigOutputs<'a> {
+    /// the tallies of the tumor's sequencing errors, if they are collected
+    pub seq_error_counts: Option<&'a mut SeqErrorCounts>,
     /// the collector of the tumor samples' F1R2 counts, if they are collected, which refers to the tumor samples by
     /// their indices among the tumor samples, in order
     pub f1r2: Option<&'a mut F1R2CountsCollector>,

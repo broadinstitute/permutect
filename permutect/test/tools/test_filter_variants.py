@@ -48,6 +48,8 @@ from permutect.slippage.slippage_model import MIN_SLIPPAGE_STR_LENGTH
 from permutect.slippage.slippage_model import SlippageModel
 from permutect.test.architecture.test_posterior_model import make_read_orientation_model
 from permutect.test.architecture.test_posterior_model_priors import make_batch
+from permutect.test.architecture.test_seq_error_dispersion import expected_tallies
+from permutect.test.architecture.test_seq_error_dispersion import write_stats
 from permutect.test.test_file_names import *
 from permutect.test.test_misc_utils import TUMOR_NORMAL_VCF_HEADER
 from permutect.test.test_misc_utils import VCF_HEADER
@@ -415,6 +417,21 @@ REQUIRED_FILTERING_ARGS = {
     constants.CONTIGS_TABLE_NAME: "contigs.table",
     constants.TENSORBOARD_DIR_NAME: "tensorboard",
 }
+
+
+def test_the_seq_error_dispersion_is_fit_to_the_proposal_stats(tmp_path):
+    # none by default or without tallies, as in Mutect2's stats; otherwise fit to propose_variants' tallies
+    parsed = parse_filtering_arguments(REQUIRED_FILTERING_ARGS)
+    assert filter_variants.load_seq_error_dispersion(getattr(parsed, constants.PROPOSAL_STATS_NAME)) is None
+    mutect2_stats = write_stats(tmp_path / "mutect.stats", [])
+    assert filter_variants.load_seq_error_dispersion(str(mutect2_stats)) is None
+
+    tallies = expected_tallies(0.8, [2.0, 0.5, 1.0, 1.5, 1.2, 0.7], points_per_cell=1e6, bases=10**8)
+    stats = write_stats(tmp_path / "proposal.stats", tallies)
+    parsed = parse_filtering_arguments(REQUIRED_FILTERING_ARGS | {constants.PROPOSAL_STATS_NAME: str(stats)})
+    dispersion = filter_variants.load_seq_error_dispersion(getattr(parsed, constants.PROPOSAL_STATS_NAME))
+    assert dispersion.alpha == pytest.approx(0.8, rel=0.05)
+    assert dispersion.calibration_factors_t.tolist() == pytest.approx([2.0, 0.5, 1.0, 1.5, 1.2, 0.7], rel=0.02)
 
 
 def test_the_slippage_model_comes_from_its_argument(tmp_path):
