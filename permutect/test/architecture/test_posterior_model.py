@@ -240,6 +240,41 @@ def test_theoretical_roc_has_sensitivity_on_x(monkeypatch):
         assert curve_bins == [alt_count_bin_name(alt_count_bins[var_type])], var_type.name
 
 
+@pytest.mark.parametrize("germline_mode", [False, True])
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param(ACCELERATOR, marks=pytest.mark.skipif(ACCELERATOR is None, reason="needs CUDA or MPS"))],
+)
+def test_theoretical_roc_counts_undetected_somatic_variants(monkeypatch, germline_mode, device):
+    # many somatic SNVs like these, with 3 alt reads of 20, have too few alt reads to be proposed, so passing every
+    # variant finds only the non-errors among them, and the theoretical sensitivity falls short of 1.  The threshold
+    # doesn't change.  In germline mode, where non-errors are germline variants, there are no undetected ones.  MPS has
+    # no float64, in which the estimate was first summed.
+    model = make_posterior_model(torch.device(device))
+    error_probs = torch.from_numpy(np.random.default_rng(seed=1).beta(0.5, 2.0, size=200).astype(np.float32)).to(device)
+    values = {Data.VARIANT_TYPE: Variation.SNV, Data.ORIGINAL_DEPTH: 20, Data.ORIGINAL_ALT_COUNT: 3, Data.MAF: 0.5}
+    batch = make_batch([1e-3] * 200, values)
+    monkeypatch.setattr(model, "error_probabilities_b", lambda batch, germline_mode=False: error_probs)
+
+    summary_writer = FigureRecorder()
+    thresholds = model.calculate_probability_thresholds([batch], summary_writer, germline_mode=germline_mode)
+    assert thresholds[Variation.SNV] == best_error_probability_threshold(error_probs.tolist())
+
+    fields = (Data.VARIANT_TYPE, Data.ORIGINAL_DEPTH, Data.ORIGINAL_ALT_COUNT, Data.MAF)
+    device_batch = batch.copy_to(device=torch.device(device), dtype=torch.float32)
+    undetected_v, min_alt_count = model.expected_undetected_somatic_by_type(
+        1 - error_probs, *(device_batch.get(field) for field in fields)
+    )
+    assert min_alt_count == 3
+    assert undetected_v[Variation.SNV].item() > 10 and undetected_v.sum().item() == undetected_v[Variation.SNV].item()
+
+    snv_axis = summary_writer.figures["theoretical ROC by variant type "].axes[Variation.SNV]
+    (curve,) = [line for line in snv_axis.get_lines() if len(line.get_xdata()) > 1]
+    non_errors = torch.sum(1 - error_probs).item()
+    undetected = 0 if germline_mode else undetected_v[Variation.SNV].item()
+    assert max(curve.get_xdata()) == pytest.approx(non_errors / (non_errors + undetected), rel=1e-4)
+
+
 def posterior_loader(num_batches: int) -> list:
     values = {Data.ORIGINAL_DEPTH: 30, Data.ORIGINAL_ALT_COUNT: 5, Data.ORIGINAL_NORMAL_DEPTH: 30, Data.MAF: 0.5}
     return [make_batch([0.01, 0.1, 0.5], values) for _ in range(num_batches)]

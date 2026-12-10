@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 import torch
 from matplotlib import pyplot as plt
+from scipy.stats import binom
 
 from permutect.architecture.spectra.artifact_spectra import BACKGROUND_WEIGHT_BOUNDS
 from permutect.architecture.spectra.artifact_spectra import INITIAL_BACKGROUND_WEIGHT
@@ -12,6 +13,7 @@ from permutect.architecture.spectra.artifact_spectra import MAX_BETA_PARAMETER
 from permutect.architecture.spectra.artifact_spectra import MAX_CONCENTRATION
 from permutect.architecture.spectra.artifact_spectra import ArtifactSpectra
 from permutect.architecture.spectra.normal_artifact_spectrum import NormalArtifactSpectrum
+from permutect.architecture.spectra.somatic_spectrum import MIN_DETECTION_PROBABILITY
 from permutect.architecture.spectra.somatic_spectrum import SomaticSpectrum
 from permutect.architecture.spectra.spectrum import allele_fraction_grid
 from permutect.architecture.spectra.spectrum import smeared_densities
@@ -61,6 +63,29 @@ def test_fit_improves_the_likelihood():
     initial_log_lk = torch.mean(spectrum.forward(depths, alt_counts, mafs)).item()
     spectrum.fit(num_epochs=5, depths_b=depths, alt_counts_b=alt_counts, mafs_b=mafs)
     assert torch.mean(spectrum.forward(depths, alt_counts, mafs)).item() > initial_log_lk
+
+
+@pytest.mark.parametrize("min_alt_count", [0, 1, 4])
+def test_undetected_per_variant_matches_binomial_sums(min_alt_count):
+    # each cluster's chance of fewer than min_alt_count alt reads, and each variant's cluster responsibilities, from the
+    # binomial distribution averaged over the allele fraction grid of uniform_binomial_log_lk
+    spectrum = SomaticSpectrum(num_components=3)
+    depths, alt_counts = torch.tensor([10, 30, 30, 200, 5]), torch.tensor([2, 3, 12, 40, 4])
+    mafs = torch.tensor([0.5, 0.3, 0.0, 0.2, 0.0])
+    with torch.no_grad():
+        result = spectrum.undetected_per_variant_b(depths, alt_counts, mafs, min_alt_count).numpy()
+        cell_fractions, weights = spectrum.cf_k.numpy(), torch.exp(spectrum.log_weights_k).numpy()
+
+    grid = np.arange(0.001, 0.999, 0.01)
+    for depth, alt_count, maf, undetected in zip(depths.tolist(), alt_counts.tolist(), mafs.tolist(), result):
+        maf = min(maf, 0.49)
+        fractions_kx = cell_fractions[:, None] * (maf + (1 - 2 * maf) * grid[None, :])
+        responsibilities_k = weights * binom.pmf(alt_count, depth, fractions_kx).mean(axis=1)
+        responsibilities_k /= responsibilities_k.sum()
+        undetected_probs_k = binom.cdf(min_alt_count - 1, depth, fractions_kx).mean(axis=1)
+        detection_probs_k = np.maximum(1 - undetected_probs_k, MIN_DETECTION_PROBABILITY)
+        expected = np.sum(responsibilities_k * undetected_probs_k / detection_probs_k)
+        assert undetected == pytest.approx(expected, rel=1e-4, abs=1e-6)
 
 
 def test_artifact_spectra_concentrations_are_bounded():

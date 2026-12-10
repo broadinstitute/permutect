@@ -13,6 +13,10 @@ from permutect.architecture.spectra.spectrum import smeared_densities
 from permutect.utils.stats_utils import beta_binomial_log_lk
 from permutect.utils.stats_utils import uniform_binomial_log_lk
 
+# in estimating undetected somatic variants, the least probability that a cluster's variant is detected, which caps the
+# undetected variants that one detected variant stands for
+MIN_DETECTION_PROBABILITY = 0.05
+
 
 class SomaticSpectrum(Spectrum):
     """
@@ -64,7 +68,10 @@ class SomaticSpectrum(Spectrum):
     here alt counts, depths, and minor allele fractions are 1D (batch size, ) tensors
     """
 
-    def forward(self, depths_b, alt_counts_b, mafs_b):
+    def cluster_log_lks_bk(self, depths_b, alt_counts_b, mafs_b):
+        """
+        (batch size, K) log likelihoods log P(alt count | depth, cluster k) of the K clusters, without the background
+        """
         # give batch tensors dummy length-1 k index for broadcasting
         alt_counts_bk = alt_counts_b.view(-1, 1)
         depths_bk = depths_b.view(-1, 1)
@@ -75,7 +82,10 @@ class SomaticSpectrum(Spectrum):
         cf_bk = self.cf_k.view(1, -1)  # dummy length-1 b index for broadcasting
 
         x1_bk, x2_bk = mafs_bk * cf_bk, (1 - mafs_bk) * cf_bk
-        uniform_binomial_log_lks_bk = uniform_binomial_log_lk(n=depths_bk, k=alt_counts_bk, x1=x1_bk, x2=x2_bk)
+        return uniform_binomial_log_lk(n=depths_bk, k=alt_counts_bk, x1=x1_bk, x2=x2_bk)
+
+    def forward(self, depths_b, alt_counts_b, mafs_b):
+        uniform_binomial_log_lks_bk = self.cluster_log_lks_bk(depths_b, alt_counts_b, mafs_b)
 
         log_weights_bk = self.log_weights_k.view(1, -1)
 
@@ -89,6 +99,25 @@ class SomaticSpectrum(Spectrum):
             self.log_background_weight + background_log_lks_b,
         )
         return result_b
+
+    def undetected_per_variant_b(self, depths_b, alt_counts_b, mafs_b, min_alt_count: int):
+        """
+        For each somatic variant, the expected number of somatic variants like it that went undetected because they had
+        fewer than min_alt_count alt reads (a Horvitz-Thompson estimate).  The variant belongs to cluster k with
+        probability r_k, and a variant of cluster k with the same depth and minor allele fraction has at least
+        min_alt_count alt reads with probability pi_k, so it stands for (1 - pi_k) / pi_k undetected variants.  The
+        background is left out, and pi_k is floored at MIN_DETECTION_PROBABILITY so that no variant stands for more than
+        1 / MIN_DETECTION_PROBABILITY undetected ones.
+        """
+        responsibilities_bk = torch.softmax(
+            self.log_weights_k.view(1, -1) + self.cluster_log_lks_bk(depths_b, alt_counts_b, mafs_b), dim=-1
+        )
+        undetected_probs_bk = torch.zeros_like(responsibilities_bk)
+        for alt_count in range(min_alt_count):
+            alt_counts = torch.full_like(alt_counts_b, alt_count)
+            undetected_probs_bk += torch.exp(self.cluster_log_lks_bk(depths_b, alt_counts, mafs_b))
+        detection_probs_bk = torch.clamp(1 - undetected_probs_bk, min=MIN_DETECTION_PROBABILITY)
+        return torch.sum(responsibilities_bk * undetected_probs_bk / detection_probs_bk, dim=-1)
 
     def fit(self, num_epochs, depths_b, alt_counts_b, mafs_b, batch_size=64):
         self.fit_to_data(num_epochs, (depths_b, alt_counts_b, mafs_b), batch_size)

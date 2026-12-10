@@ -20,6 +20,7 @@ from permutect.architecture.spectra.posterior_model_spectra import PosteriorMode
 from permutect.data.batch import Batch
 from permutect.data.batch import BatchIndices
 from permutect.data.batches_on_device import batches_on_device
+from permutect.data.count_binning import MAX_LOGIT
 from permutect.data.count_binning import NUM_ALT_COUNT_BINS
 from permutect.data.count_binning import count_from_alt_bin_index
 from permutect.data.datum import Data
@@ -71,6 +72,17 @@ DEFAULT_MIN_GERMLINE_HET_LOGIT_SHIFT = 0.0
 # the median comes from a histogram of the hets' logits, which stays on the device
 LOGIT_HISTOGRAM_RANGE = (-30.0, 30.0)
 LOGIT_HISTOGRAM_BINS = 6000
+
+# The theoretical ROC curves count as false negatives the somatic variants that were never proposed because they had too
+# few alt reads, as the somatic spectrum's clusters estimate them (SomaticSpectrum.undetected_per_variant_b).  The fewest
+# alt reads a proposed variant has is taken to be this quantile of the alt counts of variants whose SOMATIC posterior is
+# above the second number...
+DETECTION_ALT_COUNT_QUANTILE = 0.02
+DETECTION_MIN_SOMATIC_POSTERIOR = 0.1
+# ...and the variants whose SOMATIC posterior is below this don't stand for undetected ones
+UNDETECTED_MIN_SOMATIC_POSTERIOR = 1e-3
+# the variants whose undetected variants are estimated at once
+UNDETECTED_CHUNK_SIZE = 10000
 
 
 def best_error_probability_threshold(error_probs, recall_weight: float = 1.0) -> float:
@@ -658,6 +670,32 @@ class PosteriorModel(torch.nn.Module):
         #                       row_labels=[""], column_labels=[var_type.name for var_type in Variation])
         # summary_writer.add_figure("normal artifact spectra", na_fig, epoch)
 
+    def expected_undetected_somatic_by_type(
+        self, somatic_probs_n: Tensor, var_types_n: Tensor, depths_n: Tensor, alt_counts_n: Tensor, mafs_n: Tensor
+    ) -> tuple[Tensor, int]:
+        """
+        The expected number of somatic variants of each type that are missing from the data because they had too few
+        alt reads to be proposed: the sum over variants of P(SOMATIC) times the undetected variants each stands for in
+        its somatic spectrum clusters.  The tensors have one element per variant, and the result has one per Variation,
+        along with the fewest alt reads taken to be needed for a variant to be proposed.
+        """
+        undetected_v = torch.zeros(len(Variation), dtype=somatic_probs_n.dtype, device=somatic_probs_n.device)
+        probable_alt_counts = torch.sort(alt_counts_n[somatic_probs_n > DETECTION_MIN_SOMATIC_POSTERIOR]).values
+        if len(probable_alt_counts) == 0:
+            return undetected_v, 0
+        min_alt_count = int(probable_alt_counts[int(DETECTION_ALT_COUNT_QUANTILE * (len(probable_alt_counts) - 1))])
+
+        counted = (somatic_probs_n > UNDETECTED_MIN_SOMATIC_POSTERIOR) & (depths_n > 0)
+        tensors = (somatic_probs_n, var_types_n, depths_n, alt_counts_n, mafs_n)
+        for somatic_probs_c, var_types_c, depths_c, alt_counts_c, mafs_c in zip(
+            *(torch.split(tensor[counted], UNDETECTED_CHUNK_SIZE) for tensor in tensors)
+        ):
+            undetected_c = self.spectra.somatic_spectrum.undetected_per_variant_b(
+                depths_c, alt_counts_c, mafs_c, min_alt_count
+            )
+            undetected_v.index_add_(0, var_types_c, somatic_probs_c * undetected_c)
+        return undetected_v, min_alt_count
+
     # map of Variant type to probability threshold that maximizes F1 score
     # loader is a Dataloader whose collate_fn is the PosteriorBatch constructor
     # in inference mode: each batch's error probabilities are kept until the end, and with gradients they would keep
@@ -673,6 +711,8 @@ class PosteriorModel(torch.nn.Module):
         self.train(False)
         # of each batch, on the device until the end; errors are artifacts and seq errors
         error_probs, var_types = [], []
+        # likewise, for estimating the somatic variants that were never proposed
+        depths, alt_counts, mafs = [], [], []
 
         # expected counts for the theoretical ROC curves, ie the ROC curves if the error probabilities were perfectly
         # calibrated: a variant with error probability p counts as 1 - p non-errors (VARIANT) and p errors (ARTIFACT)
@@ -687,6 +727,9 @@ class PosteriorModel(torch.nn.Module):
             error_probs.append(error_probs_b)
             # a copy: the column is a view of the batch's data, which would stay in memory until the end
             var_types.append(var_types_b.clone())
+            depths.append(batch.get(Data.ORIGINAL_DEPTH).clone())
+            alt_counts.append(batch.get(Data.ORIGINAL_ALT_COUNT).clone())
+            mafs.append(batch.get(Data.MAF).clone())
 
             indices = BatchIndices(
                 sources=torch.zeros_like(var_types_b),
@@ -701,6 +744,28 @@ class PosteriorModel(torch.nn.Module):
             indices.increment_tensor(
                 theoretical_metrics, values=error_probs_b, labels=artifact_labels_b, logits=error_logits_b
             )
+
+        if error_probs and not germline_mode:
+            undetected_v, min_alt_count = self.expected_undetected_somatic_by_type(
+                1 - torch.cat(error_probs), *(torch.cat(tensors) for tensors in (var_types, depths, alt_counts, mafs))
+            )
+            # non-errors that are called errors at every threshold, ie false negatives.  Most have alt counts in the
+            # first alt count bin.
+            var_types_v = torch.arange(len(Variation), device=self._device)
+            undetected_indices = BatchIndices(
+                sources=torch.zeros_like(var_types_v),
+                labels=torch.full_like(var_types_v, Label.VARIANT),
+                var_types=var_types_v,
+                ref_counts=torch.zeros_like(var_types_v),
+                alt_counts=torch.zeros_like(var_types_v),
+            )
+            undetected_indices.increment_tensor(
+                theoretical_metrics,
+                values=undetected_v,
+                logits=torch.full((len(Variation),), float(MAX_LOGIT), device=self._device),
+            )
+            counts = ", ".join(f"{var_type.name} {undetected_v[var_type].item():.0f}" for var_type in Variation)
+            print(f"Expected somatic variants not proposed for having fewer than {min_alt_count} alt reads: {counts}")
 
         # copied to the CPU once, rather than for every batch, which would make the CPU wait for the GPU each time
         error_probs_n = torch.cat(error_probs).cpu() if error_probs else torch.zeros(0)
