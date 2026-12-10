@@ -194,28 +194,41 @@ def set_data_field_column(int_array_ve: np.ndarray, float_array_ve: np.ndarray, 
         int_array_ve[:, index + offset] = column
 
 
-def gatk_variant_features(ref_sequence_string: str, ref_allele: str, alt_allele: str) -> tuple:
+def allele_encodings(ref_allele: str, alt_allele: str) -> tuple:
     """
-    What a Datum derives from its variant's alleles and reference context: the STR info that follows GATK's info, the
-    ref and alt haplotypes concatenated, the trimmed ref and alt alleles as base-5 integers, and the allele key, or 0,
-    matching nothing, for alleles that have none
+    What a Datum derives from its variant's alleles alone: the trimmed ref and alt alleles as base-5 integers, and the
+    allele key, or 0, matching nothing, for alleles that have none
     """
     # note: it is very important to trim here, as early as possible, because truncating to 13 or fewer bases
     # does not commute with trimming!!!  If we are not consistent about trimming first, dataset variants and
     # VCF variants might get inconsistent encodings!!!
     # in upper case, since any other letter is encoded as T.  N, which the reference has at gaps, stays T, as the models
     # were trained, but a symbol such as a spanning deletion's * is an error rather than a T.
-    ref_sequence_string, ref_allele, alt_allele = ref_sequence_string.upper(), ref_allele.upper(), alt_allele.upper()
+    ref_allele, alt_allele = ref_allele.upper(), alt_allele.upper()
     if not set(ref_allele + alt_allele) <= set("ACGTN"):
         raise ValueError(f"alleles {ref_allele}->{alt_allele} have a character other than A, C, G, T or N")
+    trimmed_ref, trimmed_alt = trim_alleles_on_right(ref_allele, alt_allele)
+    return bases_as_base5_int(trimmed_ref), bases_as_base5_int(trimmed_alt), allele_key(ref_allele, alt_allele) or 0
+
+
+def gatk_variant_features(ref_sequence_string: str, ref_allele: str, alt_allele: str) -> tuple:
+    """
+    What a Datum derives from its variant's alleles and reference context: the STR info that follows GATK's info, the
+    ref and alt haplotypes concatenated, and what allele_encodings gives.
+
+    This is the reference implementation of the haplotypes and STR info lines that propose_variants writes, in Rust, to
+    each record of a dataset (see permutect.data.plain_text_data), which preprocessing reads rather than computing them.
+    Tests hold both to it, record by record.
+    """
+    ref_sequence_string, ref_allele, alt_allele = ref_sequence_string.upper(), ref_allele.upper(), alt_allele.upper()
+    encodings = allele_encodings(ref_allele, alt_allele)
     trimmed_ref, trimmed_alt = trim_alleles_on_right(ref_allele, alt_allele)
     str_info = get_str_info_array(ref_sequence_string, trimmed_ref, trimmed_alt)
     ref_seq_array = make_1d_sequence_tensor(ref_sequence_string)
     ref_hap, alt_hap = get_ref_and_alt_sequences(ref_seq_array, trimmed_ref, trimmed_alt)
     assert len(ref_hap) == len(ref_seq_array) and len(alt_hap) == len(ref_seq_array)
-    key = allele_key(ref_allele, alt_allele)
     haplotypes = np.hstack((ref_hap, alt_hap))
-    return str_info, haplotypes, bases_as_base5_int(trimmed_ref), bases_as_base5_int(trimmed_alt), key or 0
+    return str_info, haplotypes, *encodings
 
 
 class Datum:

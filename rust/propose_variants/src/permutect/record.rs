@@ -1,11 +1,15 @@
 //! The records of Permutect's plain-text datasets.  Each record is one alt allele of a call: its label, its locus and
-//! alleles, its reference context, its variant features, the features of its downsampled tumor ref and alt reads, its
-//! counts before downsampling, and the log likelihoods of its tumor and normal alt reads arising from sequencing error:
+//! alleles, its reference context, its ref and alt haplotypes and STR info (see [`super::allele_context`]), its variant
+//! features, the features of its downsampled tumor ref and alt reads, its counts before downsampling, and the log
+//! likelihoods of its tumor and normal alt reads arising from sequencing error:
 //!
 //! ```text
 //! UNLABELED                          label
 //! 0:577548,C->G                      contig index:position,ref->alt
 //! GCTCTGGACCCAGCCTCAGTC              reference context
+//! GCTCTGGACCCAGCCTCAGTC GCTCTGGACCGAGCCTCAGTC
+//!                                    ref and alt haplotypes
+//! 0 0 1 1 0 0                        insertion length, deletion length, repeat unit length, units, repeats before, after
 //! 0.00 0.00 0.00 1.00 2.18           variant features
 //! 2 1 0 0                            ref and alt read counts, then zeros for the unused normal reads
 //! 6 60 29 0 1 18 83 360 341 ...      one line per ref read, then one per alt read
@@ -18,6 +22,7 @@
 
 use std::fmt;
 
+use super::allele_context::AlleleContext;
 use super::featurize::{CONTEXT_LENGTH, ReadVector};
 
 /// The label of a datum
@@ -68,6 +73,12 @@ impl fmt::Display for DatasetRecord {
             (String::from_utf8_lossy(&self.ref_allele), String::from_utf8_lossy(&self.alt_allele));
         writeln!(f, "{}:{},{ref_allele}->{alt_allele}", self.contig, self.position)?;
         writeln!(f, "{}", String::from_utf8_lossy(&self.reference_context))?;
+        let allele = AlleleContext::new(&self.reference_context, &self.ref_allele, &self.alt_allele);
+        let (ref_haplotype, alt_haplotype) =
+            (String::from_utf8_lossy(&allele.ref_haplotype), String::from_utf8_lossy(&allele.alt_haplotype));
+        writeln!(f, "{ref_haplotype} {alt_haplotype}")?;
+        let str_info: Vec<String> = allele.str_info.iter().map(usize::to_string).collect();
+        writeln!(f, "{}", str_info.join(" "))?;
         let features: Vec<String> = self.variant_features.iter().map(|x| format!("{x:.2}")).collect();
         writeln!(f, "{}", features.join(" "))?;
         writeln!(f, "{} {} 0 0", self.ref_reads.len(), self.alt_reads.len())?;
@@ -111,8 +122,8 @@ mod tests {
         };
         let line = |first: i32| (first..first + 25).map(|x| x.to_string()).collect::<Vec<_>>().join(" ");
         let expected = format!(
-            "VARIANT\n2:1234,CT->C\nACGTACGTACCTGTACGTACG\n0.40 0.00 2.00 1.00 1.23\n1 2 0 0\n{}\n{}\n{}\n30 2 25 0\n\
-             -19.369\n-0.047\n",
+            "VARIANT\n2:1234,CT->C\nACGTACGTACCTGTACGTACG\nACGTACGTACCTGTACGTACG ACGTACGTACC-GTACGTACG\n\
+             0 1 1 1 0 1\n0.40 0.00 2.00 1.00 1.23\n1 2 0 0\n{}\n{}\n{}\n30 2 25 0\n-19.369\n-0.047\n",
             line(0),
             line(1),
             line(-2)

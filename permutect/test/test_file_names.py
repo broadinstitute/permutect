@@ -6,9 +6,14 @@ integration_test_dir = os.path.abspath(os.path.join(test_dir, "..", "..", "integ
 
 # The first 8000 data of the training dataset that Permutect v0.13's Mutect2 (GATK a4c7cae86, the v0.13.1 image's) made
 # of HiSeq X NA12878 (O1D1, chr1 from its start) with the GIAB HG001 truth, and its preprocess_dataset output with
-# source 0
+# source 0.  The ref and alt haplotypes and STR info lines that propose_variants now writes were inserted in each record,
+# as gatk_variant_features gives them, which left the preprocessed data as they were.
 SMALL_PLAIN_TEXT_DATA = os.path.join(integration_test_dir, "hiseqx-NA12878-8000-data-plain-text.dataset")
 PREPROCESSED_DATA = os.path.join(integration_test_dir, "preprocessed-dataset.tar")
+
+# reference contexts and alleles, and the haplotypes and STR info that propose_variants writes of them, as
+# gatk_variant_features, the reference implementation, gives them, which the Rust and Python tests both check
+ALLELE_CONTEXTS = os.path.join(integration_test_dir, "allele-contexts.tsv")
 
 HG38_CONTIGS_TABLE = os.path.join(integration_test_dir, "hg38-contigs.table")
 HG38_CHR20_REFERENCE = os.path.join(integration_test_dir, "Homo_sapiens_assembly38_chr20.fasta")
@@ -17,8 +22,8 @@ HG38_CHR20_REFERENCE = os.path.join(integration_test_dir, "Homo_sapiens_assembly
 RELEASE_ARTIFACT_MODEL = os.path.join(integration_test_dir, "permutect-v0.12.2-artifact-model.pt")
 
 # chr20 of the Mutect2 outputs of SEQC2's WES_IL_T_1 and WES_IL_N_1 in the Permutect v0.13.1 release's evaluation: the
-# VCF, which FilterMutectCalls didn't filter, its index and stats, the test dataset, labeled by SEQC2's truth, and
-# Mutect2's pileup summaries at common variants
+# VCF, which FilterMutectCalls didn't filter, its index and stats, the test dataset, labeled by SEQC2's truth, with the
+# haplotypes and STR info lines inserted likewise, and Mutect2's pileup summaries at common variants
 SEQC2_WES_PLAIN_TEXT_DATA = os.path.join(integration_test_dir, "seqc2-wes-chr20-plain-text.dataset")
 SEQC2_WES_TUMOR_PILEUPS = os.path.join(integration_test_dir, "seqc2-wes-chr20-tumor.pileups.table")
 SEQC2_WES_NORMAL_PILEUPS = os.path.join(integration_test_dir, "seqc2-wes-chr20-normal.pileups.table")

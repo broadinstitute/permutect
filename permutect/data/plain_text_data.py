@@ -1,10 +1,13 @@
 """
-Functions for reading from plain text dataset files of the format
+Functions for reading the plain text dataset files that propose_variants writes, bgzipped if their names end in .gz, of
+the format
 
 UNLABELED                                       # label
-1:13118,A->G                                    # locus and mutation
+1:13118,A->G                                    # contig index:position,ref->alt
 GAGGAAAGTGAGGTTGCCTGC                           # reference context
-0.12 0.09 2.00 0.57 1.00 1.00 1.00 1.00 1.00    # variant-level info vector
+GAGGAAAGTGAGGTTGCCTGC GAGGAAAGTGGGGTTGCCTGC     # ref and alt haplotypes: the context with each allele in place
+0 0 1 1 1 2                                     # STR info: indel lengths, repeat unit length and units, repeats around
+0.12 0.09 2.00 0.57 1.00                        # variant-level info vector
 5 4 0 0                                         # ref count, alt count, matched normal ref count, matched normal alt count
 27 30 0 1 11 29 333 321 12 0 0                  # one ref read vector per line
 50 22 1 0 30 19 342 70 272 0 0
@@ -20,22 +23,22 @@ GAGGAAAGTGAGGTTGCCTGC                           # reference context
 -0.000                                          # matched normal sequencing error log likelihood
 VARIANT
 1:13302,C->T
-GTCCTGGACACGCTGTTGGCC
-0.00 0.00 0.00 1.00 1.00 2.00 1.00 1.00 1.00
-2 1 0 0
-24 29 0 0 11 21 338 11 327 0 0
-50 25 0 1 49 -8 355 303 52 0 0
-23 33 1 0 13 21 312 87 225 0 0
-69 4 0 0
--11.327
--0.000
+...
+
+The haplotypes, in which - is a gap, and the STR info (insertion length, deletion length, repeat unit length, repeat
+units, and repeats before and after the variant) are what permutect.data.datum.gatk_variant_features derives from the
+reference context and the alleles.  propose_variants computes them in Rust, which tests in both languages hold to that
+reference implementation, so that preprocessing needn't.
+
+A first pass over each file counts its data with alt reads and fits the transform of its fragment lengths to all their
+ref reads, and a second streams the file's data, NUM_RAW_DATA_TO_NORMALIZE_AT_ONCE at a time, to the processes that
+normalize them.  Numba kernels find the records and parse their integers.
 """
 
 from __future__ import annotations
 
 import collections
 import hashlib
-import io
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
@@ -45,6 +48,8 @@ from typing import List
 
 import numpy as np
 import torch
+from numba import njit
+from pysam.libcbgzf import BGZFile
 from tqdm import tqdm
 
 from permutect.data.count_binning import cap_alt_count
@@ -53,8 +58,8 @@ from permutect.data.datum import FLOAT_DTYPE
 from permutect.data.datum import INTEGER_DTYPE
 from permutect.data.datum import NUMBER_OF_BYTES_IN_PACKED_READ
 from permutect.data.datum import Data
+from permutect.data.datum import allele_encodings
 from permutect.data.datum import allele_key_halves
-from permutect.data.datum import gatk_variant_features
 from permutect.data.datum import get_data_field
 from permutect.data.datum import set_data_field_column
 from permutect.data.memory_mapped_data import MemoryMappedData
@@ -72,10 +77,56 @@ NUM_RAW_DATA_TO_NORMALIZE_AT_ONCE = 10000
 # the fragment length's column in a read's line, after the read group index
 FRAGMENT_LENGTH_COLUMN = 7
 
-# the file index parses its ref reads' fragment lengths this many lines at a time
-NUM_READ_LINES_TO_PARSE_AT_ONCE = 100_000
-
 DISTANCE_FROM_END_SATURATION = 20
+
+# a record's lines before its reads: its label, locus and alleles, reference context, haplotypes, STR info, info and
+# read counts.  After its reads come its original counts and its tumor's and normal's sequencing error log likelihoods.
+LINES_BEFORE_READS = 7
+LABEL_LINE, VARIANT_LINE, HAPLOTYPES_LINE, STR_INFO_LINE, INFO_LINE = 0, 1, 3, 4, 5
+LINES_AFTER_READS = 3
+NUM_STR_INFO = 6
+
+# The columns of a record's layout, as walk_records finds it: where each of its lines before its reads starts, its ref,
+# alt, normal ref and normal alt counts, where its ref reads start, where its alt reads start, and where they end, where
+# each of its lines after its reads starts, and where it ends, after its last newline.  Positions are indices of bytes in
+# the buffer walked.
+LAYOUT_REF_COUNT = LINES_BEFORE_READS
+LAYOUT_ALT_COUNT = LAYOUT_REF_COUNT + 1
+LAYOUT_READS_START = LAYOUT_REF_COUNT + 4
+LAYOUT_ALT_READS_START = LAYOUT_READS_START + 1
+LAYOUT_READS_END = LAYOUT_ALT_READS_START + 1
+LAYOUT_AFTER_READS = LAYOUT_READS_END + 1
+LAYOUT_END = LAYOUT_AFTER_READS + LINES_AFTER_READS
+LAYOUT_COLUMNS = LAYOUT_END + 1
+
+# the haplotypes line: the ref and alt haplotypes, as long as the reference context, separated by a space
+HAPLOTYPE_LENGTH = 21
+HAPLOTYPES_LINE_LENGTH = 2 * HAPLOTYPE_LENGTH + 1
+# the bytes of the haplotypes line that are the ref haplotype, then the alt haplotype
+HAPLOTYPE_BYTES = np.concatenate([np.arange(HAPLOTYPE_LENGTH), HAPLOTYPE_LENGTH + 1 + np.arange(HAPLOTYPE_LENGTH)])
+GAP = ord("-")
+
+
+def haplotype_codes() -> np.ndarray:
+    """
+    the code of each byte of a haplotype: A, C, G and T as 0, 1, 2 and 3, and the gap as 4, as get_ref_and_alt_sequences
+    encodes them.  Any other letter, such as N, is a T.
+    """
+    codes = np.full(256, 3, dtype=np.uint8)
+    for letters, code in (("Aa", 0), ("Cc", 1), ("Gg", 2), ("-", 4)):
+        codes[[ord(letter) for letter in letters]] = code
+    return codes
+
+
+HAPLOTYPE_CODES = haplotype_codes()
+
+# walk_records' outcomes
+WALKED, MALFORMED_HAPLOTYPES, MALFORMED_COUNTS, TRUNCATED = 0, 1, 2, 3
+NEWLINE, SPACE, MINUS = ord("\n"), ord(" "), ord("-")
+
+# the bytes that a dataset file is read in, whose records are then found
+PIECE_SIZE = 1 << 24
+GZIP_MAGIC = b"\x1f\x8b"
 
 
 def binarize_str_length_column(str_length_column):
@@ -89,88 +140,262 @@ def binarize_str_length_column(str_length_column):
     return result
 
 
-def next_nonblank_line(file):
+@njit(cache=True)
+def line_end(buf, start):
+    """the index of the newline ending the line of buf that starts at start, or len(buf) if the line doesn't end"""
+    end = start
+    while end < len(buf) and buf[end] != NEWLINE:
+        end += 1
+    return end
+
+
+@njit(cache=True)
+def is_blank(buf, start, end):
+    """whether buf[start:end] is whitespace"""
+    for n in range(start, end):
+        if buf[n] != SPACE and buf[n] != 9 and buf[n] != 13:  # nor a tab or a carriage return
+            return False
+    return True
+
+
+@njit(cache=True)
+def is_haplotypes_line(buf, start, end):
+    """whether buf[start:end] is two haplotypes, of letters and gaps, separated by a space"""
+    if end - start != HAPLOTYPES_LINE_LENGTH:
+        return False
+    for n in range(HAPLOTYPES_LINE_LENGTH):
+        byte = buf[start + n]
+        if n == HAPLOTYPE_LENGTH:
+            if byte != SPACE:
+                return False
+        elif not (byte == GAP or 65 <= byte <= 90 or 97 <= byte <= 122):
+            return False
+    return True
+
+
+@njit(cache=True)
+def walk_records(buf, final):
     """
-    the next line of a file that isn't blank, skipping eg blank lines between concatenated files, or an empty line (str
-    or bytes) at the end of the file
+    Find the whole records of a buffer of a dataset file's bytes, skipping blank lines between them.  Returns their
+    layouts (see LAYOUT_COLUMNS), the number of bytes they and the blank lines take, the outcome, and where the record
+    with an error, if any, starts.  A record cut off by the end of the buffer is left for the next buffer, but if the
+    buffer is the last, the file is TRUNCATED.
     """
-    line = file.readline()
-    while line and not line.strip():
-        line = file.readline()
-    return line
+    layouts = np.empty((max(16, len(buf) // 512), LAYOUT_COLUMNS), dtype=np.int64)
+    num_records, consumed = 0, 0
+    while True:
+        # skip whole blank lines
+        start = consumed
+        end = line_end(buf, start)
+        while end < len(buf) and is_blank(buf, start, end):
+            start = end + 1
+            end = line_end(buf, start)
+        if end == len(buf):  # nothing is left but a line without its newline, maybe empty
+            if is_blank(buf, start, end) and final:
+                return layouts[:num_records], len(buf), WALKED, -1
+            outcome = TRUNCATED if final else WALKED
+            return layouts[:num_records], start, outcome, start if final else -1
+
+        if num_records == len(layouts):
+            layouts = np.concatenate((layouts, np.empty_like(layouts)))
+        layout = layouts[num_records]
+        record_start, position, cut_off = start, start, False
+        for line in range(LINES_BEFORE_READS):
+            layout[line] = position
+            end = line_end(buf, position)
+            if end == len(buf):
+                cut_off = True
+                break
+            if line == HAPLOTYPES_LINE and not is_haplotypes_line(buf, position, end):
+                return layouts[:num_records], record_start, MALFORMED_HAPLOTYPES, record_start
+            position = end + 1
+        if cut_off:
+            outcome = TRUNCATED if final else WALKED
+            return layouts[:num_records], record_start, outcome, record_start if final else -1
+
+        # the counts line, which ends at position - 1: four counts separated by spaces
+        count_index, count, digits = 0, 0, 0
+        for n in range(layout[LINES_BEFORE_READS - 1], position):
+            byte = buf[n]
+            if 48 <= byte <= 57:
+                count, digits = 10 * count + byte - 48, digits + 1
+            elif byte == SPACE or byte == NEWLINE or byte == 13:
+                if digits > 0:
+                    if count_index == 4:
+                        count_index = 5  # too many counts
+                        break
+                    layout[LAYOUT_REF_COUNT + count_index] = count
+                    count_index, count, digits = count_index + 1, 0, 0
+            else:
+                count_index = 5  # not a count
+                break
+        if count_index != 4:
+            return layouts[:num_records], record_start, MALFORMED_COUNTS, record_start
+
+        # the ref and alt reads, the normal reads, and the lines after them
+        layout[LAYOUT_READS_START] = position
+        num_lines = layout[LAYOUT_REF_COUNT] + layout[LAYOUT_ALT_COUNT]
+        for line in range(num_lines + layout[LAYOUT_REF_COUNT + 2] + layout[LAYOUT_REF_COUNT + 3] + LINES_AFTER_READS):
+            if line == layout[LAYOUT_REF_COUNT]:
+                layout[LAYOUT_ALT_READS_START] = position
+            if line == num_lines:
+                layout[LAYOUT_READS_END] = position
+            after_reads = line - (num_lines + layout[LAYOUT_REF_COUNT + 2] + layout[LAYOUT_REF_COUNT + 3])
+            if after_reads >= 0:
+                layout[LAYOUT_AFTER_READS + after_reads] = position
+            end = line_end(buf, position)
+            if end == len(buf):
+                cut_off = True
+                break
+            position = end + 1
+        if cut_off:
+            outcome = TRUNCATED if final else WALKED
+            return layouts[:num_records], record_start, outcome, record_start if final else -1
+        layout[LAYOUT_END] = position
+        num_records, consumed = num_records + 1, position
+
+
+@njit(cache=True)
+def parse_integer_lines(buf, starts, ends, num_columns, max_value):
+    """
+    The integers of the lines in the ranges starts[n]:ends[n] of buf, each of whole lines, as an int64 array with a row
+    per line, clipped to [-max_value, max_value], and the index of the first malformed line, which doesn't have
+    num_columns integers separated by spaces, or -1 if there is none
+    """
+    num_rows = 0
+    for n in range(len(starts)):
+        for position in range(starts[n], ends[n]):
+            num_rows += buf[position] == NEWLINE
+    result = np.zeros((num_rows, num_columns), dtype=np.int64)
+    row = 0
+    for n in range(len(starts)):
+        column, value, negative, digits = 0, 0, False, 0
+        for position in range(starts[n], ends[n]):
+            byte = buf[position]
+            if 48 <= byte <= 57:
+                value, digits = min(10 * value + byte - 48, 10**15), digits + 1
+            elif byte == MINUS and digits == 0 and not negative:
+                negative = True
+            elif byte == SPACE or byte == NEWLINE or byte == 13:
+                if digits > 0:
+                    if column == num_columns:
+                        return result, row
+                    result[row, column] = min(max(-value if negative else value, -max_value), max_value)
+                    column += 1
+                elif negative:
+                    return result, row
+                value, negative, digits = 0, False, 0
+                if byte == NEWLINE:
+                    if column != num_columns:
+                        return result, row
+                    row, column = row + 1, 0
+            else:
+                return result, row
+    return result, -1
+
+
+def record_layouts(data: bytes, final: bool, name: str, offset: int = 0) -> tuple[np.ndarray, int]:
+    """
+    The layouts of the whole records of a buffer of a dataset file's bytes, which start offset bytes into the file's
+    text, and the number of bytes they and blank lines take.  Errors name the file.
+    """
+    layouts, consumed, outcome, error_start = walk_records(np.frombuffer(data, dtype=np.uint8), final)
+    if outcome == MALFORMED_HAPLOTYPES:
+        raise ValueError(
+            f"In {name}, the record at byte {offset + error_start} of the text lacks the ref and alt haplotypes after "
+            "its reference context.  Datasets that propose_variants made before it wrote them must be made again."
+        )
+    if outcome == MALFORMED_COUNTS:
+        raise ValueError(f"In {name}, the record at byte {offset + error_start} lacks its four read counts")
+    if outcome == TRUNCATED:
+        raise ValueError(f"{name} ends in the record that starts at byte {offset + error_start} of its text")
+    return layouts, consumed
+
+
+def integer_lines(buf: np.ndarray, starts, ends, num_columns: int, max_value: int, name: str) -> np.ndarray:
+    """parse_integer_lines, raising an error for a malformed line, which says what the lines are"""
+    result, malformed = parse_integer_lines(buf, np.asarray(starts), np.asarray(ends), num_columns, max_value)
+    if malformed >= 0:
+        raise ValueError(f"line {malformed} of the {name} isn't {num_columns} integers separated by spaces")
+    return result
+
+
+def open_dataset(dataset_file: str):
+    """a dataset file, open for reading its text in binary: through htslib if it's gzipped, whether bgzipped or not"""
+    with open(dataset_file, "rb") as file:
+        gzipped = file.read(len(GZIP_MAGIC)) == GZIP_MAGIC
+    return BGZFile(dataset_file, "rb") if gzipped else open(dataset_file, "rb")
+
+
+def dataset_pieces(dataset_file: str) -> Iterator[tuple[bytes, np.ndarray]]:
+    """
+    A dataset file's text in pieces of whole records and blank lines, each with the layouts of its records
+    """
+    with open_dataset(dataset_file) as file:
+        rest, offset = b"", 0
+        while True:
+            more = file.read(PIECE_SIZE)
+            data, final = rest + more, not more
+            if final and data and not data.endswith(b"\n"):
+                data += b"\n"  # a last line without its newline
+            layouts, consumed = record_layouts(data, final, dataset_file, offset)
+            if consumed > 0:
+                yield data[:consumed], layouts
+            rest, offset = data[consumed:], offset + consumed
+            if final:
+                return
+
+
+def num_read_columns(data: bytes, buf: np.ndarray, read_start: int) -> int:
+    """the number of numbers in the line of a read that starts at read_start, as every read has"""
+    return len(data[read_start : line_end(buf, read_start)].split())
 
 
 @dataclass(frozen=True)
-class PlainTextFileIndex:
+class PlainTextFileSummary:
     """
-    What preprocessing needs to know of a plain text dataset file before it normalizes any of its data: where each
-    datum with alt reads starts, and the transform of the file's fragment lengths, which is fit to those of all these
-    data's ref reads.  It comes from a pass over the file that parses only the ref reads' fragment lengths.
+    What preprocessing needs to know of a plain text dataset file before it normalizes any of its data: its number of
+    data with alt reads and of their ref and alt reads, before their counts are capped, and the transform of the file's
+    fragment lengths, which is fit to those of all these data's ref reads.  It comes from a pass over the file that
+    parses only the ref reads.
     """
 
     dataset_file: str
     source: int
-    data_offsets: np.ndarray  # the byte offset of each datum's label line
-    num_reads: int  # the ref and alt reads of these data, before their counts are capped
+    num_data: int
+    num_reads: int
     fragment_length_transform: ReadQuantileTransform | None  # None if the file has no data
 
     @classmethod
-    def of(cls, dataset_file: str, source: int) -> PlainTextFileIndex:
-        num_reads, data_offsets, ref_read_lines, fragment_lengths = 0, [], [], []
-        with open(dataset_file, "rb") as file:  # binary, so that tell() gives byte offsets
-            while label_line := next_nonblank_line(file):  # the label line is the first line of each datum
-                offset = file.tell() - len(label_line)
-                file.readline()  # skip the contig:position,ref->alt line
-                file.readline()  # skip the reference sequence line
-                file.readline()  # skip the info array line
+    def of(cls, dataset_file: str, source: int) -> PlainTextFileSummary:
+        num_data, num_reads, fragment_lengths = 0, 0, []
+        for data, layouts in dataset_pieces(dataset_file):
+            with_alts = layouts[layouts[:, LAYOUT_ALT_COUNT] > 0]  # data without alt reads are skipped
+            num_data += len(with_alts)
+            num_reads += int(np.sum(with_alts[:, LAYOUT_REF_COUNT]) + np.sum(with_alts[:, LAYOUT_ALT_COUNT]))
+            with_refs = with_alts[with_alts[:, LAYOUT_REF_COUNT] > 0]
+            if len(with_refs) > 0:
+                buf = np.frombuffer(data, dtype=np.uint8)
+                starts, ends = with_refs[:, LAYOUT_READS_START], with_refs[:, LAYOUT_ALT_READS_START]
+                num_columns = num_read_columns(data, buf, starts[0])
+                ref_reads = integer_lines(buf, starts, ends, num_columns, MAX_VALUE, f"ref reads of {dataset_file}")
+                fragment_lengths.append(ref_reads[:, FRAGMENT_LENGTH_COLUMN].astype(FLOAT_DTYPE))
 
-                # get the read tensor sizes
-                ref_tensor_size, alt_tensor_size, normal_ref_tensor_size, normal_alt_tensor_size = map(
-                    int, file.readline().split()
-                )
-
-                # keep the ref reads' lines and skip the other read tensors
-                datum_ref_read_lines = [file.readline() for _ in range(ref_tensor_size)]
-                for _ in range(alt_tensor_size + normal_ref_tensor_size + normal_alt_tensor_size):
-                    file.readline()
-
-                file.readline()  # skip the original depths line
-                file.readline()  # skip the seq error log likelihood line
-                file.readline()  # skip the normal seq error log likelihood line
-                if alt_tensor_size > 0:  # data with no alts is skipped
-                    data_offsets.append(offset)
-                    num_reads += ref_tensor_size + alt_tensor_size  # we don't use normal reads
-                    ref_read_lines += datum_ref_read_lines
-                    if len(ref_read_lines) >= NUM_READ_LINES_TO_PARSE_AT_ONCE:
-                        fragment_lengths.append(fragment_length_column(ref_read_lines))
-                        ref_read_lines = []
-
-        if ref_read_lines:
-            fragment_lengths.append(fragment_length_column(ref_read_lines))
-        if data_offsets and not fragment_lengths:
+        if num_data > 0 and not fragment_lengths:
             raise ValueError(f"{dataset_file} has no ref reads, to whose fragment lengths its reads' are normalized.")
         transform = ReadQuantileTransform(np.concatenate(fragment_lengths)) if fragment_lengths else None
-        return cls(dataset_file, source, np.array(data_offsets, dtype=np.int64), num_reads, transform)
-
-    def __len__(self) -> int:
-        return len(self.data_offsets)
-
-    def segment(self, start: int, end: int) -> PlainTextSegment:
-        """
-        the file's data start:end, counting only data with alt reads
-        """
-        return PlainTextSegment(self.dataset_file, self.source, int(self.data_offsets[start]), end - start)
+        return cls(dataset_file, source, num_data, num_reads, transform)
 
 
 @dataclass(frozen=True)
 class PlainTextSegment:
     """
-    num_data consecutive data with alt reads of a plain text dataset file, the first of which starts at a byte offset
+    the text of num_data consecutive data with alt reads of a plain text dataset file of a source, and of any data
+    without alt reads among them
     """
 
-    dataset_file: str
     source: int
-    start: int
+    data: bytes
     num_data: int
 
 
@@ -190,26 +415,39 @@ class PlainTextChunk:
         return normalize_raw_data(read_raw_stacked_data([self.segment], self.seed), self.fragment_length_transform)
 
 
-def plain_text_chunks(file_indices: list[PlainTextFileIndex], seed: int) -> list[PlainTextChunk]:
+def plain_text_chunks(file_summaries: list[PlainTextFileSummary], seed: int) -> Iterator[PlainTextChunk]:
     """
-    The chunks of the data of plain text dataset files, in order: the data of each file in turn,
-    NUM_RAW_DATA_TO_NORMALIZE_AT_ONCE at a time
+    The chunks of the data with alt reads of plain text dataset files, in order: the data of each file in turn,
+    NUM_RAW_DATA_TO_NORMALIZE_AT_ONCE at a time.  The files are read as the chunks are taken.
     """
-    return [
-        PlainTextChunk(
-            file_index.segment(start, min(start + NUM_RAW_DATA_TO_NORMALIZE_AT_ONCE, len(file_index))),
-            file_index.fragment_length_transform,
-            seed,
-        )
-        for file_index in file_indices
-        for start in range(0, len(file_index), NUM_RAW_DATA_TO_NORMALIZE_AT_ONCE)
-    ]
+    for summary in file_summaries:
+        source, transform = summary.source, summary.fragment_length_transform
+        texts, num_in_chunk, num_in_file = [], 0, 0
+        for data, layouts in dataset_pieces(summary.dataset_file):
+            with_alts = np.flatnonzero(layouts[:, LAYOUT_ALT_COUNT] > 0)
+            taken = 0
+            while taken < len(with_alts):
+                num_to_take = min(NUM_RAW_DATA_TO_NORMALIZE_AT_ONCE - num_in_chunk, len(with_alts) - taken)
+                first, last = with_alts[taken], with_alts[taken + num_to_take - 1]
+                texts.append(data[layouts[first, 0] : layouts[last, LAYOUT_END]])
+                taken, num_in_chunk = taken + num_to_take, num_in_chunk + num_to_take
+                if num_in_chunk == NUM_RAW_DATA_TO_NORMALIZE_AT_ONCE:
+                    yield PlainTextChunk(PlainTextSegment(source, b"".join(texts), num_in_chunk), transform, seed)
+                    texts, num_in_chunk, num_in_file = [], 0, num_in_file + num_in_chunk
+        if num_in_chunk > 0:
+            yield PlainTextChunk(PlainTextSegment(source, b"".join(texts), num_in_chunk), transform, seed)
+            num_in_file += num_in_chunk
+        if num_in_file != summary.num_data:
+            raise ValueError(
+                f"{summary.dataset_file} has {num_in_file} data with alt reads, not the {summary.num_data} it had when "
+                "it was summarized"
+            )
 
 
-def normalized_in_order(chunks: list[PlainTextChunk], num_processes: int) -> Iterator[StackedData]:
+def normalized_in_order(chunks: Iterable[PlainTextChunk], num_processes: int) -> Iterator[StackedData]:
     """
     The normalized data of the chunks, in order.  With several processes, at most twice as many chunks as processes are
-    pending at once, which bounds the memory held by normalized chunks that await their turn.
+    pending at once, which bounds the memory held by chunks that await normalization or their turn.
     """
     if num_processes == 1:
         yield from (chunk.normalize() for chunk in chunks)
@@ -238,37 +476,33 @@ def downsampling_generator(seed: int, variant_line: str) -> torch.Generator:
 def read_raw_stacked_data(segments: Iterable[PlainTextSegment], seed: int) -> StackedData:
     """
     The data with alt reads of segments of plain text dataset files, in order.  Rather than making a Datum of each
-    datum, it collects the lines of all the data and converts their numbers at once.  A datum with more ref or alt reads
+    datum, it finds the lines of all the data and converts their numbers at once.  A datum with more ref or alt reads
     than the caps on ref and alt counts keeps a random choice of its ref reads and of its alt reads, drawn from its
     downsampling_generator with the seed.
     """
-    records, read_lines = [], []
-    for segment in segments:
-        with open(segment.dataset_file, "rb") as binary_file:
-            binary_file.seek(segment.start)
-            file = io.TextIOWrapper(binary_file)
-            num_from_segment = 0
-            while num_from_segment < segment.num_data and (label := next_nonblank_line(file).strip()):
-                variant_line, ref_sequence, info_line = file.readline(), file.readline().strip(), file.readline()
-                ref_count, alt_count, normal_ref_count, normal_alt_count = map(int, file.readline().split())
-                datum_read_lines = [file.readline() for _ in range(ref_count + alt_count)]
-                for _ in range(normal_ref_count + normal_alt_count):  # the normal reads aren't used, only their counts
-                    file.readline()
-                # the original counts, the sequencing error log likelihood, and the normal's
-                last_lines = file.readline(), file.readline(), file.readline()
-                if alt_count > 0:  # data without alt reads are skipped
-                    datum_lines = (variant_line, ref_sequence, info_line, *last_lines)
-                    records.append((label, segment.source, ref_count, alt_count, *datum_lines))
-                    read_lines += datum_read_lines
-                    num_from_segment += 1
+    segments = list(segments)
+    data = b"".join(segment.data for segment in segments)
+    buf = np.frombuffer(data, dtype=np.uint8)
+    layouts, _ = record_layouts(data, final=True, name="chunk of a dataset")
+    with_alts = layouts[:, LAYOUT_ALT_COUNT] > 0  # data without alt reads are skipped
+    layouts = layouts[with_alts]
+    if len(layouts) != sum(segment.num_data for segment in segments):
+        raise ValueError(f"segments of {sum(segment.num_data for segment in segments)} data have {len(layouts)}")
+    num_data = len(layouts)
+    sources = np.repeat([segment.source for segment in segments], [segment.num_data for segment in segments])
 
-    labels, sources, ref_counts, alt_counts, variant_lines, ref_sequences, info_lines, *last_lines = zip(*records)
-    original_counts_lines, seq_error_lines, normal_seq_error_lines = last_lines
-    variants = [variant_columns(line, ref_sequence) for line, ref_sequence in zip(variant_lines, ref_sequences)]
-    contigs, positions, variant_types, str_info, haplotypes, ref_base5s, alt_base5s, allele_keys = zip(*variants)
+    def lines(line_column: int, end_column: int) -> list[str]:
+        """each datum's line that starts at one column of its layout and ends before another"""
+        return [data[start : end - 1].decode() for start, end in zip(layouts[:, line_column], layouts[:, end_column])]
+
+    labels = [label.strip() for label in lines(LABEL_LINE, LABEL_LINE + 1)]
+    variant_lines = lines(VARIANT_LINE, VARIANT_LINE + 1)
+    variants = [variant_columns(line) for line in variant_lines]
+    contigs, positions, variant_types, ref_base5s, alt_base5s, allele_keys = zip(*variants)
 
     # each datum's reads, or, for those with more ref or alt reads than the caps, a random choice of its ref reads and
     # of its alt reads.  The rows of the reads of data in between, which are all kept, are kept in runs.
+    ref_counts, alt_counts = layouts[:, LAYOUT_REF_COUNT].tolist(), layouts[:, LAYOUT_ALT_COUNT].tolist()
     kept_ref_counts, kept_alt_counts = [cap_ref_count(n) for n in ref_counts], [cap_alt_count(n) for n in alt_counts]
     kept_rows, read_start, all_kept_from = [], 0, 0
     for variant_line, ref_count, alt_count, kept_ref_count, kept_alt_count in zip(
@@ -282,12 +516,19 @@ def read_raw_stacked_data(segments: Iterable[PlainTextSegment], seed: int) -> St
             all_kept_from = read_start + ref_count + alt_count
         read_start += ref_count + alt_count
     kept_rows.append(np.arange(all_kept_from, read_start))
+    # every read has as many numbers as the first
+    num_columns = num_read_columns(data, buf, layouts[0, LAYOUT_READS_START])
+    reads = integer_lines(
+        buf, layouts[:, LAYOUT_READS_START], layouts[:, LAYOUT_READS_END], num_columns, MAX_VALUE, "reads"
+    )
     # the first column, the read group index, isn't used
-    reads_re = lines_to_array(read_lines)[np.concatenate(kept_rows), 1:]
+    reads_re = reads[np.concatenate(kept_rows), 1:].astype(FLOAT_DTYPE)
 
     # the STR info follows GATK's info
-    info_ve = np.hstack((lines_to_array(info_lines), np.vstack(str_info)))
-    num_data, haplotypes_vh = len(records), np.vstack(haplotypes)
+    str_ends = layouts[:, STR_INFO_LINE + 1]
+    str_info_ve = integer_lines(buf, layouts[:, STR_INFO_LINE], str_ends, NUM_STR_INFO, 2**62, "STR info")
+    info_ve = np.hstack((lines_to_array(lines(INFO_LINE, INFO_LINE + 1)), str_info_ve))
+    haplotypes_vh = HAPLOTYPE_CODES[buf[layouts[:, HAPLOTYPES_LINE, None] + HAPLOTYPE_BYTES]]
     int_array_ve = np.zeros((num_data, Data.NUM_SCALAR_INT_ELEMENTS + haplotypes_vh.shape[1]), dtype=INTEGER_DTYPE)
     int_array_ve[:, Data.HAPLOTYPES_START_IDX :] = haplotypes_vh
     # the float fields that GATK doesn't give, such as the allele frequencies and the read orientation counts, are NaN
@@ -295,9 +536,12 @@ def read_raw_stacked_data(segments: Iterable[PlainTextSegment], seed: int) -> St
     float_array_ve = np.full((num_data, Data.NUM_SCALAR_FLOAT_ELEMENTS + info_ve.shape[1]), np.nan, dtype=FLOAT_DTYPE)
     float_array_ve[:, Data.INFO_START_IDX :] = info_ve
 
-    original_depths, original_alt_counts, original_normal_depths, original_normal_alt_counts = np.array(
-        [line.split() for line in original_counts_lines], dtype=np.int64
+    original_counts_starts = layouts[:, LAYOUT_AFTER_READS]
+    original_depths, original_alt_counts, original_normal_depths, original_normal_alt_counts = integer_lines(
+        buf, original_counts_starts, layouts[:, LAYOUT_AFTER_READS + 1], 4, 2**62, "original counts"
     ).T
+    seq_error_lines = lines(LAYOUT_AFTER_READS + 1, LAYOUT_AFTER_READS + 2)
+    normal_seq_error_lines = lines(LAYOUT_AFTER_READS + 2, LAYOUT_END)
     allele_keys_high, allele_keys_low = allele_key_halves(np.array(allele_keys, dtype=np.int64))
     fields = {
         Data.REF_COUNT: kept_ref_counts,
@@ -325,16 +569,15 @@ def read_raw_stacked_data(segments: Iterable[PlainTextSegment], seed: int) -> St
     return StackedData(int_array_ve, float_array_ve, reads_re, read_offsets)
 
 
-def variant_columns(variant_line: str, ref_sequence: str) -> tuple:
+def variant_columns(variant_line: str) -> tuple:
     """
     A datum's contig index, position and variant type, from its contig:position,ref->alt line, and what
-    gatk_variant_features derives from its alleles and reference context
+    allele_encodings derives from its alleles
     """
     locus, mutation = variant_line.strip().split(",")
     contig, position = map(int, locus.split(":"))  # contig is an integer *index* from a sequence dictionary
     ref_allele, alt_allele = mutation.strip().split("->")
-    features = gatk_variant_features(ref_sequence, ref_allele, alt_allele)
-    return contig, position, Variation.get_type(ref_allele, alt_allele), *features
+    return contig, position, Variation.get_type(ref_allele, alt_allele), *allele_encodings(ref_allele, alt_allele)
 
 
 # ReadQuantileTransform's bounds: values within this of the extreme quantiles, or beyond, have quantile 0 or 1, and the
@@ -401,24 +644,27 @@ def make_normalized_mmap_data(
     dataset_files, sources: List[int] = None, num_processes: int = 1, seed: int = 0
 ) -> MemoryMappedData:
     """
-    The data with alt reads of unnormalized plain text dataset files from Mutect2, normalized into memory-mapped arrays,
-    which save_to_tarfile saves.  In addition to quantile-normalizing the reads' fragment lengths, by a transform of
-    each file's, it replaces the info with new features.  A datum's normalized data depend only on it, its file's
-    transform and the seed, so a change to some data, or to the other files, leaves the rest as they were but for any
-    change to the transform, which is fit to all of a file's ref reads and so hardly moves.
+    The data with alt reads of unnormalized plain text dataset files from propose_variants, normalized into
+    memory-mapped arrays, which save_to_tarfile saves.  In addition to quantile-normalizing the reads' fragment lengths,
+    by a transform of each file's, it replaces the info with new features.  A datum's normalized data depend only on it,
+    its file's transform and the seed, so a change to some data, or to the other files, leaves the rest as they were but
+    for any change to the transform, which is fit to all of a file's ref reads and so hardly moves.
 
-    :param dataset_files: the plain text files, whose data are taken in order
+    :param dataset_files: the plain text files, bgzipped or not, whose data are taken in order
     :param sources if None, source is set to 0; if singleton list, all files are given that source; otherwise one source per file
     :param num_processes: the number of processes that read and normalize chunks of the data at once
     :param seed: with each datum's variant, the seed of the random choice of reads of a datum with more than the caps
     """
     # no sources gives every file source 0, a single source is every file's, and otherwise file n has source n
     file_sources = [0 if sources is None else sources[0 if len(sources) == 1 else n] for n in range(len(dataset_files))]
-    file_indices = [PlainTextFileIndex.of(file, source) for file, source in zip(dataset_files, file_sources)]
-    chunks = plain_text_chunks(file_indices, seed)
-    normalized_chunks = tqdm(normalized_in_order(chunks, num_processes), total=len(chunks), mininterval=60)
+    # a first pass over each file summarizes it, and a second reads its chunks as they are normalized
+    file_summaries = [PlainTextFileSummary.of(file, source) for file, source in zip(dataset_files, file_sources)]
+    num_chunks = sum(-(-summary.num_data // NUM_RAW_DATA_TO_NORMALIZE_AT_ONCE) for summary in file_summaries)
+    chunks = plain_text_chunks(file_summaries, seed)
+    normalized_chunks = tqdm(normalized_in_order(chunks, num_processes), total=num_chunks, mininterval=60)
 
-    num_data, num_reads = sum(len(index) for index in file_indices), sum(index.num_reads for index in file_indices)
+    num_data = sum(summary.num_data for summary in file_summaries)
+    num_reads = sum(summary.num_reads for summary in file_summaries)
     return MemoryMappedData.from_chunks(normalized_chunks, estimated_num_data=num_data, estimated_num_reads=num_reads)
 
 
@@ -623,13 +869,6 @@ def lines_to_array(lines: list[str]) -> np.ndarray:
     parses each number as Python's float does, but several times faster.
     """
     return clipped(np.loadtxt(lines, dtype=np.float64, ndmin=2, comments=None))
-
-
-def fragment_length_column(read_lines: list) -> np.ndarray:
-    """
-    The fragment lengths of reads, from their lines (str or bytes), as lines_to_array gives them
-    """
-    return clipped(np.loadtxt(read_lines, dtype=np.float64, usecols=FRAGMENT_LENGTH_COLUMN, ndmin=1, comments=None))
 
 
 def read_float(line: str):

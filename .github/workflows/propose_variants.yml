@@ -10,12 +10,17 @@ on:
       - "pixi.toml"
       - "pixi.lock"
       - ".github/workflows/propose_variants.yml"
+      # the files whose haplotypes and STR info the Rust tests check
+      - "integration-tests/allele-contexts.tsv"
+      - "integration-tests/*-plain-text.dataset"
   pull_request:
     paths:
       - "rust/**"
       - "pixi.toml"
       - "pixi.lock"
       - ".github/workflows/propose_variants.yml"
+      - "integration-tests/allele-contexts.tsv"
+      - "integration-tests/*-plain-text.dataset"
 
 permissions:
   contents: read
