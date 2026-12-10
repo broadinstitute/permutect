@@ -16,6 +16,12 @@ const INFO_LINES: &[(&str, &str, &str, &str)] = &[
     ("ECNTH", "A", "Integer", "Number of somatic events in best supporting haplotype for each alt allele"),
     ("NALOD", "A", "Float", "Log 10 odds of artifact in normal with same allele fraction as tumor"),
     ("NLOD", "A", "Float", "Normal log 10 likelihood ratio of diploid het or hom alt genotypes"),
+    (
+        "OTHERAF",
+        "A",
+        "Float",
+        "For each alt allele that inserts or deletes bases and is missing from the germline resource, the largest population allele frequency of another resource indel allele at its locus",
+    ),
     ("PON", "0", "Flag", "site found in panel of normals"),
     ("POPAF", "A", "Float", "negative log 10 population allele frequencies of alt alleles"),
     ("RPA", "R", "Integer", "Number of times tandem repeat unit is repeated, for each allele (including reference)"),

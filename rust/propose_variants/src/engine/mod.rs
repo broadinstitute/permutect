@@ -15,6 +15,7 @@ use crate::assembly::assemble_reads;
 use crate::assembly::trimmer::AssemblyRegionTrimmer;
 use crate::features::VariantSource;
 use crate::genome::{Contigs, Interval};
+use crate::genotyping::population_af::annotate_other_allele_frequencies;
 use crate::genotyping::{RegionResources, SomaticGenotyper};
 use crate::given_alleles::GivenAlleles;
 use crate::likelihoods::engine::ReadLikelihoodEngine;
@@ -223,6 +224,7 @@ impl<'a> RegionCaller<'a> {
         let (reference, reference_window) = (untrimmed.padded_span_reference(), untrimmed.region().padded_span);
         for genotyped in &mut region_calls.calls {
             annotate(genotyped, reference, reference_window);
+            annotate_other_allele_frequencies(&mut genotyped.call, reference, reference_window, &resources.germline);
         }
         let dataset_records = self
             .featurizer

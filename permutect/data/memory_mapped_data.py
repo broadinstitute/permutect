@@ -53,6 +53,7 @@ NPY_WRITE_BLOCK_BYTES = 2**24
 # the values from each record of a VCF that annotate its data, in the order of the fields of the table of them
 VCF_ANNOTATION_FIELDS = [
     ("log_allele_frequency", np.float64),
+    ("other_allele_frequency", np.float64),
     ("repeat_unit_length", np.float64),
     ("repeat_length", np.float64),
     ("repeat_count_change", np.float64),
@@ -395,6 +396,8 @@ class MemoryMappedData:
                     alleles,
                     0,  # the sequence, which the table sets
                     log_allele_frequency,
+                    # VCFs from Mutect2, or from propose_variants before OTHERAF, have none
+                    get_first_numeric_element(v, "OTHERAF", 0.0),
                     repeat_unit_length,
                     repeat_length,
                     str_repeat_count_change(v),
@@ -457,6 +460,7 @@ class MemoryMappedData:
                 new_datum.set(Data.MAF, maf)
                 new_datum.set(Data.NORMAL_MAF, normal_maf)
                 for data_field, field in (
+                    (Data.OTHER_ALLELE_FREQUENCY, "other_allele_frequency"),
                     (Data.REPEAT_UNIT_LENGTH, "repeat_unit_length"),
                     (Data.REPEAT_LENGTH, "repeat_length"),
                     (Data.REPEAT_COUNT_CHANGE, "repeat_count_change"),

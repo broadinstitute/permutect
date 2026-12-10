@@ -33,6 +33,13 @@ OVERALL_RATE_PRIOR_BETA = 1e6
 # so a germline STR allele is often missing from the population resource, or rarer there than in the sample's ancestry.
 # In SEQC2 tumor-only calls, the germline model's lower prior had let slippage, or nothing, explain germline STR indels.
 LOG_MIN_STR_INDEL_ALLELE_FREQUENCY = math.log(1e-3)
+# likewise the lowest population allele frequency in its germline prior of an indel that the resource lacks at a locus
+# where it has another indel allele at least MIN_COMMON_OTHER_ALLELE_FREQUENCY (Data.OTHER_ALLELE_FREQUENCY).  A locus
+# with common variation is mutable, or tolerates variation, or both, and the resource misses many of its rarer alleles:
+# most SEQC2 and HG008 tumor-only germline indel false positives in LOH were such alleles.  The datum stores the other
+# allele frequency as float16, where 0.01 rounds down, so the threshold is rounded the same way.
+LOG_MIN_UNLISTED_INDEL_ALLELE_FREQUENCY = math.log(1e-3)
+MIN_COMMON_OTHER_ALLELE_FREQUENCY = float(np.float16(0.01))
 # The somatic, artifact and normal artifact priors are learned separately for the variants more frequent than this in the
 # population and for the rest.  Artifacts, eg of mapping, are concentrated at common germline sites, so that a prior
 # learned from both strata would be too high for an artifact at a rare site, where somatic variants are.
@@ -210,7 +217,8 @@ class PosteriorModelPriors(nn.Module):
     no_germline mode, where the germline prior is set to IMPOSSIBLE_LOG_PROB to effectively turn off germline calls) and
     are replaced in log_priors_bc by the per-variant log probability that the sample or the contaminant, respectively,
     is not hom ref.  The sample's STR indels have a population allele frequency of at least
-    LOG_MIN_STR_INDEL_ALLELE_FREQUENCY in that probability.
+    LOG_MIN_STR_INDEL_ALLELE_FREQUENCY in that probability, and its indels that the resource lacks at loci where it has
+    another common indel allele at least LOG_MIN_UNLISTED_INDEL_ALLELE_FREQUENCY.
     The sequencing error log prior is also set to zero because sequencing error essentially *always* happens!  More
     precisely, the sequencing error *generative process* of the sequencer having some stochastic process of misread
     bases is always occurring.  Usually this process does not cause error.  The question is not whether sequencing error
@@ -317,12 +325,18 @@ class PosteriorModelPriors(nn.Module):
         # seq error and germline initialized to 0 or IMPOSSIBLE_LOG_PROB as discussed above
         log_priors_bc = self.log_priors_vc[variant_types_b.long(), :]
         log_priors_bc[:, Call.SEQ_ERROR] = 0
-        # the sample's germline STR indels, unlike the contaminant's, have a minimum allele frequency
+        # the sample's germline STR indels and unlisted indels at common indel loci, unlike the contaminant's, have
+        # minimum allele frequencies
         strs = str_annotations(batch)
         log_germline_afs_b = torch.where(
             str_indels_b(strs),
             torch.clamp(log_allele_frequencies_b, min=LOG_MIN_STR_INDEL_ALLELE_FREQUENCY),
             log_allele_frequencies_b,
+        )
+        log_germline_afs_b = torch.where(
+            batch.get(Data.OTHER_ALLELE_FREQUENCY) >= MIN_COMMON_OTHER_ALLELE_FREQUENCY,
+            torch.clamp(log_germline_afs_b, min=LOG_MIN_UNLISTED_INDEL_ALLELE_FREQUENCY),
+            log_germline_afs_b,
         )
         log_priors_bc[:, Call.GERMLINE] = (
             constants.IMPOSSIBLE_LOG_PROB if self.no_germline_mode else log_carrier_probabilities(log_germline_afs_b)
