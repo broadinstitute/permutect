@@ -296,10 +296,11 @@ def test_plain_text_data_are_normalized_by_a_process_per_cpu(wdl_path, task_name
 
 
 def test_permutect_filtering_gives_filter_variants_its_models():
-    # the germline, read orientation and slippage models, optional inputs named like the filter_variants arguments they
-    # become
+    # the germline, read orientation and slippage models and the replication timing track, optional inputs named like
+    # the filter_variants arguments they become
     models = {constants.GERMLINE_MODEL_NAME: "germline.pt", constants.READ_ORIENTATION_MODEL_NAME: "orientation.pt"}
     models[constants.SLIPPAGE_MODEL_NAME] = "slippage.pt"
+    models[constants.REPLICATION_TIMING_NAME] = "replication_timing.bedgraph.gz"
     # and propose_variants' stats, to which filter_variants fits the overdispersion of sequencing errors
     models[constants.PROPOSAL_STATS_NAME] = "proposal.stats"
     command = fill_placeholders(task_command(PERMUTECT_WDL, "PermutectFiltering"), defaultdict(lambda: None, models))
@@ -645,6 +646,7 @@ def test_permutect_filtering_stops_when_a_tool_fails(tmp_path, failing_tool, exp
         "germline_model": None,
         "read_orientation_model": None,
         "slippage_model": None,
+        "replication_timing": None,
         "permutect_filtering_extra_args": None,
         "truth_vcf": [],
         "intervals": [],

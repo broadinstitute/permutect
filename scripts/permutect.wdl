@@ -104,6 +104,10 @@ workflow Permutect {
         # filter_variants' likelihoods of polymerase slippage.  Its easy STR regions, if any, must be of ref_fasta's
         # reference.  Without it, slippage is FilterMutectCalls'.
         File? slippage_model
+        # filter_variants' replication timing track of ref_fasta's reference, a bedGraph of the lateness of 10-kb bins,
+        # with which the somatic prior of SNVs rises with lateness as much as the sample's SNVs say.  Without it, the
+        # somatic prior doesn't depend on position.
+        File? replication_timing
         # apply pre_permutect_filtering's hairpin filter.  pre_permutect_filtering runs regardless, for its multiallelic
         # indel filter.
         Boolean filter_pcr_errors = false
@@ -191,6 +195,7 @@ workflow Permutect {
     File? artifact_model_hack = if select_first([artifact_model, ""]) == "" then NONE else artifact_model
     File? dragstr_model_hack = if select_first([dragstr_model, ""]) == "" then NONE else dragstr_model
     File? slippage_model_hack = if select_first([slippage_model, ""]) == "" then NONE else slippage_model
+    File? replication_timing_hack = if select_first([replication_timing, ""]) == "" then NONE else replication_timing
 
     # Each VCF with its index: [] without the VCF, the array as given if it has the index, and otherwise the VCF and its
     # index's path, the VCF's path plus .tbi if it's bgzipped or .idx if not.  Keep the VCFs' indices into nonblank above
@@ -374,6 +379,7 @@ workflow Permutect {
                 germline_model = SegmentPileups.germline_model,
                 read_orientation_model = LearnReadOrientationModel.read_orientation_model,
                 slippage_model = slippage_model_hack,
+                replication_timing = replication_timing_hack,
                 proposal_stats = select_first([MergeProposals.merged_stats, ExtractProposals.proposal_stats]),
                 batch_size = batch_size,
                 num_workers = num_workers,
@@ -463,6 +469,7 @@ task PermutectFiltering {
         File? germline_model
         File? read_orientation_model
         File? slippage_model
+        File? replication_timing
         File proposal_stats
         Int? num_spectrum_iterations
         Float? spectrum_learning_rate
@@ -533,6 +540,7 @@ task PermutectFiltering {
             ~{" --read_orientation_model " + read_orientation_model} \
             ~{" --slippage_model " + slippage_model} \
             --proposal_stats ~{proposal_stats} \
+            ~{" --replication_timing " + replication_timing} \
             --genomic_span $genomic_span ~{permutect_filtering_extra_args}
 
         tar cvf tensorboard.tar tensorboard/
