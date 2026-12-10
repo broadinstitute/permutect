@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail, ensure};
-use rust_htslib::bam::{self, Read as _, record::Aux};
+use rust_htslib::bam::{self, Read as _};
 use rust_htslib::htslib;
 
 use super::location::{is_url, open_indexed_reads, retrying};
@@ -390,11 +390,12 @@ impl FileCursor<'_> {
         if !passes_record_filters(record, self.contigs) {
             return Ok(None);
         }
-        let Some(read_group) = record_read_group(record).and_then(|id| self.file.read_groups.get(id)) else {
+        let tags = RecordTags::of(record);
+        let Some(read_group) = tags.read_group.and_then(|id| self.file.read_groups.get(id.as_bytes())) else {
             return Ok(None); // reads must have a read group
         };
         let cigar = Cigar::from_bam(record.raw_cigar())?;
-        if !passes_alignment_filters(record, &cigar) {
+        if !passes_alignment_filters(record, &cigar, &tags) {
             return Ok(None);
         }
         Ok(Some(Read {
@@ -402,9 +403,9 @@ impl FileCursor<'_> {
             contig: record.tid() as usize,
             start: record.pos() + 1,
             cigar,
-            bases: record.seq().as_bytes(),
+            bases: decode_bases(&record.seq()),
             quals: record.qual().to_vec(),
-            indel_quals: indel_quals(record),
+            indel_quals: tags.indel_quals(),
             flags: record.flags(),
             mapping_quality: record.mapq(),
             mate_contig: (record.mtid() >= 0).then_some(record.mtid() as usize),
@@ -460,40 +461,141 @@ fn passes_record_filters(record: &bam::Record, contigs: &Contigs) -> bool {
 /// The rest of Mutect2's standard read filters, besides [`passes_record_filters`] and requiring a read group: as many
 /// bases as the CIGAR has; a good CIGAR spanning some reference bases, without skips; and no original alignment to a
 /// different contig from the mate's.
-fn passes_alignment_filters(record: &bam::Record, cigar: &Cigar) -> bool {
+fn passes_alignment_filters(record: &bam::Record, cigar: &Cigar, tags: &RecordTags) -> bool {
     if cigar.read_length() != record.seq_len() {
         return false;
     }
     if cigar.reference_length() == 0 || cigar.contains(CigarOp::N) || !cigar.is_good() {
         return false;
     }
-    original_alignment_is_not_chimeric(record)
+    original_alignment_is_not_chimeric(tags)
 }
 
 /// If a read has an original alignment (OA) and the contig of its mate's original alignment (XM), they must agree
-fn original_alignment_is_not_chimeric(record: &bam::Record) -> bool {
-    match (record.aux(b"OA"), record.aux(b"XM")) {
-        (Ok(Aux::String(original_alignment)), Ok(Aux::String(mate_contig))) => {
-            original_alignment.split(',').next() == Some(mate_contig)
-        }
+fn original_alignment_is_not_chimeric(tags: &RecordTags) -> bool {
+    match (tags.original_alignment, tags.mate_contig) {
+        (Some(original_alignment), Some(mate_contig)) => original_alignment.split(',').next() == Some(mate_contig),
         _ => true,
     }
 }
 
-fn record_read_group(record: &bam::Record) -> Option<&[u8]> {
-    match record.aux(b"RG") {
-        Ok(Aux::String(id)) => Some(id.as_bytes()),
-        _ => None,
+/// Each pair of bases of a BAM record's sequence, by the byte that encodes them, 4 bits each, the first in the high bits
+static BASE_PAIRS: [[u8; 2]; 256] = {
+    const BASES: &[u8; 16] = b"=ACMGRSVTWYHKDBN";
+    let mut pairs = [[0; 2]; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        pairs[byte] = [BASES[byte >> 4], BASES[byte & 15]];
+        byte += 1;
+    }
+    pairs
+};
+
+/// The bases of a record's sequence, decoded two at a time, as `Seq::as_bytes` decodes them one at a time
+fn decode_bases(seq: &bam::record::Seq) -> Vec<u8> {
+    let length = seq.len();
+    let encoded = &seq.encoded[..length.div_ceil(2)];
+    let mut bases = vec![0; 2 * encoded.len()];
+    for (pair, &byte) in bases.as_chunks_mut::<2>().0.iter_mut().zip(encoded) {
+        *pair = BASE_PAIRS[byte as usize];
+    }
+    bases.truncate(length);
+    bases
+}
+
+/// The string (Z) tags of a record that conversion and filtering use, found in one pass over its auxiliary data.  As
+/// with `Record::aux`, a tag's first occurrence counts, and only if it is a string of valid UTF-8; the pass stops at
+/// malformed data, after which `Record::aux` finds nothing either.
+#[derive(Debug, Default, PartialEq)]
+struct RecordTags<'a> {
+    read_group: Option<&'a str>,
+    /// the base insertion and deletion qualities (BI and BD), phred+33 strings
+    insertion_quals: Option<&'a str>,
+    deletion_quals: Option<&'a str>,
+    /// the original alignment (OA) and the contig of the mate's original alignment (XM)
+    original_alignment: Option<&'a str>,
+    mate_contig: Option<&'a str>,
+}
+
+impl<'a> RecordTags<'a> {
+    const NAMES: [&'static [u8; 2]; 5] = [b"RG", b"BI", b"BD", b"OA", b"XM"];
+
+    fn of(record: &'a bam::Record) -> Self {
+        let mut values: [Option<&'a str>; 5] = [None; 5];
+        let mut seen = [false; 5];
+        let mut aux = auxiliary_data(record);
+        while let Some((field, rest)) = next_aux_field(aux) {
+            aux = rest;
+            if let Some(index) = Self::NAMES.iter().position(|name| name[..] == *field.tag)
+                && !std::mem::replace(&mut seen[index], true)
+                && field.value_type == b'Z'
+            {
+                values[index] = std::str::from_utf8(field.value).ok();
+            }
+        }
+        let [read_group, insertion_quals, deletion_quals, original_alignment, mate_contig] = values;
+        Self { read_group, insertion_quals, deletion_quals, original_alignment, mate_contig }
+    }
+
+    /// The base insertion and deletion qualities of the BI and BD tags, if the read has both
+    fn indel_quals(&self) -> Option<IndelQuals> {
+        let phred = |text: &str| text.bytes().map(|byte| byte.saturating_sub(33)).collect::<Vec<u8>>();
+        Some(IndelQuals { insertion: phred(self.insertion_quals?), deletion: phred(self.deletion_quals?) })
     }
 }
 
-/// The base insertion and deletion qualities of the BI and BD tags, which are phred+33 strings
-fn indel_quals(record: &bam::Record) -> Option<IndelQuals> {
-    let phred = |tag: &[u8]| match record.aux(tag) {
-        Ok(Aux::String(text)) => Some(text.bytes().map(|byte| byte.saturating_sub(33)).collect::<Vec<u8>>()),
+/// A record's auxiliary data: what follows its name, CIGAR, sequence and qualities
+fn auxiliary_data(record: &bam::Record) -> &[u8] {
+    let inner = record.inner();
+    if inner.data.is_null() || inner.l_data <= 0 {
+        return &[];
+    }
+    // SAFETY: htslib keeps the record's l_data bytes of data at `data`, and the record outlives the slice
+    let data = unsafe { std::slice::from_raw_parts(inner.data, inner.l_data as usize) };
+    let core = &inner.core;
+    let length = core.l_qseq.max(0) as usize;
+    let start = core.l_qname as usize + 4 * core.n_cigar as usize + length.div_ceil(2) + length;
+    data.get(start..).unwrap_or_default()
+}
+
+/// A field of a record's auxiliary data
+struct AuxField<'a> {
+    tag: &'a [u8],
+    value_type: u8,
+    /// the value's bytes, without a string's terminating null
+    value: &'a [u8],
+}
+
+/// The first field of auxiliary data and the data after it, or none at the end of the data or if the field is malformed
+fn next_aux_field(aux: &[u8]) -> Option<(AuxField<'_>, &[u8])> {
+    let (tag, rest) = aux.split_at_checked(2)?;
+    let (&value_type, rest) = rest.split_first()?;
+    let field = |value| AuxField { tag, value_type, value };
+    let fixed = |size: usize| rest.split_at_checked(size).map(|(value, rest)| (field(value), rest));
+    match value_type {
+        b'A' | b'c' | b'C' => fixed(1),
+        b's' | b'S' => fixed(2),
+        b'i' | b'I' | b'f' => fixed(4),
+        b'd' => fixed(8),
+        b'Z' | b'H' => {
+            let end = rest.iter().position(|&byte| byte == 0)?;
+            Some((field(&rest[..end]), &rest[end + 1..]))
+        }
+        b'B' => {
+            let (&element_type, rest) = rest.split_first()?;
+            let (count, rest) = rest.split_at_checked(4)?;
+            let count = u32::from_le_bytes(count.try_into().ok()?) as usize;
+            let size = match element_type {
+                b'c' | b'C' => 1,
+                b's' | b'S' => 2,
+                b'i' | b'I' | b'f' => 4,
+                _ => return None,
+            };
+            let (value, rest) = rest.split_at_checked(count.checked_mul(size)?)?;
+            Some((field(value), rest))
+        }
         _ => None,
-    };
-    Some(IndelQuals { insertion: phred(b"BI")?, deletion: phred(b"BD")? })
+    }
 }
 
 /// The read groups of a SAM header, with their samples, in order
@@ -511,6 +613,59 @@ fn parse_read_groups(header: &[u8]) -> Vec<ReadGroup> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rust_htslib::bam::record::{Aux, AuxArray, Cigar as HtsCigar, CigarString};
+
+    #[test]
+    fn bases_decode_as_htslib_decodes_them() {
+        let mut random = fastrand::Rng::with_seed(17);
+        for length in (0..40).chain([99, 100, 101, 150, 151, 250]) {
+            let bases: Vec<u8> = (0..length).map(|_| b"=ACMGRSVTWYHKDBN"[random.usize(..16)]).collect();
+            let mut record = bam::Record::new();
+            let cigar = CigarString(vec![HtsCigar::Match(length as u32)]);
+            record.set(b"read", Some(&cigar), &bases, &vec![30; length]);
+            assert_eq!(decode_bases(&record.seq()), record.seq().as_bytes(), "length {length}");
+            assert_eq!(decode_bases(&record.seq()), bases);
+        }
+    }
+
+    #[test]
+    fn tags_are_found_as_record_aux_finds_them() {
+        let mut random = fastrand::Rng::with_seed(29);
+        let names: [&[u8; 2]; 9] = [b"RG", b"BI", b"BD", b"OA", b"XM", b"MD", b"NM", b"XA", b"ZZ"];
+        let expected = |record: &bam::Record, name: &[u8]| match record.aux(name) {
+            Ok(Aux::String(text)) => Some(text.to_string()),
+            _ => None,
+        };
+        for _ in 0..2_000 {
+            let mut record = bam::Record::new();
+            record.set(b"read", Some(&CigarString(vec![HtsCigar::Match(31)])), &[b'A'; 31], &[30; 31]);
+            let mut order = names.to_vec();
+            random.shuffle(&mut order);
+            let numbers: Vec<i32> = (0..random.usize(0..5)).map(|_| random.i32(..)).collect();
+            for name in order.iter().take(random.usize(..=names.len())) {
+                let text: String = (0..random.usize(0..20)).map(|_| random.alphanumeric()).collect();
+                let value = match random.usize(..6) {
+                    0..=2 => Aux::String(&text),
+                    3 => Aux::I32(random.i32(..)),
+                    4 => Aux::Char(b'x'),
+                    _ => Aux::ArrayI32(AuxArray::from(&numbers)),
+                };
+                record.push_aux(&name[..], value).unwrap();
+            }
+            let tags = RecordTags::of(&record);
+            let found =
+                [tags.read_group, tags.insertion_quals, tags.deletion_quals, tags.original_alignment, tags.mate_contig];
+            for (name, value) in RecordTags::NAMES.iter().zip(found) {
+                assert_eq!(
+                    value.map(str::to_string),
+                    expected(&record, &name[..]),
+                    "{}",
+                    String::from_utf8_lossy(&name[..])
+                );
+            }
+        }
+        assert_eq!(RecordTags::of(&bam::Record::new()), RecordTags::default());
+    }
 
     #[test]
     fn read_groups_of_a_header() {
@@ -543,7 +698,11 @@ mod tests {
         };
         let passes = |record: &bam::Record| {
             passes_record_filters(record, &contigs)
-                && passes_alignment_filters(record, &Cigar::from_bam(record.raw_cigar()).unwrap())
+                && passes_alignment_filters(
+                    record,
+                    &Cigar::from_bam(record.raw_cigar()).unwrap(),
+                    &RecordTags::of(record),
+                )
         };
         let with_cigar = |elements: Vec<HtsCigar>, length: usize| {
             let mut record = passing();

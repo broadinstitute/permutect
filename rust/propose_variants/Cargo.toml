@@ -14,6 +14,8 @@ fastrand = "2.5.0"
 flate2 = "1.1.11"
 libm = "0.2.16"
 log = "0.4.35"
+# a faster allocator than the system's for the many small allocations of reads
+mimalloc = { version = "0.1", default-features = false }
 # curl and gcs read inputs from URLs, such as gs:// on Google Cloud Storage
 rust-htslib = { version = "1.0.2", default-features = false, features = ["bzip2", "lzma", "libdeflate", "curl", "gcs"] }
 rustc-hash = "2.1.3"
