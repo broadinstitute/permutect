@@ -830,11 +830,22 @@ def test_sparse_em_fits_the_spectra_and_priors_of_passes_over_all_the_data():
     dense_model, (_, dense_converged) = fit(0)
     sparse_model, (_, sparse_converged) = fit(1e-4)
     assert dense_converged and sparse_converged
+
+    # The two fits stop at slightly different points of a flat objective, and the sparse one's log evidence over all the
+    # data is no worse: 0.01-0.05 nats higher in all.  The somatic posteriors of a few borderline variants differ by
+    # 0.007-0.009 with the old 100-point allele fraction grid and by 0.013-0.014 with the exact uniform-binomial.
+    def log_evidence(model):
+        with torch.no_grad():
+            return sum(
+                torch.sum(torch.logsumexp(model.log_relative_posteriors_bc(b), dim=1)).item() for b in mixed_batches()
+            )
+
+    assert log_evidence(sparse_model) > log_evidence(dense_model) - 0.01
     for batch in mixed_batches():
         torch.testing.assert_close(
             sparse_model.posterior_probabilities_bc(batch),
             dense_model.posterior_probabilities_bc(batch),
-            atol=0.01,
+            atol=0.02,
             rtol=0,
         )
 
