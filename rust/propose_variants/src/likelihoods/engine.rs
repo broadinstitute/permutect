@@ -13,7 +13,6 @@ use super::dragstr::DragstrParams;
 use super::pairhmm::{HmmRead, MAX_UNDERFLOW_LOG10_LIKELIHOOD, PairHmm};
 use crate::haplotype::Haplotype;
 use crate::read::Read;
-use crate::tandem_repeats::{leading_repetitions, trailing_repetitions};
 
 /// The longest repeat unit of the tandem repeats of the PCR indel error model
 const MAX_STR_UNIT_LENGTH: usize = 8;
@@ -229,13 +228,24 @@ fn apply_pcr_indel_model(
 /// last: the copies after the offset, and those ending at it, of a unit after the offset, the shortest of at most
 /// [`MAX_STR_UNIT_LENGTH`] bases that repeats there, or else the next base.  For example, at the parenthesized C of
 /// TTCTT(C)CCC, the unit is C, with three copies after the offset and one ending at it.
+///
+/// The bases are compared one by one rather than a unit at a time: with `unit` the unit's length, the copies after the
+/// offset are one more than the whole units in the run of bases from the offset on that equal the base `unit` later, and
+/// the copies ending at it the whole units in the run of such bases from the offset back.
 fn tandem_repeat_length(bases: &[u8], offset: usize) -> usize {
-    let (before, after) = bases.split_at(offset + 1);
-    let unit = (1..=MAX_STR_UNIT_LENGTH.min(after.len()))
-        .map(|length| &after[..length])
-        .find(|unit| leading_repetitions(unit, after) > 1)
-        .unwrap_or(&after[..1]);
-    (trailing_repetitions(unit, before) + leading_repetitions(unit, after)).min(MAX_REPEAT_LENGTH)
+    let start = offset + 1;
+    let after = bases.len() - start;
+    let equal = |first: usize, second: usize, length: usize| (0..length).all(|i| bases[first + i] == bases[second + i]);
+    let unit = (1..=MAX_STR_UNIT_LENGTH)
+        .take_while(|&length| 2 * length <= after)
+        .find(|&length| equal(start, start + length, length))
+        .unwrap_or(1);
+    // runs longer than the most copies that count needn't be followed to their ends
+    let longest = MAX_REPEAT_LENGTH * unit;
+    let repeats = |position: &usize| bases[*position] == bases[*position + unit];
+    let forward = (start..bases.len() - unit).take(longest).take_while(repeats).count();
+    let backward = (0..start).rev().take(longest).take_while(repeats).count();
+    (backward / unit + forward / unit + 1).min(MAX_REPEAT_LENGTH)
 }
 
 /// The lowest log10 likelihood that a read can have given its true haplotype: that of the errors expected in a read of
@@ -322,6 +332,43 @@ mod tests {
         for (bases, expected) in cases {
             let lengths: Vec<usize> = (0..bases.len() - 1).map(|offset| tandem_repeat_length(bases, offset)).collect();
             assert_eq!(lengths, expected, "{}", String::from_utf8_lossy(bases));
+        }
+    }
+
+    /// The tandem repeat length as GATK reckons it, a unit at a time
+    fn tandem_repeat_length_by_units(bases: &[u8], offset: usize) -> usize {
+        use crate::tandem_repeats::{leading_repetitions, trailing_repetitions};
+        let (before, after) = bases.split_at(offset + 1);
+        let unit = (1..=MAX_STR_UNIT_LENGTH.min(after.len()))
+            .map(|length| &after[..length])
+            .find(|unit| leading_repetitions(unit, after) > 1)
+            .unwrap_or(&after[..1]);
+        (trailing_repetitions(unit, before) + leading_repetitions(unit, after)).min(MAX_REPEAT_LENGTH)
+    }
+
+    #[test]
+    fn tandem_repeat_lengths_are_those_reckoned_a_unit_at_a_time() {
+        // sequences of random units of up to 9 bases, repeated up to 30 times, sometimes with a base changed
+        let mut random = fastrand::Rng::with_seed(41);
+        for _ in 0..2_000 {
+            let mut bases = Vec::new();
+            while bases.len() < 200 {
+                let unit: Vec<u8> = (0..random.usize(1..=9)).map(|_| b"ACGT"[random.usize(..4)]).collect();
+                (0..random.usize(1..=30)).for_each(|_| bases.extend_from_slice(&unit));
+                if random.bool() {
+                    let last = bases.len() - 1;
+                    bases[random.usize(..=last)] = b"ACGT"[random.usize(..4)];
+                }
+            }
+            bases.truncate(random.usize(2..=200));
+            for offset in 0..bases.len() - 1 {
+                assert_eq!(
+                    tandem_repeat_length(&bases, offset),
+                    tandem_repeat_length_by_units(&bases, offset),
+                    "{} at {offset}",
+                    String::from_utf8_lossy(&bases)
+                );
+            }
         }
     }
 
