@@ -19,7 +19,9 @@ pub fn leading_repetitions(unit: &[u8], bases: &[u8]) -> usize {
     bases.chunks_exact(unit.len()).take_while(|&chunk| chunk == unit).count()
 }
 
-/// The number of consecutive copies of a unit at the end of a sequence
+/// The number of consecutive copies of a unit at the end of a sequence, which the tests of the PCR indel error model
+/// count as GATK does
+#[cfg(test)]
 pub fn trailing_repetitions(unit: &[u8], bases: &[u8]) -> usize {
     if unit.is_empty() {
         return 0;
