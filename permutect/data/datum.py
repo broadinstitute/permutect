@@ -106,6 +106,9 @@ class Data(enum.Enum):
     # the site's own baseline orientation
     REF_F1R2_COUNT = (FLOAT_DTYPE, 11)
     REF_F2R1_COUNT = (FLOAT_DTYPE, 12)
+    # for an indel that the germline resource lacks, the largest population allele frequency of the resource's other
+    # indel alleles at its locus, from the OTHERAF annotation of propose_variants, or else 0
+    OTHER_ALLELE_FREQUENCY = (FLOAT_DTYPE, 13)
     # after this, at the end of the float16 array comes the sub-array containing the INFO vector
 
     def __init__(self, dtype: np.dtype, idx: int):
@@ -142,8 +145,9 @@ Data.INFO_START_IDX = Data.NUM_SCALAR_FLOAT_ELEMENTS
 # layout fail to load rather than being misread.  Version 2 added REPEAT_UNIT_LENGTH and REPEAT_LENGTH, which moved the
 # INFO vector, version 3 likewise added ALT_F1R2_COUNT, ALT_F2R1_COUNT and REPEAT_COUNT_CHANGE, and version 4
 # REF_F1R2_COUNT and REF_F2R1_COUNT, version 5 ALLELE_KEY_HIGH and ALLELE_KEY_LOW, which moved the haplotypes, and
-# version 6 two slots each for the original depths and alt counts and the contig.
-DATA_LAYOUT_VERSION = 6
+# version 6 two slots each for the original depths and alt counts and the contig, and version 7 OTHER_ALLELE_FREQUENCY,
+# which moved the INFO vector.
+DATA_LAYOUT_VERSION = 7
 
 
 def allele_key_halves(key):

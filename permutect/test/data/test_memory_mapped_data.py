@@ -403,6 +403,26 @@ def test_vcf_annotation_of_long_alleles_and_duplicate_records(tmp_path):
     assert artifacts == [True, False, True]
 
 
+def test_vcf_annotation_of_other_allele_frequencies(tmp_path):
+    # an indel's OTHERAF, or 0 for a record without it, eg from Mutect2
+    header = VCF_HEADER.replace(
+        "#CHROM", '##INFO=<ID=OTHERAF,Number=A,Type=Float,Description="other allele frequency">\n#CHROM'
+    )
+    vcf = tmp_path / "variants.vcf"
+    vcf.write_text(
+        header
+        + vcf_line("C", "CAG", pos=100, info="POPAF=7.3;OTHERAF=0.25")
+        + "\n"
+        + vcf_line("C", "CAGAG", pos=200, info="POPAF=7.3")
+        + "\n"
+    )
+    data = [make_datum_with_alleles(0, 100, "C", "CAG"), make_datum_with_alleles(0, 200, "C", "CAGAG")]
+    memory_mapped_data = MemoryMappedData.from_generator(data, estimated_num_data=2, estimated_num_reads=6)
+    annotated = memory_mapped_data.make_vcf_annotate_memory_mapped_data(str(vcf), {0: "chr1"}, artifact_filters=set())
+    other_allele_frequencies = [float(datum.get(Data.OTHER_ALLELE_FREQUENCY)) for datum in annotated.generate()]
+    assert other_allele_frequencies == [0.25, 0.0]
+
+
 @pytest.mark.parametrize("num_folds, folds_to_use", [(3, [0, 2]), (3, [1]), (1000, [7]), (3, None)])
 def test_reads_dataset_selects_its_folds_without_copying(num_folds, folds_to_use, monkeypatch):
     # the folds' data are selected as they are iterated over, here in nine chunks, some of them empty, rather than copied

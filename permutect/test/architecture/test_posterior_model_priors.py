@@ -101,6 +101,37 @@ def test_str_indels_have_a_minimum_germline_allele_frequency(
     assert contamination_log_prior == pytest.approx(math.log(q * (2 - q)), abs=1e-4)
 
 
+@pytest.mark.parametrize(
+    "other_allele_frequency, allele_frequency, expected_germline_allele_frequency",
+    [
+        # an indel missing from the resource where it has another indel allele of 1% or more is at least 1e-3
+        (0.3, 1e-8, 1e-3),
+        (0.01, 1e-8, 1e-3),
+        (0.01, 0.01, 0.01),
+        # but not where the other allele is rarer, or where there is none, or for data from VCFs without OTHERAF
+        (0.009, 1e-8, 1e-8),
+        (0.0, 1e-8, 1e-8),
+        (math.nan, 1e-8, 1e-8),
+    ],
+)
+def test_unlisted_indels_at_common_indel_loci_have_a_minimum_germline_allele_frequency(
+    other_allele_frequency, allele_frequency, expected_germline_allele_frequency
+):
+    # an insertion outside STRs, set by Datum.set, which rounds the other allele frequency to float16, as datasets do
+    indel = {Data.VARIANT_TYPE: Variation.INSERTION, Data.OTHER_ALLELE_FREQUENCY: other_allele_frequency}
+    priors = PosteriorModelPriors(
+        variant_log_prior=-10, artifact_log_prior=-10, no_germline_mode=False, device=torch.device("cpu")
+    )
+    log_priors_bc = priors.log_priors_bc(make_batch([allele_frequency], indel))
+    germline_log_prior = (log_priors_bc[0, Call.GERMLINE] - log_priors_bc[0, Call.SEQ_ERROR]).item()
+    q = expected_germline_allele_frequency
+    assert germline_log_prior == pytest.approx(math.log(q * (2 - q)), abs=1e-4)
+    # the contaminant's is the population's
+    contamination_log_prior = (log_priors_bc[0, Call.CONTAMINATION] - log_priors_bc[0, Call.SEQ_ERROR]).item()
+    q = torch.tensor(allele_frequency, dtype=torch.float32).item()
+    assert contamination_log_prior == pytest.approx(math.log(q * (2 - q)), abs=1e-4)
+
+
 @pytest.mark.parametrize("no_germline_mode", [False, True])
 def test_contamination_log_prior_is_the_probability_that_the_contaminant_carries_the_allele(no_germline_mode):
     # as for germline variants, but even in no-germline mode, and not learned in the M step

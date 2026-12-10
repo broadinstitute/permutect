@@ -150,9 +150,12 @@ def backpropagate(optimizer: torch.optim.Optimizer, loss: Tensor, params_to_clip
     optimizer.step()
 
 
-def get_first_numeric_element(variant, key):
+def get_first_numeric_element(variant, key, default=None):
+    """the first value of an INFO field, or the default if given and the variant lacks the field"""
     tuple_or_scalar = variant.INFO.get(key)
     if tuple_or_scalar is None:
+        if default is not None:
+            return default
         raise ValueError(f"the variant at {variant.CHROM}:{variant.POS} has no {key} INFO field")
     return tuple_or_scalar[0] if type(tuple_or_scalar) is tuple else tuple_or_scalar
 
