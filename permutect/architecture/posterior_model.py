@@ -49,7 +49,7 @@ LBFGS_ITERATIONS_PER_EM_ITERATION = 5
 # The EM's L-BFGS passes skip the variants whose posteriors of the learned calls are all below this, and evaluate the
 # somatic spectrum only for those whose SOMATIC posterior is above it (FullPassCache).  On SPP_GT_30x tumor-normal and
 # tumor-only and WES_IL tumor-normal, 1e-6 and 1e-4 changed at most 10 calls of 34,000 against passes over all the data,
-# while refitting with another seed changed 22-27, and 1e-4 cut the CPU time of the EM about 3-6x.  0 turns this off.
+# while refitting with another seed changed 22-27, and 1e-4 cut the CPU time of the EM about 2-6x.  0 turns this off.
 DEFAULT_SPECTRUM_SPARSITY_THRESHOLD = 1e-4
 
 # The germline het calibration of the artifact logits, which the posteriors take as log likelihood ratios of ARTIFACT to
