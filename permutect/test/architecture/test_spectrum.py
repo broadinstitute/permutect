@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import torch
 from matplotlib import pyplot as plt
-from scipy.stats import binom
+from scipy.special import betainc
 
 from permutect.architecture.spectra.artifact_spectra import BACKGROUND_WEIGHT_BOUNDS
 from permutect.architecture.spectra.artifact_spectra import INITIAL_BACKGROUND_WEIGHT
@@ -68,21 +68,28 @@ def test_fit_improves_the_likelihood():
 @pytest.mark.parametrize("min_alt_count", [0, 1, 4])
 def test_undetected_per_variant_matches_binomial_sums(min_alt_count):
     # each cluster's chance of fewer than min_alt_count alt reads, and each variant's cluster responsibilities, from the
-    # binomial distribution averaged over the allele fraction grid of uniform_binomial_log_lk
+    # binomial distribution averaged over the cluster's allele fractions, uniform on [x1, x2]: the integral of
+    # Binom(k | n, p) over [x1, x2] is [I_x2(k + 1, n - k + 1) - I_x1(k + 1, n - k + 1)] / (n + 1), I being the
+    # regularized incomplete beta function
     spectrum = SomaticSpectrum(num_components=3)
     depths, alt_counts = torch.tensor([10, 30, 30, 200, 5]), torch.tensor([2, 3, 12, 40, 4])
     mafs = torch.tensor([0.5, 0.3, 0.0, 0.2, 0.0])
     with torch.no_grad():
         result = spectrum.undetected_per_variant_b(depths, alt_counts, mafs, min_alt_count).numpy()
-        cell_fractions, weights = spectrum.cf_k.numpy(), torch.exp(spectrum.log_weights_k).numpy()
+        cell_fractions, weights = spectrum.cf_k.double().numpy(), torch.exp(spectrum.log_weights_k).numpy()
 
-    grid = np.arange(0.001, 0.999, 0.01)
+    def mean_binomial_k(alt_count, depth, x1_k, x2_k):
+        a, b = alt_count + 1, depth - alt_count + 1
+        return (betainc(a, b, x2_k) - betainc(a, b, x1_k)) / ((depth + 1) * (x2_k - x1_k))
+
     for depth, alt_count, maf, undetected in zip(depths.tolist(), alt_counts.tolist(), mafs.tolist(), result):
         maf = min(maf, 0.49)
-        fractions_kx = cell_fractions[:, None] * (maf + (1 - 2 * maf) * grid[None, :])
-        responsibilities_k = weights * binom.pmf(alt_count, depth, fractions_kx).mean(axis=1)
+        x1_k, x2_k = cell_fractions * maf, cell_fractions * (1 - maf)
+        responsibilities_k = weights * mean_binomial_k(alt_count, depth, x1_k, x2_k)
         responsibilities_k /= responsibilities_k.sum()
-        undetected_probs_k = binom.cdf(min_alt_count - 1, depth, fractions_kx).mean(axis=1)
+        undetected_probs_k = sum(
+            (mean_binomial_k(j, depth, x1_k, x2_k) for j in range(min_alt_count)), np.zeros_like(x1_k)
+        )
         detection_probs_k = np.maximum(1 - undetected_probs_k, MIN_DETECTION_PROBABILITY)
         expected = np.sum(responsibilities_k * undetected_probs_k / detection_probs_k)
         assert undetected == pytest.approx(expected, rel=1e-4, abs=1e-6)
