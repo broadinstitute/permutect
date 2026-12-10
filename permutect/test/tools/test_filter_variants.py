@@ -22,7 +22,9 @@ from permutect.data.compact_posterior_data import CompactPosteriorData
 from permutect.data.datum import COMPRESSED_READS_ARRAY_DTYPE
 from permutect.data.datum import Data
 from permutect.data.datum import Datum
+from permutect.data.datum import get_data_field
 from permutect.data.memory_mapped_data import MemoryMappedData
+from permutect.data.memory_mapped_data import StackedData
 from permutect.metrics.evaluation_metrics import EmbeddingMetrics
 from permutect.metrics.evaluation_metrics import EvaluationMetrics
 from permutect.metrics.posterior_result import PosteriorResultTable
@@ -696,20 +698,48 @@ def test_filtering_needs_a_vcf_sorted_by_position(tmp_path):
 
 
 def test_posterior_info_holds_the_embeddings_and_the_twins_component():
-    embeddings_be, simulated_be, components = torch.randn(3, 5), torch.randn(3, 5), [0, 2, 7]
-    info_be = torch.vstack(
-        [filter_variants.posterior_info_1d(*args) for args in zip(embeddings_be, simulated_be, components)]
-    )
+    embeddings_be, simulated_be, components_b = torch.randn(3, 5), torch.randn(3, 5), torch.tensor([0, 2, 7])
+    info_be = filter_variants.posterior_info_be(embeddings_be, simulated_be, components_b)
     assert info_be.shape == (3, 11)
 
     split_embeddings_be, split_simulated_be, split_components_b = filter_variants.split_posterior_info_be(info_be)
     assert torch.equal(split_embeddings_be, embeddings_be)
     assert torch.equal(split_simulated_be, simulated_be)
-    assert split_components_b.tolist() == components
+    assert torch.equal(split_components_b, components_b)
 
-    # the posterior data store the INFO vector in float16, which keeps the component exactly
-    float16_components_b = filter_variants.split_posterior_info_be(info_be.half().float())[2]
-    assert float16_components_b.tolist() == components
+
+def test_posterior_stacked_data_are_the_rows_of_a_datum_of_each_variant():
+    rng = np.random.default_rng(0)
+    # a batch's arrays, widened to int64 and float32 as a Batch's tensors are, with old INFO vectors that are replaced
+    int_array_be = rng.integers(-1000, 1000, size=(6, Data.NUM_SCALAR_INT_ELEMENTS + 8))
+    float_array_be = rng.standard_normal((6, Data.INFO_START_IDX + 4)).astype(np.float32)
+    float_array_be[:2, Data.CACHED_ARTIFACT_LOGIT.idx] = np.inf  # known artifacts
+    logits_b = rng.standard_normal(6).astype(np.float32)
+    logits_b[2] = 1 + 2**-11  # halfway between two float16s
+    info_be = rng.standard_normal((6, 11)).astype(np.float32)
+    int_before, float_before = int_array_be.copy(), float_array_be.copy()
+
+    # a Datum of each variant, as generate_posterior_data made them before it made a batch's rows at once
+    data = []
+    for int_array, float_array, logit, info in zip(int_array_be, float_array_be, logits_b.tolist(), info_be):
+        datum = Datum(int_array, float_array, np.zeros((0, 0), dtype=COMPRESSED_READS_ARRAY_DTYPE), compressed=True)
+        datum.set(Data.REF_COUNT, 0)
+        datum.set(Data.ALT_COUNT, 0)
+        if not np.isposinf(datum.get(Data.CACHED_ARTIFACT_LOGIT)):
+            datum.set(Data.CACHED_ARTIFACT_LOGIT, logit)
+        datum.set_info_1d(info)
+        data.append(datum)
+    expected = StackedData.of(data)
+
+    stacked = filter_variants.posterior_stacked_data(int_array_be, float_array_be, logits_b, info_be)
+    for name in ("int_array_ve", "float_array_ve", "reads_re", "read_offsets"):
+        actual_array, expected_array = getattr(stacked, name), getattr(expected, name)
+        assert (actual_array.dtype, actual_array.shape) == (expected_array.dtype, expected_array.shape), name
+        assert actual_array.tobytes() == expected_array.tobytes(), name
+    cached_logits_b = get_data_field(stacked.int_array_ve, stacked.float_array_ve, Data.CACHED_ARTIFACT_LOGIT)
+    assert np.isposinf(cached_logits_b[:2]).all() and np.isfinite(cached_logits_b[2:]).all()
+    # the batch's own arrays are unchanged
+    assert np.array_equal(int_array_be, int_before) and np.array_equal(float_array_be, float_before)
 
 
 def test_posterior_data_artifact_logits_are_deterministic(tmp_path):
@@ -724,8 +754,13 @@ def test_posterior_data_artifact_logits_are_deterministic(tmp_path):
 
     def artifact_logits():
         random.seed(0)  # the dataset shuffles its data
-        posterior_data = filter_variants.generate_posterior_data(dataset, model, batch_size=64, num_workers=0)
-        return np.array([datum.get(Data.CACHED_ARTIFACT_LOGIT) for datum in posterior_data])
+        posterior_chunks = filter_variants.generate_posterior_data(dataset, model, batch_size=64, num_workers=0)
+        return np.concatenate(
+            [
+                get_data_field(chunk.int_array_ve, chunk.float_array_ve, Data.CACHED_ARTIFACT_LOGIT)
+                for chunk in posterior_chunks
+            ]
+        )
 
     # first straight from load_model, then in training mode, as test-time adaptation leaves it
     first_logits = artifact_logits()

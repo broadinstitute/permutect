@@ -25,11 +25,15 @@ from permutect.data.batch import Batch
 from permutect.data.batches_on_device import batches_on_device
 from permutect.data.compact_posterior_data import CompactPosteriorData
 from permutect.data.datum import COMPRESSED_READS_ARRAY_DTYPE
+from permutect.data.datum import FLOAT_DTYPE
+from permutect.data.datum import INTEGER_DTYPE
 from permutect.data.datum import Data
-from permutect.data.datum import Datum
 from permutect.data.datum import allele_key_from_halves
 from permutect.data.datum import get_data_field
+from permutect.data.datum import set_data_field_column
 from permutect.data.memory_mapped_data import MemoryMappedData
+from permutect.data.memory_mapped_data import StackedData
+from permutect.data.memory_mapped_data import stacked_read_offsets
 from permutect.data.reads_dataset import ReadsDataset
 from permutect.metrics.evaluation_metrics import EmbeddingMetrics
 from permutect.metrics.evaluation_metrics import EvaluationMetrics
@@ -474,12 +478,38 @@ def make_filtered_vcf(
     summary_writer.close()
 
 
-def posterior_info_1d(embedding_e: torch.Tensor, simulated_embedding_e: torch.Tensor, simulated_component: int):
+def posterior_info_be(embeddings_be: torch.Tensor, simulated_be: torch.Tensor, simulated_components_b: torch.Tensor):
     """
-    The INFO vector of a datum of the posterior model: the artifact model's embedding of the datum, then the embedding
+    The INFO vectors of data of the posterior model: each datum's embedding by the artifact model, then the embedding
     of its twin simulated from the feature clustering model, then the twin's component
     """
-    return torch.hstack((embedding_e, simulated_embedding_e, torch.tensor([float(simulated_component)])))
+    return torch.hstack((embeddings_be, simulated_be, simulated_components_b.unsqueeze(-1).to(embeddings_be.dtype)))
+
+
+def posterior_stacked_data(
+    int_array_be: np.ndarray, float_array_be: np.ndarray, logits_b: np.ndarray, info_be: np.ndarray
+) -> StackedData:
+    """
+    The posterior model's data of a batch, from its int and float arrays, the artifact model's logits and the INFO
+    vectors: the rows that a Datum of each variant would have, without reads, with ref and alt counts of 0, with the
+    logits cached, and with the INFO vectors in place of the batch's.  The float rows are float32, as the INFO vectors
+    are, and hold the float16 values of the scalar fields.
+    """
+    # copies in the stored dtypes, since on the CPU a batch's arrays share its tensors' memory
+    int_array_be = int_array_be.astype(INTEGER_DTYPE)
+    scalars_be = float_array_be[:, : Data.INFO_START_IDX].astype(FLOAT_DTYPE)
+    set_data_field_column(int_array_be, scalars_be, Data.REF_COUNT, 0)
+    set_data_field_column(int_array_be, scalars_be, Data.ALT_COUNT, 0)
+    # known artifacts were marked with an infinite logit when annotated from the VCF, which overrides the model
+    cached_logits_b = get_data_field(int_array_be, scalars_be, Data.CACHED_ARTIFACT_LOGIT)
+    new_logits_b = np.where(np.isposinf(cached_logits_b), cached_logits_b, logits_b)
+    set_data_field_column(int_array_be, scalars_be, Data.CACHED_ARTIFACT_LOGIT, new_logits_b)
+    return StackedData(
+        int_array_ve=int_array_be,
+        float_array_ve=np.hstack((scalars_be, info_be)),
+        reads_re=np.zeros((0, 0), dtype=COMPRESSED_READS_ARRAY_DTYPE),
+        read_offsets=stacked_read_offsets(np.zeros(len(int_array_be), dtype=np.int64)),
+    )
 
 
 def split_posterior_info_be(info_be: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -492,9 +522,9 @@ def split_posterior_info_be(info_be: torch.Tensor) -> tuple[torch.Tensor, torch.
 
 @torch.inference_mode()
 def generate_posterior_data(dataset, model: ArtifactModel, batch_size: int, num_workers: int):
-    # pass through the dataset, running the artifact model, and yield the data of the posterior model: each datum without
-    # its reads, with the artifact logit cached and, as its INFO vector, the artifact model's features and those of a
-    # twin simulated from the model
+    # pass through the dataset, running the artifact model, and yield the data of the posterior model a batch at a time:
+    # the data without their reads, with the artifact logits cached and, as their INFO vectors, the artifact model's
+    # features and those of twins simulated from the model
     loader = dataset.make_data_loader(batch_size, pin_memory=model._device.type == "cuda", num_workers=num_workers)
 
     # test-time adaptation leaves the model in training mode, which would turn on dropout and batch norm updates
@@ -511,30 +541,10 @@ def generate_posterior_data(dataset, model: ArtifactModel, batch_size: int, num_
         clustering = model.feature_clustering
         simulated_components_b = clustering.sample_components_b(torch.sigmoid(output.logits_b))
         simulated_be = clustering.sample_mean_embeddings_be(simulated_components_b, batch.get(Data.ALT_COUNT))
-
-        for int_array, float_array, logit, embedding, simulated_embedding, simulated_component in zip(
-            batch.get_int_array_be(),
-            batch.get_float_array_be(),
-            output.logits_b.detach().tolist(),
-            output.features_be.cpu(),
-            simulated_be.cpu(),
-            simulated_components_b.tolist(),
-        ):
-            # make a Datum with no reads or haplotypes whose 1D info array holds the embeddings
-            empty_reads = np.zeros((0, 0), dtype=COMPRESSED_READS_ARRAY_DTYPE)
-            output_datum = Datum(
-                int_array=int_array,
-                float_array=float_array,
-                reads_re=empty_reads,
-                compressed=True,
-            )
-            output_datum.set(Data.REF_COUNT, 0)
-            output_datum.set(Data.ALT_COUNT, 0)
-            # known artifacts were marked with an infinite logit when annotated from the VCF, which overrides the model
-            if not np.isposinf(output_datum.get(Data.CACHED_ARTIFACT_LOGIT)):
-                output_datum.set(Data.CACHED_ARTIFACT_LOGIT, logit)
-            output_datum.set_info_1d(posterior_info_1d(embedding, simulated_embedding, simulated_component))
-            yield output_datum
+        info_be = posterior_info_be(output.features_be, simulated_be, simulated_components_b)
+        yield posterior_stacked_data(
+            batch.get_int_array_be(), batch.get_float_array_be(), output.logits_b.cpu().numpy(), info_be.cpu().numpy()
+        )
 
 
 def make_annotated_dataset(
@@ -570,11 +580,11 @@ def make_posterior_data(
     batch_size: int,
     num_workers: int,
 ) -> MemoryMappedData:
-    # Generate Datum objects without reads or haplotypes, where the INFO array holds the embedding and that of a
-    # simulated twin, and with the cached artifact logit computed from the model
-    posterior_generator = generate_posterior_data(annotated_dataset, model, batch_size, num_workers)
-    posterior_mmap = MemoryMappedData.from_generator(
-        posterior_generator, estimated_num_data=len(annotated_dataset), estimated_num_reads=0
+    # data without reads, a batch at a time, whose INFO arrays hold the embedding and that of a simulated twin, and with
+    # the cached artifact logits computed from the model
+    posterior_chunks = generate_posterior_data(annotated_dataset, model, batch_size, num_workers)
+    posterior_mmap = MemoryMappedData.from_chunks(
+        posterior_chunks, estimated_num_data=len(annotated_dataset), estimated_num_reads=0
     )
     print(f"Size of filtering dataset: {len(posterior_mmap)}")
     report_memory_usage("Finished creating posterior data.")
