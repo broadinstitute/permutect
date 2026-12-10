@@ -4,6 +4,9 @@ use log::warn;
 use propose_variants::ProposeVariantsArgs;
 use propose_variants::ca_bundle_for_htslib;
 
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> Result<()> {
     if let Some(bundle) = ca_bundle_for_htslib() {
         // SAFETY: no other thread is running yet to read the environment
