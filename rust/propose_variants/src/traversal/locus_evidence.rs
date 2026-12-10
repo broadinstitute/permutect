@@ -196,6 +196,7 @@ impl<'a> LocusEvidence<'a> {
         let depths = &mut self.depths[read.sample];
         let alt_quals = &mut self.alt_quals[read.sample];
         let correction = self.substitution_qual_correction;
+        let half_pcr_snv_qual = self.half_pcr_snv_qual;
         let f1r2_statistics = &mut self.f1r2_statistics[read.sample];
         let F1R2Thresholds { min_base_quality: f1r2_min_base_quality, min_median_mapping_quality } =
             self.f1r2_thresholds;
@@ -216,17 +217,25 @@ impl<'a> LocusEvidence<'a> {
                     let following_indel = indel_after(cigar, k);
                     let before_deletion = following_indel.is_some_and(|indel| indel.op == CigarOp::D);
                     let element_end = element_start + length - 1;
-                    for locus in from..=to {
-                        depths[(locus as usize) & mask] += 1;
-                        let offset = element_offset + (locus - element_start) as usize;
-                        let qual = read.quals[offset];
-                        let base = read.bases[offset];
-                        let at_start = locus == element_start;
-                        let at_end = locus == element_end;
-                        let slot = (locus as usize) & mask;
+                    let offset_of = |locus: i64| element_offset + (locus - element_start) as usize;
+                    // a substitution's quality is capped where the read overlaps its mate
+                    let add_substitution = |alt_quals: &mut AltQuals, locus: i64, base: u8, qual: u8| {
+                        let overlaps_mate = mate_start <= locus && locus < mate_start.saturating_add(read_length);
+                        let qual = if overlaps_mate { qual.min(half_pcr_snv_qual) } else { qual };
+                        alt_quals.add_substitution(base, qual, correction);
+                    };
+                    if from <= to {
+                        add_one_to_each(depths, (from as usize) & mask, (to - from + 1) as usize);
+                    }
 
-                        // the alt evidence of an indel right after this base, a soft clip next to it whose base isn't
-                        // junk, or a substitution
+                    // the alt evidence of the loci at the ends of the range: an indel right after the base, a soft
+                    // clip next to it whose base isn't junk, or a substitution
+                    let ends = (from <= to).then_some(from).into_iter().chain((from < to).then_some(to));
+                    for locus in ends {
+                        let offset = offset_of(locus);
+                        let (qual, base) = (read.quals[offset], read.bases[offset]);
+                        let (at_start, at_end) = (locus == element_start, locus == element_end);
+                        let slot = (locus as usize) & mask;
                         if at_end && let Some(indel) = following_indel {
                             alt_quals[slot].add_indel(indel_qual(indel.len));
                         } else if qual > MINIMUM_BASE_QUALITY
@@ -238,21 +247,42 @@ impl<'a> LocusEvidence<'a> {
                             alt_quals[slot].add_indel(indel_qual(1));
                         } else if qual > MINIMUM_BASE_QUALITY && base != reference_bases[(locus - first_locus) as usize]
                         {
-                            let overlaps_mate = mate_start <= locus && locus < mate_start.saturating_add(read_length);
-                            let qual = if overlaps_mate { qual.min(self.half_pcr_snv_qual) } else { qual };
-                            alt_quals[slot].add_substitution(base, qual, correction);
+                            add_substitution(&mut alt_quals[slot], locus, base, qual);
                         }
+                    }
 
-                        if !f1r2_statistics.is_empty() && qual > f1r2_min_base_quality {
-                            let next_to_indel =
-                                (at_start && previous == Some(CigarOp::I)) || (at_end && before_deletion);
-                            f1r2_statistics[slot].add(
-                                base_index(base),
-                                is_f1r2,
-                                next_to_indel,
-                                read.mapping_quality,
-                                min_median_mapping_quality,
-                            );
+                    // the loci between, which are neither the element's first nor its last, are evidence only of
+                    // substitutions, where the read's base differs from the reference
+                    if to - from >= 2 {
+                        let (first, count) = (offset_of(from + 1), (to - from - 1) as usize);
+                        let reference_first = (from + 1 - first_locus) as usize;
+                        let bases = &read.bases[first..first + count];
+                        let reference = &reference_bases[reference_first..reference_first + count];
+                        for_each_mismatch(bases, reference, |index| {
+                            let qual = read.quals[first + index];
+                            if qual > MINIMUM_BASE_QUALITY {
+                                let locus = from + 1 + index as i64;
+                                add_substitution(&mut alt_quals[(locus as usize) & mask], locus, bases[index], qual);
+                            }
+                        });
+                    }
+
+                    // the F1R2 statistics of each base, if they are collected
+                    if !f1r2_statistics.is_empty() {
+                        for locus in from..=to {
+                            let offset = offset_of(locus);
+                            let (qual, base) = (read.quals[offset], read.bases[offset]);
+                            if qual > f1r2_min_base_quality {
+                                let next_to_indel = (locus == element_start && previous == Some(CigarOp::I))
+                                    || (locus == element_end && before_deletion);
+                                f1r2_statistics[(locus as usize) & mask].add(
+                                    base_index(base),
+                                    is_f1r2,
+                                    next_to_indel,
+                                    read.mapping_quality,
+                                    min_median_mapping_quality,
+                                );
+                            }
                         }
                     }
                     element_start += length;
@@ -389,12 +419,39 @@ impl<'a> LocusEvidence<'a> {
     }
 }
 
+/// Add one to `count` consecutive values of a ring buffer from an index on, going on from its start past its end
+fn add_one_to_each(ring: &mut [u32], first: usize, count: usize) {
+    let before_end = count.min(ring.len() - first);
+    ring[first..first + before_end].iter_mut().for_each(|value| *value += 1);
+    ring[..count - before_end].iter_mut().for_each(|value| *value += 1);
+}
+
+/// Call `found` with each index, in order, at which two slices of the same length differ, comparing 8 bytes at a time
+fn for_each_mismatch(a: &[u8], b: &[u8], mut found: impl FnMut(usize)) {
+    let ((a_words, a_rest), (b_words, b_rest)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    for (word, (x, y)) in a_words.iter().zip(b_words).enumerate() {
+        // the low byte of a little-endian word is the first
+        let mut differences = u64::from_le_bytes(*x) ^ u64::from_le_bytes(*y);
+        while differences != 0 {
+            let byte = differences.trailing_zeros() as usize / 8;
+            found(8 * word + byte);
+            differences &= !(0xff << (8 * byte));
+        }
+    }
+    let rest = 8 * a_words.len();
+    for (index, (x, y)) in a_rest.iter().zip(b_rest).enumerate() {
+        if x != y {
+            found(rest + index);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::outputs::f1r2::F1R2Args;
     use crate::read::flags;
-    use crate::read::testing::read;
+    use crate::read::testing::{paired_read, read};
     use crate::reference::Reference;
     use crate::reference::testing::{contigs_of, pseudorandom_bases, write_fasta};
 
@@ -501,5 +558,79 @@ mod tests {
         evidence.discard_loci_before(4);
         assert_eq!(evidence.f1r2_statistics[0][evidence.slot(3)], empty);
         assert_eq!(statistics(&evidence, 4), expected(&[(3, true, false), (3, false, true)]));
+    }
+
+    #[test]
+    fn mismatches_are_found_as_a_base_by_base_comparison_finds_them() {
+        let mut random = fastrand::Rng::with_seed(31);
+        for _ in 0..2_000 {
+            let a: Vec<u8> = (0..random.usize(..40)).map(|_| b"ACGTN"[random.usize(..5)]).collect();
+            let b: Vec<u8> =
+                a.iter().map(|&base| if random.f64() < 0.2 { b"ACGTN"[random.usize(..5)] } else { base }).collect();
+            let mut found = Vec::new();
+            for_each_mismatch(&a, &b, |index| found.push(index));
+            assert_eq!(found, (0..a.len()).filter(|&index| a[index] != b[index]).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn ring_buffer_ranges_go_on_past_the_end() {
+        let mut ring = vec![0; 8];
+        add_one_to_each(&mut ring, 2, 3);
+        add_one_to_each(&mut ring, 6, 5);
+        add_one_to_each(&mut ring, 0, 8);
+        assert_eq!(ring, [2, 2, 3, 2, 2, 1, 2, 2]);
+    }
+
+    /// Reads without indels or clips, whose evidence at each locus is its pileup's depth and the substitutions of its
+    /// bases of more than the minimum quality that differ from the reference, in the order of the reads, with qualities
+    /// capped where a read overlaps its mate.  The loci of the reads go round the evidence's arrays twice.
+    #[test]
+    fn substitutions_of_long_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference_bases = pseudorandom_bases(10_000, 5);
+        let mut reference = reference(&reference_bases, dir.path());
+        let mut evidence = evidence(&mut reference);
+        let mut random = fastrand::Rng::with_seed(37);
+        let mut starts: Vec<i64> = (0..1_000).map(|_| random.i64(1..9_800)).collect();
+        starts.sort();
+        let mut expected = vec![(0, AltQuals::default()); 10_001];
+        let mut checked = 1;
+        for (n, &start) in starts.iter().enumerate() {
+            // the loci before this read's start are complete
+            for locus in checked..start {
+                let (depth, alt_quals) = &expected[locus as usize];
+                assert_eq!((evidence.depth(locus, false), &*evidence.alt_quals(locus, false)), (*depth, alt_quals));
+            }
+            evidence.discard_loci_before(start);
+            checked = start;
+
+            let length = random.usize(1..=150);
+            let (bases, mate_start) = (&reference_bases[start as usize - 1..][..length], start + random.i64(-200..200));
+            let mut r = if random.bool() {
+                paired_read(&n.to_string(), start, &format!("{length}M"), bases, false, mate_start, 500)
+            } else {
+                read(&n.to_string(), start, &format!("{length}M"), bases)
+            };
+            for (offset, locus) in (start..start + length as i64).enumerate() {
+                if random.f64() < 0.1 {
+                    r.bases[offset] = b"ACGTN"[random.usize(..5)];
+                }
+                r.quals[offset] = random.u8(..40);
+                let (depth, alt_quals) = &mut expected[locus as usize];
+                *depth += 1;
+                if r.quals[offset] > MINIMUM_BASE_QUALITY && r.bases[offset] != reference_bases[locus as usize - 1] {
+                    let overlaps_mate =
+                        r.is_properly_paired() && (mate_start..mate_start + length as i64).contains(&locus);
+                    alt_quals.add_substitution(
+                        r.bases[offset],
+                        if overlaps_mate { r.quals[offset].min(20) } else { r.quals[offset] },
+                        5,
+                    );
+                }
+            }
+            evidence.add(&r).unwrap();
+        }
+        assert!(starts.last().unwrap() + 150 > 2 * INITIAL_CAPACITY as i64);
     }
 }
