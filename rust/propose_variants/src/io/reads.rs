@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail, ensure};
 use rust_htslib::bam::{self, Read as _, record::Aux};
+use rust_htslib::htslib;
 
 use super::location::{is_url, open_indexed_reads, retrying};
 use crate::genome::{Contigs, Interval};
@@ -203,11 +204,27 @@ fn open_input(path: &Path, index: Option<&Path>, reference: &Path) -> Result<bam
 /// -3 for a BAM record cut short in its fixed-length fields, as when reading the rest of it from a bucket fails, which
 /// rust-htslib takes for success; but htslib empties the record before reading it, and every record it reads has at least
 /// the null terminator of its name.
+/// The same goes for the end of a CRAM's reads before the end of the query, which [`cram_cut_short`] tells from its true
+/// end.
 fn read_record(reader: &mut bam::IndexedReader, record: &mut bam::Record) -> Option<Result<()>> {
     match reader.read(record) {
         Some(Ok(())) if record.inner().l_data == 0 => Some(Err(anyhow!("a read was cut short"))),
+        None if cram_cut_short(reader) => Some(Err(anyhow!(
+            "the reads stopped before the end of the query, where the next container couldn't be read"
+        ))),
         result => result.map(|result| result.map_err(Into::into)),
     }
+}
+
+/// Whether htslib's reader of a CRAM ran out of data before the end of its query.  htslib takes a failed read of a
+/// container's length for the end of the file, so when the request for a remote CRAM's next container fails, as the
+/// first request after the seek of a new query may, the query ends early with no error, losing the rest of its reads.
+/// htslib then sets cram_eof to 2, an end without the EOF container, but to 1 at the end of a query's range or a whole
+/// file.
+fn cram_cut_short(reader: &bam::IndexedReader) -> bool {
+    let file = reader.htsfile();
+    // SAFETY: the reader's htsFile is open for its lifetime, and its fp is a cram_fd when its format is CRAM
+    unsafe { (*file).format.format == htslib::htsExactFormat_cram && htslib::cram_eof((*file).fp.cram) == 2 }
 }
 
 /// Runs of sorted, disjoint intervals at most QUERY_MERGE_GAP apart, each queried at once: the span of each run and the
@@ -763,6 +780,88 @@ mod tests {
         assert_eq!(before.len(), cut_read - 1);
         assert!(before.iter().all(Result::is_ok));
         assert!(format!("{:#}", last.as_ref().unwrap_err()).contains("cut short"));
+    }
+
+    /// [`write_bam`]'s reads as an indexed CRAM against a reference of A's, written beside it, which htslib cuts into
+    /// containers of 10,000 reads; and the reference
+    fn write_cram(dir: &Path, reads: &[(&str, i64, u32)]) -> (PathBuf, PathBuf) {
+        use rust_htslib::bam::Read as _;
+        use std::io::Write as _;
+        const LENGTH: usize = 3_000_000;
+        let reference = dir.join("reference.fasta");
+        let mut fasta = std::io::BufWriter::new(std::fs::File::create(&reference).unwrap());
+        writeln!(fasta, ">1").unwrap();
+        for _ in 0..LENGTH / 60 {
+            writeln!(fasta, "{}", "A".repeat(60)).unwrap();
+        }
+        drop(fasta);
+        std::fs::write(dir.join("reference.fasta.fai"), format!("1\t{LENGTH}\t3\t60\t61\n")).unwrap();
+        let bam = write_bam(dir, reads);
+        let path = dir.join("reads.cram");
+        let mut reader = bam::Reader::from_path(&bam).unwrap();
+        let header = bam::Header::from_template(reader.header());
+        let mut writer = bam::Writer::from_path(&path, &header, bam::Format::Cram).unwrap();
+        writer.set_reference(&reference).unwrap();
+        for record in reader.records() {
+            writer.write(&record.unwrap()).unwrap();
+        }
+        drop(writer);
+        bam::index::build(&path, None, bam::index::Type::Bai, 1).unwrap();
+        (path, reference)
+    }
+
+    #[test]
+    fn a_query_to_the_end_of_a_whole_cram_reads_every_read() {
+        // the last container's reads end at the end of the file, which htslib marks as a true end, not a cut
+        let dir = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (0..25_000).map(|n| format!("read{n:05}")).collect();
+        let reads: Vec<(&str, i64, u32)> =
+            names.iter().enumerate().map(|(n, name)| (name.as_str(), 1_000 + 4 * n as i64, 50)).collect();
+        let (path, reference) = write_cram(dir.path(), &reads);
+        let mut inputs = ReadsInputs::open(&[path], &[], &reference).unwrap();
+        let all: Vec<Result<Read>> = inputs.query(&[Interval::new(0, 1, 3_000_000)]).unwrap().collect();
+        assert_eq!(all.len(), 25_000);
+        assert!(all.iter().all(Result::is_ok));
+    }
+
+    #[test]
+    fn a_cram_whose_reads_stop_before_its_query_ends_is_an_error() {
+        use std::io::Read as _;
+        // 25,000 reads make three containers; cut the file where the last one starts, as a failed request for it looks
+        // to htslib, which takes a failed read of a container's length for the end of the file
+        let dir = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (0..25_000).map(|n| format!("read{n:05}")).collect();
+        let reads: Vec<(&str, i64, u32)> =
+            names.iter().enumerate().map(|(n, name)| (name.as_str(), 1_000 + 4 * n as i64, 50)).collect();
+        let (path, reference) = write_cram(dir.path(), &reads);
+        let mut index = String::new();
+        flate2::read::GzDecoder::new(std::fs::File::open(dir.path().join("reads.cram.crai")).unwrap())
+            .read_to_string(&mut index)
+            .unwrap();
+        // each line: contig, start, span, the container's offset, the slice's offset within it, the slice's size
+        let containers: Vec<(i64, u64)> = index
+            .lines()
+            .map(|line| {
+                let fields: Vec<&str> = line.split('\t').collect();
+                (fields[1].parse().unwrap(), fields[3].parse().unwrap())
+            })
+            .collect();
+        assert_eq!(containers.len(), 3);
+        let (last_start, last_offset) = containers[2];
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..last_offset as usize]).unwrap();
+
+        let mut inputs = ReadsInputs::open(&[path], &[], &reference).unwrap();
+        // the first two containers' reads come whole
+        let before: Vec<Result<Read>> = inputs.query(&[Interval::new(0, 1_000, last_start - 100)]).unwrap().collect();
+        assert!(before.len() > 19_000 && before.iter().all(Result::is_ok));
+        // a query of the last container's reads, which htslib meets at what it takes for the end of the file, fails as
+        // it reads its first read
+        let error = match inputs.query(&[Interval::new(0, last_start + 100, last_start + 1_000)]) {
+            Err(error) => error,
+            Ok(reads) => reads.last().expect("a query of a cut CRAM ends in an error").unwrap_err(),
+        };
+        assert!(format!("{error:#}").contains("stopped before the end of the query"), "{error:#}");
     }
 
     #[test]
