@@ -97,16 +97,14 @@ def assert_no_nan(model: PosteriorModel, batch):
 
 
 def test_dataset_without_snvs_has_no_nan_posteriors():
-    # learn_priors_and_spectra starts without context-dependent SNV priors, and its M step gives a dataset without SNVs
+    # learn_priors_and_spectra started without context-dependent SNV priors, and its M step gave a dataset without SNVs
     # an SNV somatic log prior of log(0) = -inf.  Once context-dependent priors were enabled, the somatic log prior of
-    # every indel was 0 * -inf = NaN, and so were its posteriors and the gradients of every spectrum.
+    # every indel was 0 * -inf = NaN, and so were its posteriors and the gradients of every spectrum.  The M step's rates
+    # now have a pseudocount, but a log prior of -inf must still give no NaN.
     model = make_posterior_model(torch.device("cpu"))
     model.priors.disable_context_dependent_snv_priors()
-    totals_vc = torch.ones(len(Variation), len(Call))
-    totals_vc[Variation.SNV] = 0
-    no_snvs_rrra = PosteriorModelPriors.initialize_snv_context_totals_rrra()
-    model.priors.update_priors_m_step(totals_vc, no_snvs_rrra, no_snvs_rrra, ignored_to_non_ignored_ratio=10)
-    assert model.priors.log_priors_vc[Variation.SNV, Call.SOMATIC] == -math.inf
+    with torch.no_grad():
+        model.priors.log_priors_vc[Variation.SNV, Call.SOMATIC] = -math.inf
 
     model.priors.enable_context_dependent_snv_priors()
     assert_no_nan(model, make_batch([0.01, 0.1], PLAUSIBLE_VALUES | {Data.VARIANT_TYPE: Variation.INSERTION}))

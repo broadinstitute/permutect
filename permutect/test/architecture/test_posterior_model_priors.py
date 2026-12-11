@@ -5,6 +5,7 @@ import pytest
 import torch
 
 from permutect.architecture.posterior_model_priors import NUM_PRIOR_STRATA
+from permutect.architecture.posterior_model_priors import OVERALL_RATE_PRIOR_BETA
 from permutect.architecture.posterior_model_priors import PosteriorModelPriors
 from permutect.architecture.posterior_model_priors import allele_lengths_b
 from permutect.architecture.posterior_model_priors import context_dependent_snv_log_rates_sc
@@ -321,9 +322,11 @@ def test_prior_offsets_follow_each_stratums_rates():
     # calls whose priors aren't learned get no offsets
     for call in set(Call) - {Call.SOMATIC, Call.ARTIFACT, Call.NORMAL_ARTIFACT}:
         assert torch.all(offsets_vsc[:, :, call] == 0)
-    # each stratum's rate, the stratum's total over its share of the sites, all sites being 1001 times the variants
-    rare_rate = 10 / (10 + 1001 * 2000 / 2)
-    overall_rate = 910 / (910 + 1001 * 2000)
+    # each stratum's rate, the stratum's total plus its share of the prior's pseudocount over its share of the sites and
+    # the prior's pseudo-sites, all sites being 1001 times the variants
+    sites = 1001 * 2000 + OVERALL_RATE_PRIOR_BETA + 1
+    rare_rate = (10 + 0.5) / (sites / 2)
+    overall_rate = (910 + 1) / sites
     expected = math.log(rare_rate) - math.log(overall_rate)
     assert offsets_vsc[Variation.INSERTION, 0, Call.ARTIFACT].item() == pytest.approx(expected, rel=1e-3)
 
@@ -335,6 +338,36 @@ def test_prior_offsets_follow_each_stratums_rates():
     for stratum in range(2):
         expected = base + offsets_vsc[Variation.INSERTION, stratum, Call.ARTIFACT].item()
         assert artifact_minus_seq_error_b[stratum].item() == pytest.approx(expected, abs=1e-4)
+
+
+def test_a_variant_type_without_variants_of_a_call_keeps_a_finite_prior():
+    # no somatic MNVs at all, eg spiked-in SNVs, whose posterior totals underflow to 0
+    totals_vc = torch.full((len(Variation), len(Call)), 100.0)
+    totals_vc[Variation.MNV, Call.SOMATIC] = 0
+    priors = PosteriorModelPriors(variant_log_prior=-10, artifact_log_prior=-10, no_germline_mode=False, device="cpu")
+    priors.disable_context_dependent_snv_priors()
+    totals_rrra = PosteriorModelPriors.initialize_snv_context_totals_rrra()
+    # as many sites as an exome's
+    priors.update_priors_m_step(totals_vc, totals_rrra, totals_rrra, ignored_to_non_ignored_ratio=20000)
+    # the rate of the Beta prior's one pseudo-variant among all the sites and its pseudo-sites, rather than 0, from which
+    # the EM could never recover
+    sites = 20001 * totals_vc.sum().item() + OVERALL_RATE_PRIOR_BETA + 1
+    assert priors.log_priors_vc[Variation.MNV, Call.SOMATIC].item() == pytest.approx(-math.log(sites), rel=1e-6)
+    # the prior hardly changes the rates of types and calls with variants
+    expected = math.log(100 / (100 + 20001 * totals_vc.sum().item()))
+    assert priors.log_priors_vc[Variation.MNV, Call.ARTIFACT].item() == pytest.approx(expected, abs=0.01)
+
+
+def test_the_strata_of_a_variant_type_without_variants_of_a_call_get_no_prior_offsets():
+    # variants in every stratum, few in the first, but no somatic ones.  Clamped stratum totals had given that sparse
+    # stratum the highest somatic rate.
+    counts_vs = torch.full((len(Variation), NUM_PRIOR_STRATA), 1000.0)
+    counts_vs[:, 0] = 1
+    totals_vsc = counts_vs[:, :, None] * torch.full((len(Call),), 0.1)
+    totals_vsc[:, :, Call.SOMATIC] = 0
+    priors = stratified_m_step(totals_vsc, counts_vs)
+    somatic_offsets_vs = priors.log_prior_offsets_vsc[:, :, Call.SOMATIC]
+    torch.testing.assert_close(somatic_offsets_vs, torch.zeros_like(somatic_offsets_vs), atol=1e-5, rtol=0)
 
 
 def test_the_m_step_without_strata_leaves_the_offsets():
