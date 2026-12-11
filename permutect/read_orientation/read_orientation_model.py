@@ -927,7 +927,7 @@ def fit_read_orientation_model(
     capture_pseudocounts: tuple[float, float] = DEFAULT_CAPTURE_PSEUDOCOUNTS,
     emission_model: EmissionModel = None,
     convergence_threshold: float = 1e-4,
-    max_iterations: int = 20,
+    max_iterations: int = 50,
 ) -> "ReadOrientationModel":
     """
     The read orientation model of a sample, learned from its F1R2 counts by EM given its capture bias (see the module
