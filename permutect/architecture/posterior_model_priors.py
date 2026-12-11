@@ -30,7 +30,8 @@ from permutect.utils.enums import Variation
 # rates of the substitutions and of the contexts of each substitution
 CONCENTRATION_HYPERPRIOR_SHAPE = 4.0
 CONCENTRATION_HYPERPRIOR_RATE = 5.0
-# the beta of the Beta(1, beta) prior of the overall somatic SNV rate per site
+# the beta of the Beta(1, beta) prior of each rate per site that the M step learns: the overall somatic SNV rate of the
+# context-dependent SNV priors, and each variant type's rate of each call whose prior is learned (log_rates_vc)
 OVERALL_RATE_PRIOR_BETA = 1e6
 # the lowest population allele frequency of an STR indel (str_indels_b) in its germline prior.  STRs are highly mutable,
 # so a germline STR allele is often missing from the population resource, or rarer there than in the sample's ancestry.
@@ -110,22 +111,34 @@ def prior_strata_b(batch: Batch) -> Tensor:
     return strata_b
 
 
+def log_rates_vc(posterior_totals_vc: Tensor, overall_total: float) -> Tensor:
+    """
+    The log rate per site of each variant type 'v' of each call 'c': its posterior mean given the E step's posterior
+    total of the type and call and all the sites, ignored ones included, under a Beta(1, OVERALL_RATE_PRIOR_BETA) prior,
+    as for the overall somatic SNV rate of context_dependent_snv_log_rates_sc.  Without the prior's pseudocount, a type
+    with no variants of a call, eg no somatic MNVs in a sample of spiked-in SNVs, got a rate of 0, which the EM can't
+    leave: given a prior of 0, the E step gives the call no posterior, so the next M step gives it a prior of 0 again.
+    """
+    return torch.log((posterior_totals_vc + 1) / (overall_total + OVERALL_RATE_PRIOR_BETA + 1))
+
+
 def stratum_log_prior_offsets_vsc(
     posterior_totals_vc: Tensor, posterior_totals_vsc: Tensor, counts_vs: Tensor, overall_total: float
 ) -> Tensor:
     """
     The offsets of the log priors of each variant type 'v' in each stratum 's' of prior_strata_b, for each call 'c', from
     the posterior totals of the E step overall and in each stratum, and each stratum's number of variants.  Each stratum
-    of a variant type gets the share of its sites, ignored ones included, that it has of its variants, and the offset of
-    each of the STRATIFIED_CALLS is the log of its rate in the stratum minus the log of its rate overall, as the M step
-    learns them.  Strata with the same mix of calls get no offsets.  Rates are of at least 0.001 variants.
+    of a variant type gets the share of its sites, ignored ones included, that it has of its variants, and the same
+    share of the Beta prior of log_rates_vc, and the offset of each of the STRATIFIED_CALLS is the log of its rate in the
+    stratum minus the log of its rate overall, as log_rates_vc learns it.  Strata with the same mix of calls get no
+    offsets, nor do the strata of a type with no variants of a call.
     """
-    totals_vsc = torch.clamp(posterior_totals_vsc, min=1e-3)
-    totals_v1c = torch.clamp(posterior_totals_vc, min=1e-3)[:, None, :]
-    shares_vs = overall_total * counts_vs / torch.clamp(counts_vs.sum(dim=1, keepdim=True), min=1)
-    offsets_vsc = torch.log(totals_vsc / (totals_vsc + shares_vs[:, :, None])) - torch.log(
-        totals_v1c / (totals_v1c + overall_total)
-    )
+    fractions_vs = counts_vs / torch.clamp(counts_vs.sum(dim=1, keepdim=True), min=1)
+    # each stratum's posterior mean rate under a Beta(f, f * OVERALL_RATE_PRIOR_BETA) prior, f being its share
+    stratum_rates_vsc = (posterior_totals_vsc + fractions_vs[:, :, None]) / (
+        fractions_vs * (overall_total + OVERALL_RATE_PRIOR_BETA + 1)
+    )[:, :, None]
+    offsets_vsc = torch.log(stratum_rates_vsc) - log_rates_vc(posterior_totals_vc, overall_total)[:, None, :]
     stratified_c = torch.zeros(len(Call), dtype=torch.bool, device=offsets_vsc.device)
     stratified_c[list(STRATIFIED_CALLS)] = True
     return torch.where((counts_vs[:, :, None] > 0) & stratified_c, offsets_vsc, 0)
@@ -406,7 +419,7 @@ class PosteriorModelPriors(nn.Module):
         total_ignored_per_context = total_ignored / 64
 
         with torch.no_grad():
-            self.log_priors_vc.copy_(torch.log(posterior_totals_vc / (posterior_totals_vc + overall_total)))
+            self.log_priors_vc.copy_(log_rates_vc(posterior_totals_vc, overall_total))
             # an SNV is one of the 3 alt alleles of its site, so its priors are rates per site and alt allele, as are the
             # context-dependent somatic SNV priors below, whose sites_sc count each site once per substitution.  Learned
             # per site, the SNV artifact prior was log 3 higher than a somatic prior of the same rate, which tilted SNV
