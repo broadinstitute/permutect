@@ -849,34 +849,42 @@ def test_sparse_passes_give_the_gradient_of_passes_over_all_the_data():
 
 
 def test_sparse_em_fits_the_spectra_and_priors_of_passes_over_all_the_data():
-    def fit(sparsity_threshold: float) -> tuple[PosteriorModel, tuple]:
+    def fit(sparsity_threshold: float, num_iterations: int = 50, **kwargs) -> tuple[PosteriorModel, tuple]:
         model = make_posterior_model("cpu")
         result = model.learn_priors_and_spectra(
-            mixed_batches(), 50, 10, num_warmup_steps=30, sparsity_threshold=sparsity_threshold
+            mixed_batches(), num_iterations, 10, num_warmup_steps=30, sparsity_threshold=sparsity_threshold, **kwargs
         )
         return model, result
 
-    dense_model, (_, dense_converged) = fit(0)
-    sparse_model, (_, sparse_converged) = fit(1e-4)
-    assert dense_converged and sparse_converged
-
-    # The two fits stop at slightly different points of a flat objective, and the sparse one's log evidence over all the
-    # data is no worse: 0.01-0.05 nats higher in all.  The somatic posteriors of a few borderline variants differ by
-    # 0.007-0.009 with the old 100-point allele fraction grid and by 0.013-0.014 with the exact uniform-binomial.
     def log_evidence(model):
         with torch.no_grad():
             return sum(
                 torch.sum(torch.logsumexp(model.log_relative_posteriors_bc(b), dim=1)).item() for b in mixed_batches()
             )
 
-    assert log_evidence(sparse_model) > log_evidence(dense_model) - 0.01
-    for batch in mixed_batches():
-        torch.testing.assert_close(
-            sparse_model.posterior_probabilities_bc(batch),
-            dense_model.posterior_probabilities_bc(batch),
-            atol=0.02,
-            rtol=0,
-        )
+    def posteriors(model):
+        with torch.no_grad():
+            return torch.cat([model.posterior_probabilities_bc(batch) for batch in mixed_batches()])
+
+    # The objective is flat, so where a fit stops depends on float rounding: from starting spectra perturbed by 1e-5,
+    # independent dense and sparse fits' somatic posteriors differed by 0.003-0.027 and their log evidence by -0.4 to
+    # +0.5 nats, either fit ahead (CI's Linux runners: 0.020).  So the sparse EM starts where a dense fit with a tight
+    # convergence threshold stopped, after a warm start at a learning rate of 0, which leaves the parameters as they
+    # are.  If the sparse passes followed the gradient of another objective, it would move away; from those perturbed
+    # starts its posteriors stayed within 1.2e-4 and its log evidence fell by at most 1.6e-4 nats.
+    dense_model, (_, dense_converged) = fit(0, num_iterations=200, convergence_threshold=1e-8)
+    assert dense_converged
+    dense_posteriors, dense_log_evidence = posteriors(dense_model), log_evidence(dense_model)
+    dense_model.fit_priors_and_spectra(
+        mixed_batches(), 50, 10, learning_rate=0, num_warmup_steps=1, sparsity_threshold=1e-4
+    )
+    torch.testing.assert_close(posteriors(dense_model), dense_posteriors, atol=1e-3, rtol=0)
+    assert log_evidence(dense_model) > dense_log_evidence - 1e-3
+
+    # and a sparse fit from the start converges near the dense fit: within 0.027 from those perturbed starts
+    sparse_model, (_, sparse_converged) = fit(1e-4)
+    assert sparse_converged
+    torch.testing.assert_close(posteriors(sparse_model), dense_posteriors, atol=0.05, rtol=0)
 
 
 def test_a_sparsity_threshold_of_0_passes_over_all_the_data(monkeypatch):
