@@ -501,13 +501,43 @@ class EMState:
     hyper_variance_2: Tensor
 
 
+def chunks(length: int, size: int) -> list[slice]:
+    """slices of at most size elements that cover range(length), at least one"""
+    return [slice(start, start + size) for start in range(0, max(length, 1), size)]
+
+
+@dataclass(frozen=True)
+class ExpectedCounts:
+    """
+    What the M steps need of an E step, the posterior probabilities of the sites' genotypes summed over sites: the
+    expected numbers of sites of each genotype in each pair of contexts, and of HOM_REF sites in each cell of damage's
+    likelihoods, the flattened table of HistogramMarginals for the histogram sites with alt reads and OrientationEM's
+    strand cells for the alt table sites
+    """
+
+    genotypes_ws: Tensor
+    histogram_cells_t: Tensor
+    strand_cells_c: Tensor
+
+
 class OrientationEM:
     """
     The data and the steps of EM for the sites of the pairs of contexts with enough data to learn from (see the module
     docstring).  The learned processes are numbered 0, 1, . . . Q - 1.  A site's reads of one base are explained by the
     damage of a + strand process, which with its other strand's process gives the site's "kind", numbered by its +
     strand process.
+
+    Damage's likelihoods depend on a site only through a few cells: a histogram site's alt read through its pattern,
+    kind and depth in the table of HistogramMarginals, and an alt table site's through its two strands, each a process,
+    alt count and depth.  There are far fewer cells than sites, especially when the sites' MAF mixtures multiply them,
+    so the M step of the damage distributions, which differentiates its objective, sums over cells, weighted by their
+    expected numbers of HOM_REF sites, while each site keeps only what the E step needs, which takes CHUNK_SIZE sites at
+    a time.
     """
+
+    # the sites of a chunk of the E step and of the log posterior, which bounds their temporaries
+    CHUNK_SIZE = 1 << 18
+    HISTOGRAM, ALT_TABLE = range(2)
 
     def __init__(
         self,
@@ -516,7 +546,7 @@ class OrientationEM:
         capture_pseudocounts: tuple[float, float],
         germline_het: GermlineHetLikelihoods = None,
     ):
-        sites = sites.select(learned_pairs_w[PAIRS_C[sites.contexts_n]])
+        learned_n = learned_pairs_w[PAIRS_C[sites.contexts_n]]
         learned_p = POSSIBLE_PROCESSES_P & learned_pairs_w[PAIRS_C].repeat_interleave(NUM_BASES)
         self.learned_processes_q = learned_p.nonzero().flatten()
         self.numbers_p = torch.full((NUM_PROCESSES,), -1, dtype=torch.int64)
@@ -534,101 +564,143 @@ class OrientationEM:
         self.learned_w = torch.zeros(NUM_PAIRS, dtype=torch.bool)
         self.learned_w[PAIRS_C[self.learned_processes_q // NUM_BASES]] = True
 
-        self.histogram, self.alt_table = sites.select(~sites.known_n), sites.select(sites.known_n)
-        self.has_alt_reads_n = self.histogram.alt_counts_n > 0
-        self.variant_nv = [
-            variant_log_likelihoods_nv(part, capture_pseudocounts, germline_het)
-            for part in (self.histogram, self.alt_table)
-        ]
+        # The sites of each part, the histogram and the alt table, one part at a time, which bounds the copies of sites
+        self.pairs_n, self.counts_n, self.variant_nv = [], [], []
+        self.init_histogram(sites.select(learned_n & ~sites.known_n), capture_pseudocounts, germline_het)
+        self.init_alt_table(sites.select(learned_n & sites.known_n), capture_pseudocounts, germline_het)
 
-        # The histogram sites' damage likelihoods come from a table by pattern, kind and depth.  A site with one alt read
-        # has the pattern of its orientation and the kind of its alt base.  Reads of other bases, which aren't there,
-        # have pattern 0 at the kinds of every other base, whatever the site's genotype, so their weights are fixed.
-        h = self.histogram
+    def init_part(self, part: SiteTable, capture_pseudocounts, germline_het):
+        """
+        what each site of a part keeps: its pair of contexts, its number of sites, and the log likelihoods of its alt
+        reads given each real variant's genotype
+        """
+        self.pairs_n.append(PAIRS_C[part.contexts_n])
+        self.counts_n.append(part.counts_n.double())
+        variant_nv = [
+            variant_log_likelihoods_nv(part.select(chunk), capture_pseudocounts, germline_het)
+            for chunk in chunks(len(part), self.CHUNK_SIZE)
+        ]
+        self.variant_nv.append(torch.cat(variant_nv))
+
+    def init_histogram(self, h: SiteTable, capture_pseudocounts, germline_het):
+        """
+        The histogram sites' damage likelihoods come from a table by pattern, kind and depth.  A site with one alt read
+        has the cell of its orientation, kind and depth, and a site without has none (-1).  Reads of other bases, which
+        aren't there, have pattern 0 at the kinds of every other base, whatever the site's genotype, so their weights are
+        fixed.
+        """
+        self.init_part(h, capture_pseudocounts, germline_het)
         depths_d, depth_indices_n = torch.unique(h.depths_n, return_inverse=True)
         self.marginals = HistogramMarginals(depths_d, capture_pseudocounts)
-        self.num_depths, num_kinds = len(depths_d), len(self.learned_processes_q)
+        num_depths, num_kinds = len(depths_d), len(self.learned_processes_q)
         patterns_n = torch.where(h.alt_f1r2_counts_n == 1, 1, 2)
         kinds_n = self.numbers_p[h.processes_n].clamp_min(0)
-        self.histogram_kinds_n = kinds_n
-        self.alt_cells_n = (patterns_n * num_kinds + kinds_n) * self.num_depths + depth_indices_n
+        alt_cells_n = (patterns_n * num_kinds + kinds_n) * num_depths + depth_indices_n
+        self.histogram_cells_n = torch.where(h.alt_counts_n > 0, alt_cells_n, -1)
+        num_cells = len(HistogramMarginals.PATTERNS) * num_kinds * num_depths
+        self.absent_cell_weights = torch.zeros(num_cells, dtype=torch.float64)
         bases_1b = torch.arange(NUM_BASES).unsqueeze(0)
-        absent_nb = (bases_1b != REF_BASES_C[h.contexts_n].unsqueeze(-1)) & (
-            ~self.has_alt_reads_n.unsqueeze(-1) | (bases_1b != h.alt_bases_n.unsqueeze(-1))
-        )
-        absent_kinds_nb = self.numbers_p[NUM_BASES * h.contexts_n.unsqueeze(-1) + bases_1b]
-        absent_cells_nb = absent_kinds_nb.clamp_min(0) * self.num_depths + depth_indices_n.unsqueeze(-1)
-        num_cells = len(HistogramMarginals.PATTERNS) * num_kinds * self.num_depths
-        self.absent_cell_weights = torch.zeros(num_cells, dtype=torch.float64).index_add_(
-            0, absent_cells_nb[absent_nb], h.counts_n.double().unsqueeze(-1).expand_as(absent_nb)[absent_nb]
-        )
+        for chunk in chunks(len(h), self.CHUNK_SIZE):
+            c = h.select(chunk)
+            absent_nb = (bases_1b != REF_BASES_C[c.contexts_n].unsqueeze(-1)) & (
+                (c.alt_counts_n == 0).unsqueeze(-1) | (bases_1b != c.alt_bases_n.unsqueeze(-1))
+            )
+            absent_kinds_nb = self.numbers_p[NUM_BASES * c.contexts_n.unsqueeze(-1) + bases_1b]
+            absent_cells_nb = absent_kinds_nb.clamp_min(0) * num_depths + depth_indices_n[chunk].unsqueeze(-1)
+            self.absent_cell_weights.index_add_(
+                0, absent_cells_nb[absent_nb], c.counts_n.double().unsqueeze(-1).expand_as(absent_nb)[absent_nb]
+            )
 
-        # an alt table site's alt reads, of known orientation, are damage of its kind given HOM_REF
-        a = self.alt_table
-        self.alt_kinds_n = self.numbers_p[a.processes_n]
-        self.alt_counts_4n = torch.stack(
-            [x.double() for x in (a.alt_f1r2_counts_n, a.f1r2_depths_n, a.alt_f2r1_counts_n, a.f2r1_depths_n)]
-        )
-
-    def damage_log_likelihoods(self, unconstrained_q2: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    def init_alt_table(self, a: SiteTable, capture_pseudocounts, germline_het):
         """
-        The log likelihoods of damage, given the damage distributions' unconstrained coordinates: the flattened table of
-        the histogram sites' patterns, and the log likelihoods of the alt reads of each histogram site, 0 for those
-        without alt reads, and of each alt table site given HOM_REF
+        An alt table site's alt reads, of known orientation, are damage given HOM_REF: its a1 of n1 F1R2 reads from its
+        kind's process, and its a2 of n2 F2R1 reads from its kind's other strand's process.  Each strand's likelihood is
+        that of its cell, (process, alt count, depth), and each site has two, its + strand's and its - strand's.
+        """
+        self.init_part(a, capture_pseudocounts, germline_het)
+        kinds_n = self.numbers_p[a.processes_n]
+        radix = int(a.depths_n.max()) + 1 if len(a) else 1
+        codes_2n = torch.stack(
+            [
+                (kinds_n * radix + a.alt_f1r2_counts_n) * radix + a.f1r2_depths_n,
+                (self.other_strand_q[kinds_n] * radix + a.alt_f2r1_counts_n) * radix + a.f2r1_depths_n,
+            ]
+        )
+        codes_c, self.strand_cells_2n = torch.unique(codes_2n, return_inverse=True)
+        self.cell_processes_c = codes_c // (radix * radix)
+        self.cell_alt_counts_c, self.cell_depths_c = ((codes_c // divisor % radix).double() for divisor in (radix, 1))
+
+    def damage_tables(self, unconstrained_q2: Tensor) -> tuple[Tensor, Tensor]:
+        """
+        The log likelihoods of damage in each cell, given the damage distributions' unconstrained coordinates: the
+        flattened table of the histogram sites' patterns, and the strand cells'
         """
         alpha_q, beta_q = damage_pseudocounts(unconstrained_q2)
         other_q = self.other_strand_q
         table = self.marginals.log_likelihoods_tqd(alpha_q, beta_q, alpha_q[other_q], beta_q[other_q]).flatten()
-        histogram_n = torch.where(self.has_alt_reads_n, table[self.alt_cells_n], 0)
-        kinds_n = self.alt_kinds_n
-        alt_n = known_split_damage_log_likelihoods(
-            *self.alt_counts_4n,
-            alpha_q[kinds_n],
-            beta_q[kinds_n],
-            alpha_q[other_q[kinds_n]],
-            beta_q[other_q[kinds_n]],
-        )
-        return table, histogram_n, alt_n
+        p = self.cell_processes_c
+        return table, beta_binomial_log_lk(self.cell_depths_c, self.cell_alt_counts_c, alpha_q[p], beta_q[p])
 
-    def e_step(self, priors_ws: Tensor, unconstrained_q2: Tensor) -> tuple[Tensor, Tensor]:
-        """the posterior probabilities of the genotypes of the histogram and alt table sites"""
+    def site_log_likelihoods(self, part: int, chunk: slice, table: Tensor, strands_c: Tensor) -> Tensor:
+        """
+        The log likelihoods of the alt reads of a chunk of a part's sites given each genotype, HOM_REF first, given
+        damage_tables: damage's are 0 for the histogram sites without alt reads
+        """
+        if part == self.HISTOGRAM:
+            cells_n = self.histogram_cells_n[chunk]
+            hom_ref_n = torch.where(cells_n >= 0, table[cells_n.clamp_min(0)], 0)
+        else:
+            hom_ref_n = strands_c[self.strand_cells_2n[:, chunk]].sum(dim=0)
+        return torch.cat([hom_ref_n.unsqueeze(-1), self.variant_nv[part][chunk]], dim=-1)
+
+    def e_step(self, priors_ws: Tensor, unconstrained_q2: Tensor) -> ExpectedCounts:
+        """the posterior probabilities of the genotypes of the sites, summed as the M steps need them"""
+        log_priors_ws = priors_ws.log()
+        genotypes_ws = torch.zeros(NUM_PAIRS, NUM_GENOTYPES, dtype=torch.float64)
+        histogram_cells_t = torch.zeros_like(self.absent_cell_weights)
+        strand_cells_c = torch.zeros(len(self.cell_processes_c), dtype=torch.float64)
         with torch.no_grad():
-            _, histogram_n, alt_n = self.damage_log_likelihoods(unconstrained_q2)
-        result = []
-        for part, hom_ref_n, variant_nv in zip((self.histogram, self.alt_table), (histogram_n, alt_n), self.variant_nv):
-            log_lks_ng = torch.cat([hom_ref_n.unsqueeze(-1), variant_nv], dim=-1)
-            result.append(torch.softmax(log_lks_ng + priors_ws[PAIRS_C[part.contexts_n]].log(), dim=-1))
-        return tuple(result)
+            tables = self.damage_tables(unconstrained_q2)
+            for part in (self.HISTOGRAM, self.ALT_TABLE):
+                for chunk in chunks(len(self.counts_n[part]), self.CHUNK_SIZE):
+                    pairs_n = self.pairs_n[part][chunk]
+                    log_lks_ng = self.site_log_likelihoods(part, chunk, *tables) + log_priors_ws[pairs_n]
+                    expected_ng = self.counts_n[part][chunk].unsqueeze(-1) * torch.softmax(log_lks_ng, dim=-1)
+                    genotypes_ws.index_add_(0, pairs_n, expected_ng)
+                    hom_ref_n = expected_ng[:, HOM_REF]
+                    if part == self.HISTOGRAM:
+                        cells_n = self.histogram_cells_n[chunk]
+                        with_alt_n = cells_n >= 0
+                        histogram_cells_t.index_add_(0, cells_n[with_alt_n], hom_ref_n[with_alt_n])
+                    else:
+                        strand_cells_c.index_add_(0, self.strand_cells_2n[:, chunk].flatten(), hom_ref_n.repeat(2))
+        return ExpectedCounts(genotypes_ws, histogram_cells_t, strand_cells_c)
 
-    def priors_m_step(self, posteriors) -> Tensor:
+    @staticmethod
+    def priors_m_step(expected: ExpectedCounts) -> Tensor:
         """the genotype prior of each pair: its expected counts of sites plus the flat pseudocounts, normalized"""
-        counts_ws = flat_priors_ws()
-        for part, posteriors_ng in zip((self.histogram, self.alt_table), posteriors):
-            counts_ws.index_add_(0, PAIRS_C[part.contexts_n], part.counts_n.double().unsqueeze(-1) * posteriors_ng)
+        counts_ws = flat_priors_ws() + expected.genotypes_ws
         return counts_ws / counts_ws.sum(dim=-1, keepdim=True)
 
-    def pair_objectives(self, unconstrained_q2: Tensor, posteriors, hyper_mean_2, hyper_variance_2) -> Tensor:
+    def pair_objectives(self, unconstrained_q2: Tensor, expected: ExpectedCounts, hyper_mean_2, hyper_variance_2):
         """
         The objective of the damage M step of each pair of a process and its other strand's process: the negative of
         the expected log likelihood of the reads that damage explains, plus the log prior of the damage distributions,
         up to a constant: alt reads at HOM_REF sites, weighted by their posterior probability, and the absent reads of
-        other bases at the histogram sites.  A site's reads of one base depend on the damage distributions of its kind
-        and of its kind's other strand's process, so the objective is the sum of the pairs'.
+        other bases at the histogram sites, as sums over the cells of damage's likelihoods.  A site's reads of one base
+        depend on the damage distributions of its kind and of its kind's other strand's process, so the objective is the
+        sum of the pairs'.
         """
-        table, histogram_n, alt_n = self.damage_log_likelihoods(unconstrained_q2)
-        histogram_hom_ref_n, alt_hom_ref_n = (posteriors_ng[:, HOM_REF] for posteriors_ng in posteriors)
+        table, strands_c = self.damage_tables(unconstrained_q2)
         num_kinds = len(unconstrained_q2)
-        absent_tqd = (self.absent_cell_weights * table).reshape(len(HistogramMarginals.PATTERNS), num_kinds, -1)
-        log_lk_q = absent_tqd.sum(dim=(0, 2))
-        log_lk_q = log_lk_q.index_add(
-            0, self.histogram_kinds_n, self.histogram.counts_n.double() * histogram_hom_ref_n * histogram_n
-        )
-        log_lk_q = log_lk_q.index_add(0, self.alt_kinds_n, self.alt_table.counts_n.double() * alt_hom_ref_n * alt_n)
+        weights_t = self.absent_cell_weights + expected.histogram_cells_t
+        log_lk_q = (weights_t * table).reshape(len(HistogramMarginals.PATTERNS), num_kinds, -1).sum(dim=(0, 2))
+        log_lk_q = log_lk_q.index_add(0, self.cell_processes_c, expected.strand_cells_c * strands_c)
         log_prior_q = -torch.sum((unconstrained_q2 - hyper_mean_2) ** 2 / (2 * hyper_variance_2), dim=-1)
         objectives_q = -(log_lk_q + log_prior_q)
         return torch.zeros(len(self.firsts_w), dtype=objectives_q.dtype).index_add(0, self.pairs_q, objectives_q)
 
-    def objectives_gradient_and_hessian_blocks(self, unconstrained_q2, posteriors, hyper_mean_2, hyper_variance_2):
+    def objectives_gradient_and_hessian_blocks(self, unconstrained_q2, expected, hyper_mean_2, hyper_variance_2):
         """
         The pairs' objectives, the gradient of the objective, and the 4 x 4 block of its Hessian of each pair, at the
         given unconstrained coordinates, a (W, 4, 4) tensor in the order of the first process's coordinates, then the
@@ -636,7 +708,7 @@ class OrientationEM:
         diagonal.
         """
         u = unconstrained_q2.detach().requires_grad_(True)
-        objectives_w = self.pair_objectives(u, posteriors, hyper_mean_2, hyper_variance_2)
+        objectives_w = self.pair_objectives(u, expected, hyper_mean_2, hyper_variance_2)
         (gradient,) = torch.autograd.grad(objectives_w.sum(), u, create_graph=True)
         # The Hessian times a vector of 1s in component j of every pair's first (or second) process gives column j of the
         # first (second) process's block in every pair's rows.
@@ -656,7 +728,7 @@ class OrientationEM:
         block_w44 = torch.cat([torch.cat([a, b], -1), torch.cat([b.transpose(1, 2), c], -1)], 1)
         return objectives_w.detach(), gradient.detach(), block_w44
 
-    def damage_m_step(self, unconstrained_q2, posteriors, hyper_mean_2, hyper_variance_2) -> tuple[Tensor, Tensor]:
+    def damage_m_step(self, unconstrained_q2, expected, hyper_mean_2, hyper_variance_2) -> tuple[Tensor, Tensor]:
         """
         The maximum a posteriori damage distributions' unconstrained coordinates, by Newton's method from the current
         ones, and their Laplace approximations' variances, the diagonals of the inverse of the Hessian of the objective.
@@ -669,7 +741,7 @@ class OrientationEM:
         u = unconstrained_q2.detach().clone()
         for _ in range(DAMAGE_M_STEP_ITERATIONS):
             objectives_w, gradient_q2, block_w44 = self.objectives_gradient_and_hessian_blocks(
-                u, posteriors, hyper_mean_2, hyper_variance_2
+                u, expected, hyper_mean_2, hyper_variance_2
             )
             gradient_w4 = torch.cat([gradient_q2[firsts_w], gradient_q2[seconds_w]], dim=-1)
             eigenvalues_w4, vectors_w44 = torch.linalg.eigh(block_w44)
@@ -699,7 +771,7 @@ class OrientationEM:
                 trial[firsts_w] += trial_w4[:, :2]
                 trial[seconds_w] += trial_w4[:, 2:]
                 with torch.no_grad():
-                    trial_objectives_w = self.pair_objectives(trial, posteriors, hyper_mean_2, hyper_variance_2)
+                    trial_objectives_w = self.pair_objectives(trial, expected, hyper_mean_2, hyper_variance_2)
                 accepted_w = pending_w & (trial_objectives_w <= objectives_w + ARMIJO_CONSTANT * fractions_w * slopes_w)
                 new_u[firsts_w[accepted_w]] = trial[firsts_w[accepted_w]]
                 new_u[seconds_w[accepted_w]] = trial[seconds_w[accepted_w]]
@@ -712,7 +784,7 @@ class OrientationEM:
             u = new_u
         else:
             # the loop ran out of iterations after a step, so the Hessian for the variances is at the final coordinates
-            _, _, block_w44 = self.objectives_gradient_and_hessian_blocks(u, posteriors, hyper_mean_2, hyper_variance_2)
+            _, _, block_w44 = self.objectives_gradient_and_hessian_blocks(u, expected, hyper_mean_2, hyper_variance_2)
 
         valid_w = torch.linalg.eigvalsh(block_w44)[:, 0] > 0
         diagonal_w4 = torch.diagonal(torch.linalg.inv(block_w44[valid_w]), dim1=-2, dim2=-1)
@@ -741,10 +813,10 @@ class OrientationEM:
 
     def em_map(self, state: EMState) -> EMState:
         """one iteration of EM"""
-        posteriors = self.e_step(state.priors_ws, state.unconstrained_q2)
-        new_priors_ws = self.priors_m_step(posteriors)
+        expected = self.e_step(state.priors_ws, state.unconstrained_q2)
+        new_priors_ws = self.priors_m_step(expected)
         new_u_q2, variances_q2 = self.damage_m_step(
-            state.unconstrained_q2, posteriors, state.hyper_mean_2, state.hyper_variance_2
+            state.unconstrained_q2, expected, state.hyper_mean_2, state.hyper_variance_2
         )
         return EMState(new_priors_ws, new_u_q2, *self.hyperparameters(new_u_q2, variances_q2))
 
@@ -756,15 +828,15 @@ class OrientationEM:
         pseudocounts
         """
         u_q2, mean_2, variance_2 = state.unconstrained_q2, state.hyper_mean_2, state.hyper_variance_2
+        log_priors_ws = state.priors_ws.log()
         with torch.no_grad():
-            table, histogram_n, alt_n = self.damage_log_likelihoods(u_q2)
-            log_lk = torch.sum(self.absent_cell_weights * table)
-            for part, hom_ref_n, variant_nv in zip(
-                (self.histogram, self.alt_table), (histogram_n, alt_n), self.variant_nv
-            ):
-                log_priors_ng = state.priors_ws[PAIRS_C[part.contexts_n]].log()
-                log_lks_ng = torch.cat([hom_ref_n.unsqueeze(-1), variant_nv], dim=-1) + log_priors_ng
-                log_lk = log_lk + torch.sum(part.counts_n.double() * torch.logsumexp(log_lks_ng, dim=-1))
+            tables = self.damage_tables(u_q2)
+            log_lk = torch.sum(self.absent_cell_weights * tables[0])
+            for part in (self.HISTOGRAM, self.ALT_TABLE):
+                for chunk in chunks(len(self.counts_n[part]), self.CHUNK_SIZE):
+                    pairs_n = self.pairs_n[part][chunk]
+                    log_lks_ng = self.site_log_likelihoods(part, chunk, *tables) + log_priors_ws[pairs_n]
+                    log_lk = log_lk + torch.sum(self.counts_n[part][chunk] * torch.logsumexp(log_lks_ng, dim=-1))
             log_prior = torch.sum(
                 -((u_q2 - mean_2) ** 2) / (2 * variance_2) - 0.5 * torch.log(2 * math.pi * variance_2)
             )
@@ -879,9 +951,9 @@ def fit_read_orientation_model(
         print(description if learned_w[w] else f"{description}, too few to learn from.  Using the flat prior.")
 
     germline_het = None if emission_model is None else GermlineHetLikelihoods(emission_model, counts.maf_mixtures_mg)
-    result = OrientationEM(sites, learned_w, capture_pseudocounts, germline_het).run(
-        convergence_threshold, max_iterations
-    )
+    em = OrientationEM(sites, learned_w, capture_pseudocounts, germline_het)
+    del sites  # the EM keeps what it needs of each site
+    result = em.run(convergence_threshold, max_iterations)
     outcome = f"converged in {result.num_iterations}" if result.converged else f"did not converge in {max_iterations}"
     print(f"EM {outcome} iterations")
 

@@ -18,6 +18,7 @@ from permutect.read_orientation.maf_mixtures import MAF_GRID
 from permutect.read_orientation.read_orientation_model import CONTEXT_INDICES
 from permutect.read_orientation.read_orientation_model import FLAT_PRIOR
 from permutect.read_orientation.read_orientation_model import GERMLINE_HET
+from permutect.read_orientation.read_orientation_model import HOM_REF
 from permutect.read_orientation.read_orientation_model import NEWTON_TOLERANCE
 from permutect.read_orientation.read_orientation_model import NUM_BASES
 from permutect.read_orientation.read_orientation_model import NUM_CONTEXTS
@@ -322,6 +323,88 @@ def test_squarem_reaches_the_fixed_point_of_em():
     assert em.log_posterior(state) >= em.log_posterior(plain_state) - SQUAREM_TOLERANCE
 
 
+def test_em_sums_over_cells_are_sums_over_sites(monkeypatch):
+    # The E step's expected counts and the damage M step's objective, which sum over cells of damage's likelihoods, are
+    # the sums over the sites of the generative model, sites of every MAF mixture and E steps in chunks included
+    rng = np.random.default_rng(13)
+    counts = simulated_counts(rng, ("ACG", "ACA"), 3000, 40, CAPTURE, DAMAGE, BACKGROUND)
+    for context, s in counts.sites.items():
+        if len(s.counts_n) > 0:  # each site in two random MAF mixtures
+            mixtures_n = torch.tensor(rng.integers(0, len(MAF_GRID), size=2 * len(s.counts_n)))
+            doubled = (torch.cat([x, x]) for x in (s.keys_n4, s.counts_n, s.ref_f1r2_counts_n))
+            keys_n4, counts_n, ref_f1r2_counts_n = doubled
+            counts.sites[context] = Sites.of(keys_n4, counts_n, mixtures_n, ref_f1r2_counts_n)
+    sites = SiteTable.of(counts.sites)
+    grid_mixtures_mg = torch.eye(len(MAF_GRID), dtype=torch.float64)
+    germline_het = GermlineHetLikelihoods(EmissionModel(contamination=0.02), grid_mixtures_mg)
+    monkeypatch.setattr(OrientationEM, "CHUNK_SIZE", 7)
+    em = OrientationEM(sites, learned_pairs_w(sites), CAPTURE, germline_het)
+    state = em.initial_state()
+    u_q2 = state.unconstrained_q2 + torch.tensor(rng.normal(scale=0.5, size=state.unconstrained_q2.shape))
+    priors_ws = torch.tensor(rng.dirichlet(np.ones(NUM_GENOTYPES), size=len(PAIR_CONTEXTS)))
+    expected = em.e_step(priors_ws, u_q2)
+
+    # each site's damage likelihood: of its F1R2 and F2R1 alt reads where n1 is known, and otherwise of the pattern of
+    # its reads of a base, marginal over n1
+    alpha_q, beta_q = (x.numpy() for x in damage_pseudocounts(u_q2))
+    numbers_p = em.numbers_p.numpy()
+
+    def strands(context: int, base: int):
+        """the pseudocounts of the damage of the + and - strands of a site of a context to read a base"""
+        plus = numbers_p[NUM_BASES * context + base]
+        minus = numbers_p[int(OTHER_STRAND_PROCESSES_P[NUM_BASES * context + base])]
+        return (alpha_q[plus], beta_q[plus]), (alpha_q[minus], beta_q[minus])
+
+    def histogram_log_lk(k1: int, k2: int, depth: int, context: int, base: int) -> float:
+        (plus_a, plus_b), (minus_a, minus_b) = strands(context, base)
+        m = np.arange(depth + 1)
+        terms = betabinom.pmf(m, depth, *CAPTURE) * betabinom.pmf(k1, m, plus_a, plus_b)
+        return math.log(np.sum(terms * betabinom.pmf(k2, depth - m, minus_a, minus_b)))
+
+    # each pair of processes' objective: the log priors of its processes, the absent reads of the histogram sites, and
+    # the alt reads of each site of its kind, at its expected number of HOM_REF sites
+    pair_p = np.full(len(numbers_p), -1)
+    pair_p[em.learned_processes_q.numpy()] = em.pairs_q.numpy()
+    log_prior_q = -torch.sum((u_q2 - state.hyper_mean_2) ** 2 / (2 * state.hyper_variance_2), dim=-1)
+    objectives_w = torch.zeros(len(em.firsts_w), dtype=torch.float64).index_add(0, em.pairs_q, -log_prior_q).numpy()
+    s = sites.select(learned_pairs_w(sites)[PAIRS_C[sites.contexts_n]])
+    hom_ref_n, alt_pairs_n = np.zeros(len(s)), np.full(len(s), -1)
+    columns = (
+        s.contexts_n,
+        s.alt_bases_n,
+        s.alt_counts_n,
+        s.alt_f1r2_counts_n,
+        s.depths_n,
+        s.f1r2_depths_n,
+        s.counts_n,
+    )
+    for i, (context, base, a, a1, d, f1r2_depth, count) in enumerate(zip(*(x.tolist() for x in columns))):
+        if a > 0:
+            alt_pairs_n[i] = pair_p[NUM_BASES * context + base]
+        if f1r2_depth >= 0:
+            (plus_a, plus_b), (minus_a, minus_b) = strands(context, base)
+            hom_ref_n[i] = betabinom.logpmf(a1, f1r2_depth, plus_a, plus_b)
+            hom_ref_n[i] += betabinom.logpmf(a - a1, d - f1r2_depth, minus_a, minus_b)
+            continue
+        if a > 0:
+            hom_ref_n[i] = histogram_log_lk(a1, a - a1, d, context, base)
+        ref = BASES.index(CONTEXTS[context][1])
+        for other in range(NUM_BASES):
+            if other != ref and (a == 0 or other != base):
+                objectives_w[pair_p[NUM_BASES * context + other]] -= count * histogram_log_lk(0, 0, d, context, other)
+
+    variant_nv = variant_log_likelihoods_nv(s, CAPTURE, germline_het)
+    log_lks_ng = torch.cat([torch.tensor(hom_ref_n).unsqueeze(-1), variant_nv], dim=-1)
+    pairs_n = PAIRS_C[s.contexts_n]
+    expected_ng = s.counts_n.double().unsqueeze(-1) * torch.softmax(log_lks_ng + priors_ws[pairs_n].log(), dim=-1)
+    genotypes_ws = torch.zeros_like(priors_ws).index_add(0, pairs_n, expected_ng)
+    assert torch.allclose(expected.genotypes_ws, genotypes_ws, rtol=1e-9, atol=0)
+    with_alt_n = alt_pairs_n >= 0
+    np.add.at(objectives_w, alt_pairs_n[with_alt_n], -(expected_ng[:, HOM_REF].numpy() * hom_ref_n)[with_alt_n])
+    result_w = em.pair_objectives(u_q2, expected, state.hyper_mean_2, state.hyper_variance_2)
+    assert result_w.numpy() == pytest.approx(objectives_w, rel=1e-9)
+
+
 def mirrored(counts: F1R2Counts) -> F1R2Counts:
     """
     The counts as if the reference were the other strand: each site of c is a site of rc(c), its alt base the
@@ -435,12 +518,13 @@ def test_model_damage_likelihoods_are_those_of_the_em():
     learned_w = learned_pairs_w(sites) | True
     em = OrientationEM(sites, learned_w, (10.0, 10.0))
     u_q2 = torch.tensor(rng.normal(size=(len(em.learned_processes_q), 2)))
-    _, _, em_n = em.damage_log_likelihoods(u_q2)
+    with torch.no_grad():
+        em_n = em.site_log_likelihoods(em.ALT_TABLE, slice(None), *em.damage_tables(u_q2))[:, HOM_REF]
     u_p2 = torch.zeros(NUM_CONTEXTS * NUM_BASES, 2, dtype=torch.float64)
     u_p2[em.learned_processes_q] = u_q2
     alpha_p, beta_p = damage_pseudocounts(u_p2)
     model = ReadOrientationModel("TUMOR", torch.stack([alpha_p, beta_p], -1).reshape(NUM_CONTEXTS, NUM_BASES, 2))
-    a = em.alt_table
+    a = sites  # every site is an alt table site, of a learned pair
     context = torch.tensor([BASES.index(b) for b in "ACG"]).unsqueeze(-1).expand(3, len(a))
     counts = [x.double() for x in (a.alt_f1r2_counts_n, a.alt_f2r1_counts_n, a.f1r2_depths_n, a.f2r1_depths_n)]
     model_n, snvs_n = model.damage_log_likelihoods_b(*context, a.alt_bases_n, *counts)
