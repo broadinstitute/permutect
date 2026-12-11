@@ -26,6 +26,8 @@ import torch
 from torch import Tensor
 from torch import nn
 
+from permutect.misc_utils import check_same_reference
+
 # the header line that names a contig of the reference and gives its length
 CONTIG_HEADER = "#contig"
 
@@ -138,23 +140,7 @@ class EasyStrRegions(nn.Module):
         reference: if a contig that they share has a different length, or if they share none.  Contigs that the regions
         don't name, such as decoys, are fine, and have no easy STRs.
         """
-        if not names:
-            raise ValueError(
-                f"{source} names no contigs and their lengths to check against the easy STR regions' reference"
-            )
-        regions_lengths = dict(zip(self.contig_names, self.contig_lengths))
-        shared = [(name, int(length)) for name, length in zip(names, lengths) if name in regions_lengths]
-        for name, length in shared:
-            if length != regions_lengths[name]:
-                raise ValueError(
-                    f"Contig {name} has length {length} in {source} but {regions_lengths[name]} in the reference of the "
-                    "easy STR regions, so they're of different references"
-                )
-        if not shared:
-            raise ValueError(
-                f"{source} shares no contig with the reference of the easy STR regions, whose contigs are "
-                f"{', '.join(self.contig_names[:3])} and so on, so they're of different references"
-            )
+        check_same_reference(names, lengths, source, "the easy STR regions", self.contig_names, self.contig_lengths)
 
     def state(self) -> dict:
         """the regions, in types that torch.load can read safely, with 32-bit coordinates on their contigs"""

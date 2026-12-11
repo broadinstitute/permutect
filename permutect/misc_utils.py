@@ -206,6 +206,29 @@ def vcf_contig_lengths(input_vcf) -> tuple[list[str], list[int]]:
     return names, lengths
 
 
+def check_same_reference(names, lengths, source: str, resource: str, resource_names, resource_lengths):
+    """
+    Raise an error if the contigs of source, eg a VCF, with the given names and lengths, aren't of the reference of
+    resource, whose contigs have resource_names and resource_lengths: if a contig that they share has a different length,
+    or if they share none.  Contigs that the resource doesn't name, such as decoys, are fine.
+    """
+    if not names:
+        raise ValueError(f"{source} names no contigs and their lengths to check against the reference of {resource}")
+    lengths_by_name = dict(zip(resource_names, resource_lengths))
+    shared = [(name, int(length)) for name, length in zip(names, lengths) if name in lengths_by_name]
+    for name, length in shared:
+        if length != lengths_by_name[name]:
+            raise ValueError(
+                f"Contig {name} has length {length} in {source} but {lengths_by_name[name]} in the reference of "
+                f"{resource}, so they're of different references"
+            )
+    if not shared:
+        raise ValueError(
+            f"{source} shares no contig with the reference of {resource}, whose contigs are "
+            f"{', '.join(list(resource_names)[:3])} and so on, so they're of different references"
+        )
+
+
 def position_key(contig_rank: int, position: int) -> int:
     """
     A variant's contig rank and position as one integer, which sorts like the records of a VCF sorted by position

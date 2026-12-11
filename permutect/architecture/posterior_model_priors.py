@@ -10,6 +10,9 @@ from torch.nn import Parameter
 from torch.nn.parameter import Buffer
 
 from permutect import constants
+from permutect.architecture.replication_timing import ReplicationTimingPrior
+from permutect.architecture.replication_timing import ReplicationTimingTotals
+from permutect.architecture.replication_timing import ReplicationTimingTrack
 from permutect.data.batch import Batch
 from permutect.data.datum import Data
 from permutect.metrics import plotting
@@ -231,6 +234,7 @@ class PosteriorModelPriors(nn.Module):
     enough STR.  It is IMPOSSIBLE_LOG_PROB for a variant that can't be slippage.
     The somatic, artifact and normal artifact priors of each variant type also have offsets in each stratum of
     prior_strata_b, of common and rare variants and of indel lengths, which the M step learns.
+    With a replication timing track, the somatic prior of each SNV also has the factor of ReplicationTimingPrior.
     """
 
     def __init__(
@@ -241,12 +245,15 @@ class PosteriorModelPriors(nn.Module):
         device=None,
         slippage_model: SlippageModel = None,
         context_dependent_artifact_priors: bool = DEFAULT_CONTEXT_DEPENDENT_ARTIFACT_PRIORS,
+        replication_timing_track: ReplicationTimingTrack = None,
     ):
         """
         :param slippage_model: which variants can be slippage, by default as in FilterMutectCalls
         :param context_dependent_artifact_priors: whether the prior of SNV artifacts depends on the substitution and
             its flanking bases, learned per sample in the M step like the somatic SNV priors, rather than one prior
             for all SNVs
+        :param replication_timing_track: the track for factors of the somatic prior, if any, with the data's contigs
+            bound (ReplicationTimingTrack.bind_contigs)
         """
         super(PosteriorModelPriors, self).__init__()
         self.no_germline_mode = no_germline_mode
@@ -289,6 +296,13 @@ class PosteriorModelPriors(nn.Module):
         for base in range(4):
             self.NONTRIVIAL_CONTEXTS_rrra[:, base, :, base] = 0
         self.NUM_NONTRIVIAL_CONTEXTS = 4 * 4 * 4 * 3
+
+        # the factors of the somatic prior from the replication timing of each variant's position, if there's a track
+        self.replication_timing = (
+            None
+            if replication_timing_track is None
+            else ReplicationTimingPrior(replication_timing_track).to(self._device)
+        )
 
     def enable_context_dependent_snv_priors(self) -> None:
         self.use_context_dependent_snv_priors = True
@@ -360,6 +374,8 @@ class PosteriorModelPriors(nn.Module):
                 is_snv_b, artifact_snv_log_priors_b, log_priors_bc[:, Call.ARTIFACT]
             )
         log_priors_bc = log_priors_bc + self.log_prior_offsets_vsc[variant_types_b, prior_strata_b(batch)]
+        if self.replication_timing is not None:
+            log_priors_bc[:, Call.SOMATIC] += self.replication_timing.log_factors_b(batch)
         return torch.nn.functional.log_softmax(log_priors_bc, dim=-1)
 
     def update_priors_m_step(
@@ -371,10 +387,13 @@ class PosteriorModelPriors(nn.Module):
         posterior_totals_vsc: Tensor = None,
         counts_vs: Tensor = None,
         artifact_snv_totals_rrra=None,
+        replication_timing_totals: ReplicationTimingTotals = None,
     ):
         """
         :param posterior_totals_vsc, counts_vs: the E step's posterior totals and numbers of variants in each stratum of
             prior_strata_b of each variant type, for the strata's offsets, which are left as they are without them
+        :param replication_timing_totals: the E step's totals for the replication timing factors, which are left as they
+            are without them
         """
         # update the priors in an EM-style M step.  We'll need the counts of each call type vs variant type
         # We need to correct for all the sites that didn't enter the training data, sites with neither somatic variants
@@ -424,6 +443,9 @@ class PosteriorModelPriors(nn.Module):
                 self.artifact_snv_log_priors_rrra
             )
             set_snv_log_priors_rrra(self.artifact_snv_log_priors_rrra, log_rates_sc)
+
+        if self.replication_timing is not None and replication_timing_totals is not None:
+            self.replication_timing.m_step(replication_timing_totals)
 
     def make_priors_bar_plot(self, snv_context_totals_rrra):
         # bar plot of log priors -- data is indexed by call type name, and x ticks are variant types

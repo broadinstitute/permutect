@@ -15,6 +15,8 @@ from permutect.architecture.posterior_model_priors import DEFAULT_CONTEXT_DEPEND
 from permutect.architecture.posterior_model_priors import NUM_PRIOR_STRATA
 from permutect.architecture.posterior_model_priors import PosteriorModelPriors
 from permutect.architecture.posterior_model_priors import prior_strata_b
+from permutect.architecture.replication_timing import ReplicationTimingPrior
+from permutect.architecture.replication_timing import ReplicationTimingTrack
 from permutect.architecture.spectra.posterior_model_spectra import LEARNED_CALLS
 from permutect.architecture.spectra.posterior_model_spectra import PosteriorModelSpectra
 from permutect.architecture.spectra.seq_error_dispersion import SeqErrorDispersion
@@ -120,7 +122,7 @@ class EStepTotals:
     recording them doesn't make the CPU wait for the GPU
     """
 
-    def __init__(self, device):
+    def __init__(self, device, replication_timing: ReplicationTimingPrior = None):
         # posterior totals by variant type and call, and the somatic SNV posteriors and SNVs by context and alt base
         self.posterior_totals_vc = torch.zeros((len(Variation), len(Call)), device=device)
         # the same and the numbers of variants in each stratum of the priors, by variant type
@@ -131,6 +133,8 @@ class EStepTotals:
         self.artifact_snv_totals_rrra = PosteriorModelPriors.initialize_snv_context_totals_rrra(device=device)
         self.log_evidence = torch.zeros((), device=device)
         self.count = 0
+        # the totals of the M step of the replication timing factors of the somatic prior, if the priors have them
+        self.replication_timing_totals = None if replication_timing is None else replication_timing.new_totals()
 
     def record(self, batch: Batch, log_posteriors_bc: Tensor):
         posteriors_bc = torch.softmax(log_posteriors_bc, dim=-1).detach()
@@ -148,6 +152,8 @@ class EStepTotals:
         self.counts_vs.view(-1).index_add_(dim=0, index=cells_b, source=ones_b)
         self.log_evidence += torch.logsumexp(log_posteriors_bc.detach(), dim=1).sum()
         self.count += batch.size()
+        if self.replication_timing_totals is not None:
+            self.replication_timing_totals.record(batch, posteriors_bc)
 
     def update_priors(self, priors: PosteriorModelPriors, ignored_to_non_ignored_ratio: float):
         priors.update_priors_m_step(
@@ -158,6 +164,7 @@ class EStepTotals:
             posterior_totals_vsc=self.posterior_totals_vsc,
             counts_vs=self.counts_vs,
             artifact_snv_totals_rrra=self.artifact_snv_totals_rrra,
+            replication_timing_totals=self.replication_timing_totals,
         )
 
     def mean_log_evidence(self) -> float:
@@ -220,7 +227,7 @@ class FullPassCache:
         first_pass = self._fixed_log_lks_bc is None
         if first_pass:
             self._fixed_log_lks_bc = []
-        totals = EStepTotals(model._device)
+        totals = EStepTotals(model._device, model.priors.replication_timing)
         active_masks, somatic_masks, somatic_log_lks = [], [], []
         for batch_index, batch in enumerate(batches_on_device(self._loader, device=model._device)):
             if first_pass:
@@ -283,6 +290,7 @@ class PosteriorModel(torch.nn.Module):
         slippage_model: SlippageModel = None,
         context_dependent_artifact_priors: bool = DEFAULT_CONTEXT_DEPENDENT_ARTIFACT_PRIORS,
         seq_error_dispersion: SeqErrorDispersion = None,
+        replication_timing_track: ReplicationTimingTrack = None,
     ):
         """
         :param germline_model: from segment_pileups, for germline likelihoods.  Without one, the MAF is 1/2
@@ -294,6 +302,8 @@ class PosteriorModel(torch.nn.Module):
         flanking bases, learned like the somatic SNV priors, rather than one prior for all SNVs
         :param seq_error_dispersion: the overdispersion of the tumor's sequencing errors, which multiplies Mutect2's
         likelihood of an SNV's alt reads as errors.  Without one, it's Mutect2's alone.
+        :param replication_timing_track: a track for factors of the somatic prior (ReplicationTimingPrior), with the data's
+        contigs bound.  Without one, the somatic prior doesn't depend on position.
         """
         super(PosteriorModel, self).__init__()
 
@@ -312,6 +322,7 @@ class PosteriorModel(torch.nn.Module):
             self._device,
             slippage_model,
             context_dependent_artifact_priors=context_dependent_artifact_priors,
+            replication_timing_track=replication_timing_track,
         )
         # subtracted from the finite artifact logits of each variant type: the germline het calibration
         self.artifact_logit_shifts_v = Buffer(torch.zeros(len(Variation), device=self._device))
@@ -551,7 +562,7 @@ class PosteriorModel(torch.nn.Module):
         optimizer = torch.optim.Adam(parameters, lr=learning_rate)
         num_epochs = max(1, math.ceil(num_warmup_steps / max(len(posterior_loader), 1)))
         for epoch in trange(1, num_epochs + 1, desc="AF spectra warm-start epoch"):
-            totals = EStepTotals(self._device)
+            totals = EStepTotals(self._device, self.priors.replication_timing)
             batch: Batch
             batches = batches_on_device(posterior_loader, device=self._device)
             for batch in tqdm(batches, mininterval=10, total=len(posterior_loader)):
@@ -591,7 +602,7 @@ class PosteriorModel(torch.nn.Module):
         def e_step() -> EStepTotals:
             if cache is not None:
                 return cache.e_step(sparsity_threshold)
-            e_step_totals = EStepTotals(self._device)
+            e_step_totals = EStepTotals(self._device, self.priors.replication_timing)
             with torch.no_grad():
                 for full_pass_batch in batches_on_device(full_pass_loader, device=self._device):
                     e_step_totals.record(full_pass_batch, self.log_relative_posteriors_bc(full_pass_batch))
@@ -667,6 +678,9 @@ class PosteriorModel(torch.nn.Module):
         if self.priors.use_context_dependent_artifact_priors:
             artifact_prior_fig, _ = self.priors.make_context_priors_plot(self.priors.artifact_snv_log_priors_rrra)
             summary_writer.add_figure("log artifact SNV priors", artifact_prior_fig, step)
+        if self.priors.replication_timing is not None:
+            for name, beta in self.priors.replication_timing.betas().items():
+                summary_writer.add_scalar(f"replication timing beta {name}", beta, step)
 
         # normal artifact joint tumor-normal spectra
         # na_fig, na_axes = plt.subplots(1, len(Variation), sharex='all', sharey='all', squeeze=False)

@@ -542,6 +542,66 @@ def test_filtering_with_context_dependent_artifact_priors(tmp_path):
         assert sum(b - a > 0.01 for a, b in zip(values, values[1:])) + 1 <= NUM_PRIOR_STRATA
 
 
+def write_chr20_replication_timing_track(path, chr20_length: int = 64444167):
+    """
+    a replication timing track of 10-kb bins of chr20, of the given length, hg38's by default, whose lateness rises from
+    -2 to 2 along it
+    """
+    num_bins = math.ceil(chr20_length / 10000)
+    with open(path, "w") as file:
+        file.write(f"#contig\tchr20\t{chr20_length}\n")
+        for k in range(num_bins):
+            end = min(10000 * (k + 1), chr20_length)
+            file.write(f"chr20\t{10000 * k}\t{end}\t{-2 + 4 * k / (num_bins - 1):.4f}\n")
+
+
+def test_the_replication_timing_track_comes_from_its_argument(tmp_path):
+    # none by default, for a somatic prior that doesn't depend on position
+    path = getattr(parse_filtering_arguments(REQUIRED_FILTERING_ARGS), constants.REPLICATION_TIMING_NAME)
+    assert path is None and filter_variants.load_replication_timing_track(path) is None
+
+    track_path = tmp_path / "replication_timing.bedgraph"
+    write_chr20_replication_timing_track(track_path)
+    parsed = parse_filtering_arguments(REQUIRED_FILTERING_ARGS | {constants.REPLICATION_TIMING_NAME: str(track_path)})
+    track = filter_variants.load_replication_timing_track(getattr(parsed, constants.REPLICATION_TIMING_NAME))
+    assert track.contig_names == ["chr20"] and track.num_intervals() == 6445
+
+
+def replication_timing_filtering_args(directory, track_path, input_vcf=MUTECT2_SEQC2_WES_VCF) -> dict:
+    return {
+        constants.INPUT_NAME: input_vcf,
+        constants.TEST_DATASET_NAME: SEQC2_WES_PLAIN_TEXT_DATA,
+        constants.CONTIGS_TABLE_NAME: HG38_CONTIGS_TABLE,
+        constants.REPLICATION_TIMING_NAME: str(track_path),
+        constants.OUTPUT_NAME: str(directory / "output.vcf"),
+        constants.TENSORBOARD_DIR_NAME: str(directory / "tensorboard"),
+        constants.SPECTRUM_BATCH_SIZE_NAME: "256",
+    }
+
+
+def test_a_replication_timing_track_of_another_reference_is_an_error(tmp_path):
+    # chr20 has 63025520 bases in hg19, but 64444167 in the VCF's hg38.  filter_variants stops before it loads anything.
+    track_path = tmp_path / "replication_timing.bedgraph"
+    write_chr20_replication_timing_track(track_path, chr20_length=63025520)
+    args = replication_timing_filtering_args(tmp_path, track_path)
+    message = "Contig chr20 has length 64444167 in the input VCF .* but 63025520 in the reference of the replication"
+    with pytest.raises(ValueError, match=message):
+        filter_variants.main_without_parsing(parse_filtering_arguments(args))
+
+
+def test_filtering_with_a_replication_timing_track(tmp_path, capsys):
+    pre_filtered_vcf = run_pre_permutect_filtering(MUTECT2_SEQC2_WES_VCF, HG38_CHR20_REFERENCE)
+    track_path = tmp_path / "replication_timing.bedgraph"
+    write_chr20_replication_timing_track(track_path)
+    args = replication_timing_filtering_args(tmp_path, track_path, pre_filtered_vcf.name)
+    filter_variants.main_without_parsing(parse_filtering_arguments(args))
+    # the exome's germline variants on chr20 are enough callable sites for the factors
+    assert "Replication timing: log somatic prior per SD of lateness SNV" in capsys.readouterr().out
+    assert any(
+        v.INFO.get(filter_variants.LOG_PRIOR_INFO_KEY) is not None for v in cyvcf2.VCF(args[constants.OUTPUT_NAME])
+    )
+
+
 def contig_index_to_name_map(contigs_table) -> dict[int, str]:
     result = {}
     with open(contigs_table) as file:

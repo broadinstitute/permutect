@@ -20,6 +20,7 @@ from permutect.architecture.posterior_model import DEFAULT_SPECTRUM_LEARNING_RAT
 from permutect.architecture.posterior_model import DEFAULT_SPECTRUM_SPARSITY_THRESHOLD
 from permutect.architecture.posterior_model import PosteriorModel
 from permutect.architecture.posterior_model_priors import DEFAULT_CONTEXT_DEPENDENT_ARTIFACT_PRIORS
+from permutect.architecture.replication_timing import ReplicationTimingTrack
 from permutect.architecture.spectra.seq_error_dispersion import SeqErrorDispersion
 from permutect.data import plain_text_data
 from permutect.data.batch import Batch
@@ -245,6 +246,14 @@ def parse_arguments(argv=None):
         "binomial to the Poisson probability of its alt count (see SeqErrorDispersion).  Without it, or without enough "
         "tallies, Mutect2's alone.",
     )
+    parser.add_argument(
+        "--" + constants.REPLICATION_TIMING_NAME,
+        help="replication timing track of the VCF's reference: a bedGraph, which may be gzipped, of the lateness of "
+        "intervals, standardized so that 1 is a standard deviation later than average, after #contig header lines with "
+        "the name and length of each contig (see permutect.architecture.replication_timing).  With it, the somatic "
+        "prior of SNVs gets a factor exp(beta z) at a position of lateness z, with beta learned for the sample and the "
+        "factors averaging 1 over its germline variants.  Without it, the somatic prior doesn't depend on position.",
+    )
 
     parser.add_argument(
         "--" + constants.GERMLINE_MODE_NAME,
@@ -317,6 +326,14 @@ def load_seq_error_dispersion(proposal_stats) -> SeqErrorDispersion | None:
     return dispersion
 
 
+def load_replication_timing_track(path) -> ReplicationTimingTrack | None:
+    """the replication timing track of a bedGraph, if any"""
+    if path is None:
+        return None
+    print("reading replication timing track")
+    return ReplicationTimingTrack.read(path)
+
+
 def main_without_parsing(args):
     # default for filtering is not to retrain any of the model on test data
     training_params = parse_training_params(args, default_training_params=[])
@@ -354,6 +371,7 @@ def main_without_parsing(args):
             getattr(args, constants.DECOUPLE_TUMOR_AND_NORMAL_SLIPPAGE_NAME),
         ),
         seq_error_dispersion=load_seq_error_dispersion(getattr(args, constants.PROPOSAL_STATS_NAME)),
+        replication_timing_track=load_replication_timing_track(getattr(args, constants.REPLICATION_TIMING_NAME)),
         num_processes=getattr(args, constants.NUM_PROCESSES_NAME),
     )
 
@@ -379,6 +397,7 @@ def make_filtered_vcf(
     read_orientation_model: ReadOrientationModel = None,
     slippage_model: SlippageModel = None,
     seq_error_dispersion: SeqErrorDispersion = None,
+    replication_timing_track: ReplicationTimingTrack = None,
     num_processes: int = 1,
     spectrum_batch_size: int = None,
     num_spectrum_warmup_steps: int = DEFAULT_NUM_SPECTRUM_WARMUP_STEPS,
@@ -411,6 +430,9 @@ def make_filtered_vcf(
     slippage_model = SlippageModel() if slippage_model is None else slippage_model
     slippage_model.check_reference(*vcf_contig_lengths(input_vcf), source=f"the input VCF {input_vcf}")
     slippage_model.bind_contigs(contig_index_to_name_map)
+    if replication_timing_track is not None:
+        replication_timing_track.check_reference(*vcf_contig_lengths(input_vcf), source=f"the input VCF {input_vcf}")
+        replication_timing_track.bind_contigs(contig_index_to_name_map)
 
     device = gpu_if_available()
     report_device(device)
@@ -449,6 +471,7 @@ def make_filtered_vcf(
         read_orientation_model=read_orientation_model,
         slippage_model=slippage_model,
         seq_error_dispersion=seq_error_dispersion,
+        replication_timing_track=replication_timing_track,
     )
     posterior_data = make_posterior_data(
         annotated_dataset=annotated_dataset,
@@ -484,6 +507,8 @@ def make_filtered_vcf(
         min_germline_hets=min_germline_hets,
         min_germline_het_logit_shift=min_germline_het_logit_shift,
     )
+    if posterior_model.priors.replication_timing is not None:
+        print(posterior_model.priors.replication_timing.summary())
 
     print("Calculating optimal logit threshold")
     error_probability_thresholds = posterior_model.calculate_probability_thresholds(
