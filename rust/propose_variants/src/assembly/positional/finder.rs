@@ -27,9 +27,16 @@ use super::event::{PositionalEvent, apply, normalize};
 use super::fingerprint::{Anchors, SiteAlleles, consistency};
 use super::graph::PositionalGraph;
 use super::read::PositionalRead;
-use crate::assembly::pruning::log_odds_against_errors;
+use crate::utils::math::log_likelihood_ratio;
 
 pub const MAX_ALLELES_PER_SITE: usize = 63;
+
+/// The log odds that `alt_count` of `ref_count + alt_count` reads carry real variation rather than errors, by Mutect2's
+/// log likelihood ratio, with the reads' quality the error rate rounded to a phred quality from 1 to 93
+fn log_odds_against_errors(ref_count: usize, alt_count: usize, error_rate: f64) -> f64 {
+    let qual = (-10.0 * error_rate.log10()).round().clamp(1.0, 93.0) as u8;
+    log_likelihood_ratio(ref_count, &[qual], alt_count)
+}
 
 /// A haplotype as its events in window coordinates, sorted, with the number of fragments that support it
 #[derive(Clone, Debug, PartialEq)]

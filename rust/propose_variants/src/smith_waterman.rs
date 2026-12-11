@@ -22,9 +22,6 @@ impl SwParameters {
     }
 }
 
-/// GATK's default parameters for aligning dangling ends of assembly graphs to the reference path
-pub const STANDARD_NGS: SwParameters = SwParameters::new(25, -50, -110, -6);
-
 /// GATK's default parameters for aligning haplotypes to the reference haplotype, which strongly favor indels over
 /// substitutions
 pub const NEW_SW_PARAMETERS: SwParameters = SwParameters::new(200, -150, -260, -11);
@@ -431,8 +428,8 @@ mod tests {
         }
     }
 
-    const PARAMETERS: [SwParameters; 4] =
-        [ALIGNMENT_TO_BEST_HAPLOTYPE_SW_PARAMETERS, STANDARD_NGS, NEW_SW_PARAMETERS, ORIGINAL_DEFAULT];
+    const PARAMETERS: [SwParameters; 3] =
+        [ALIGNMENT_TO_BEST_HAPLOTYPE_SW_PARAMETERS, NEW_SW_PARAMETERS, ORIGINAL_DEFAULT];
 
     fn random_bases(random: &mut fastrand::Rng, alphabet: &[u8], length: usize) -> Vec<u8> {
         (0..length).map(|_| alphabet[random.usize(..alphabet.len())]).collect()
@@ -492,7 +489,7 @@ mod tests {
         // under which a gap costs less than a mismatch, so that a substitution at an end is better aligned as an indel
         let gap_favoring = SwParameters::new(3, -6, -4, -1);
         let mut random = fastrand::Rng::with_seed(29);
-        let mut shortcuts = [0; 5];
+        let mut shortcuts = [0; PARAMETERS.len() + 1];
         for trial in 0..5000 {
             let alphabet: &[u8] = if trial % 3 == 0 { b"AC" } else { b"ACGT" };
             let length = 2 + random.usize(..80);
@@ -520,7 +517,8 @@ mod tests {
             }
         }
         // most trials have exactly one mismatch, and the shortcut takes nearly all of them, but not when gaps are cheap
-        assert!(shortcuts[..4].iter().all(|&count| count > 2500) && shortcuts[4] == 0, "{shortcuts:?}");
+        let (fixed, cheap_gaps) = shortcuts.split_at(PARAMETERS.len());
+        assert!(fixed.iter().all(|&count| count > 2500) && cheap_gaps.iter().all(|&count| count == 0), "{shortcuts:?}");
     }
 
     /// The last column, the bottom row and the backtrack matrix of the dynamic program, filled in cell by cell in the

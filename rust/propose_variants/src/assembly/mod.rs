@@ -1,20 +1,14 @@
-//! Local assembly of the reads of an active region into haplotypes, by default with the positional assembler and
-//! otherwise with linked de Bruijn graphs, and trimming the region to the variation the haplotypes contain.
+//! Local assembly of the reads of an active region into haplotypes with the positional assembler, and trimming the
+//! region to the variation the haplotypes contain.
 
-pub mod assembler;
-pub mod dangling;
-pub mod graph;
-pub mod haplotype_finder;
-pub mod junction_trees;
 pub mod positional;
-pub mod pruning;
 pub mod result_set;
 pub mod trimmer;
 
 use std::f64::consts::LN_10;
 
 use anyhow::{Result, ensure};
-use clap::{ArgAction, Args};
+use clap::Args;
 
 use crate::genome::Interval;
 use crate::haplotype::Haplotype;
@@ -25,9 +19,8 @@ use crate::read::clipping::{
 };
 use crate::read::{Read, compare_coordinates};
 use crate::reference::CachedReference;
-use crate::smith_waterman::{ALIGNMENT_TO_BEST_HAPLOTYPE_SW_PARAMETERS, NEW_SW_PARAMETERS, STANDARD_NGS, SwParameters};
+use crate::smith_waterman::{ALIGNMENT_TO_BEST_HAPLOTYPE_SW_PARAMETERS, NEW_SW_PARAMETERS, SwParameters};
 use crate::traversal::regions::AssemblyRegion;
-use assembler::ReadThreadingAssembler;
 use positional::PositionalAssembler;
 pub use result_set::AssemblyResultSet;
 
@@ -37,54 +30,24 @@ pub const REFERENCE_PADDING_FOR_ASSEMBLY: i64 = 500;
 /// How regions are assembled and trimmed, with the names and Mutect2 defaults of GATK's arguments
 #[derive(Args, Debug, Clone)]
 pub struct AssemblyArgs {
-    /// Assemble with the positional assembler, whose k-mer graph is anchored to reference positions; `false` assembles
-    /// with linked de Bruijn graphs.  Of the arguments for de Bruijn graphs, the positional assembler uses only
-    /// --min-pruning, --disable-adaptive-pruning, --adaptive-pruning-initial-error-rate, --pruning-lod-threshold,
-    /// --min-dangling-branch-length and --max-num-haplotypes-in-population.
-    #[arg(long, default_value_t = true, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
-    pub positional_assembly: bool,
-
     /// K-mer size of the positional assembler, from 5 to 31
     #[arg(long, default_value_t = positional::DEFAULT_KMER_SIZE)]
-    pub positional_assembly_kmer_size: usize,
+    pub kmer_size: usize,
 
-    /// Accepted for compatibility with GATK; de Bruijn graphs, used with --positional-assembly false, are always linked
-    #[arg(long)]
-    pub linked_de_bruijn_graph: bool,
-
-    /// K-mer sizes of the assembly graphs, tried in increasing order
-    #[arg(long = "kmer-size", default_values_t = [10, 25])]
-    pub kmer_sizes: Vec<usize>,
-
-    /// Don't try k-mer sizes beyond those given when the graphs of those yield no haplotypes
-    #[arg(long)]
-    pub dont_increase_kmer_sizes_for_cycles: bool,
-
-    /// Allow graphs whose reference has repeated k-mers
-    #[arg(long)]
-    pub allow_non_unique_kmers_in_ref: bool,
-
-    /// Number of samples that must pass the minimum pruning multiplicity for an edge to survive pruning
-    #[arg(long, default_value_t = 1)]
-    pub num_pruning_samples: usize,
-
-    /// Minimum length of a dangling branch for recovery to be attempted
+    /// Minimum number of k-mers in a read's dangling end for it to make an event by itself; shorter ones only support
+    /// events that other reads make
     #[arg(long, default_value_t = 4)]
     pub min_dangling_branch_length: usize,
 
-    /// Recover dangling branches that fork after leaving the reference
-    #[arg(long)]
-    pub recover_all_dangling_branches: bool,
-
-    /// Maximum number of haplotypes to take from each assembly graph
+    /// Maximum number of haplotypes of a region, the reference included
     #[arg(long, default_value_t = 128)]
     pub max_num_haplotypes_in_population: usize,
 
-    /// Minimum multiplicity for chains to survive pruning when adaptive pruning is disabled
+    /// Minimum number of reads supporting an event
     #[arg(long = "min-pruning", default_value_t = 2)]
     pub min_pruning: u32,
 
-    /// Prune chains with a simple multiplicity cutoff instead of adaptively
+    /// Keep events by --min-pruning alone, without the adaptive test against sequencing errors
     #[arg(long)]
     pub disable_adaptive_pruning: bool,
 
@@ -92,22 +55,9 @@ pub struct AssemblyArgs {
     #[arg(long, default_value_t = 0.001)]
     pub adaptive_pruning_initial_error_rate: f64,
 
-    /// Natural log likelihood ratio threshold for adaptive pruning to keep a chain
+    /// Natural log likelihood ratio threshold for adaptive pruning to keep an event
     #[arg(long, default_value_t = LN_10, allow_negative_numbers = true)]
     pub pruning_lod_threshold: f64,
-
-    /// Natural log likelihood ratio threshold for adaptive pruning to seed the subgraph of good chains
-    #[arg(long, default_value_t = 4.0 * LN_10, allow_negative_numbers = true)]
-    pub pruning_seeding_lod_threshold: f64,
-
-    /// Maximum number of variants in a graph that adaptive pruning keeps
-    #[arg(long, default_value_t = 100)]
-    pub max_unpruned_variants: usize,
-
-    /// Number of bases at the end of a dangling branch that must match the reference for it to be recovered.  By
-    /// default, GATK's legacy rules apply.
-    #[arg(long)]
-    pub num_matching_bases_in_dangling_end_to_recover: Option<usize>,
 
     /// Hard clip soft-clipped bases instead of assembling them
     #[arg(long)]
@@ -124,22 +74,6 @@ pub struct AssemblyArgs {
     /// Substitutions within this distance of each other in a haplotype merge into MNPs.  0 turns MNPs off.
     #[arg(long, visible_alias = "mnp-dist", default_value_t = 1)]
     pub max_mnp_distance: usize,
-
-    /// Smith-Waterman match value for aligning dangling ends to the reference
-    #[arg(long, default_value_t = STANDARD_NGS.match_value)]
-    pub smith_waterman_dangling_end_match_value: i32,
-
-    /// Smith-Waterman mismatch penalty for aligning dangling ends to the reference
-    #[arg(long, default_value_t = STANDARD_NGS.mismatch_penalty, allow_hyphen_values = true)]
-    pub smith_waterman_dangling_end_mismatch_penalty: i32,
-
-    /// Smith-Waterman gap-open penalty for aligning dangling ends to the reference
-    #[arg(long, default_value_t = STANDARD_NGS.gap_open_penalty, allow_hyphen_values = true)]
-    pub smith_waterman_dangling_end_gap_open_penalty: i32,
-
-    /// Smith-Waterman gap-extend penalty for aligning dangling ends to the reference
-    #[arg(long, default_value_t = STANDARD_NGS.gap_extend_penalty, allow_hyphen_values = true)]
-    pub smith_waterman_dangling_end_gap_extend_penalty: i32,
 
     /// Smith-Waterman match value for aligning haplotypes to the reference
     #[arg(long, default_value_t = NEW_SW_PARAMETERS.match_value)]
@@ -190,19 +124,12 @@ pub struct AssemblyArgs {
 impl AssemblyArgs {
     /// Check the arguments
     pub fn validate(&self) -> Result<()> {
-        ensure!(!self.kmer_sizes.is_empty() && self.kmer_sizes.iter().all(|&k| k > 0), "--kmer-size must be positive");
+        ensure!((5..=31).contains(&self.kmer_size), "--kmer-size must be from 5 to 31");
+        ensure!(self.min_pruning > 0, "--min-pruning must be at least 1");
         ensure!(
-            (5..=31).contains(&self.positional_assembly_kmer_size),
-            "--positional-assembly-kmer-size must be from 5 to 31"
+            self.disable_adaptive_pruning || self.adaptive_pruning_initial_error_rate < 1.0,
+            "--adaptive-pruning-initial-error-rate must be below 1"
         );
-        if self.positional_assembly {
-            ensure!(self.min_pruning > 0, "positional assembly needs a --min-pruning of at least 1");
-            ensure!(
-                self.disable_adaptive_pruning || self.adaptive_pruning_initial_error_rate < 1.0,
-                "positional assembly needs an --adaptive-pruning-initial-error-rate below 1"
-            );
-        }
-        ensure!(self.num_pruning_samples > 0, "--num-pruning-samples must be positive");
         ensure!(self.max_num_haplotypes_in_population > 0, "--max-num-haplotypes-in-population must be positive");
         ensure!(
             self.adaptive_pruning_initial_error_rate > 0.0,
@@ -213,15 +140,6 @@ impl AssemblyArgs {
             "padding around events must not be negative"
         );
         Ok(())
-    }
-
-    pub fn dangling_end_sw_parameters(&self) -> SwParameters {
-        SwParameters::new(
-            self.smith_waterman_dangling_end_match_value,
-            self.smith_waterman_dangling_end_mismatch_penalty,
-            self.smith_waterman_dangling_end_gap_open_penalty,
-            self.smith_waterman_dangling_end_gap_extend_penalty,
-        )
     }
 
     pub fn haplotype_to_reference_sw_parameters(&self) -> SwParameters {
@@ -258,16 +176,12 @@ pub fn assemble_reads(
     let full_reference_with_padding = reference.bases(&padded_reference_loc)?.to_vec();
     let reference_haplotype = create_reference_haplotype(&region, &full_reference_with_padding, padded_reference_loc);
 
-    let alt_haplotypes = if args.positional_assembly {
-        PositionalAssembler::new(args).assemble(
-            &region.reads,
-            &reference_haplotype,
-            &full_reference_with_padding,
-            padded_reference_loc.start,
-        )?
-    } else {
-        ReadThreadingAssembler::new(args).assemble(&region.reads, &reference_haplotype)?
-    };
+    let alt_haplotypes = PositionalAssembler::new(args).assemble(
+        &region.reads,
+        &reference_haplotype,
+        &full_reference_with_padding,
+        padded_reference_loc.start,
+    )?;
     Ok(AssemblyResultSet::new(
         reference_haplotype,
         alt_haplotypes,
@@ -324,35 +238,7 @@ pub fn finalize_region(region: &mut AssemblyRegion, args: &AssemblyArgs) {
 }
 
 #[cfg(test)]
-mod testing {
-    use super::graph::ReadThreadingGraph;
-
-    /// A reference without repeated 5-mers, for small graphs
-    pub const REFERENCE: &[u8] = b"GACTACGTATTGCATCCTAGCAAGTCGATTCAGCATTAGG";
-
-    /// The graph of a reference and of the reads of one sample, with one pruning sample and no minimum base quality
-    pub fn graph_of<'a>(kmer_size: usize, reference: &'a [u8], reads: &[&'a [u8]]) -> ReadThreadingGraph<'a> {
-        let mut graph = ReadThreadingGraph::new(kmer_size, 1, 0, reference);
-        for &read in reads {
-            graph.add_sequence(0, read);
-        }
-        graph.thread_reads();
-        graph
-    }
-
-    /// Bases with substitutions at some positions: an A becomes a C, and any other base an A
-    pub fn with_snps(bases: &[u8], positions: &[usize]) -> Vec<u8> {
-        let mut mutated = bases.to_vec();
-        for &position in positions {
-            mutated[position] = if mutated[position] == b'A' { b'C' } else { b'A' };
-        }
-        mutated
-    }
-}
-
-#[cfg(test)]
 mod tests {
-    use super::testing::with_snps;
     use super::trimmer::AssemblyRegionTrimmer;
     use super::*;
     use crate::haplotype::Event;
@@ -371,15 +257,21 @@ mod tests {
         TestArgs::parse_from(["test"]).assembly
     }
 
+    /// Bases with substitutions at some positions: an A becomes a C, and any other base an A
+    fn with_snps(bases: &[u8], positions: &[usize]) -> Vec<u8> {
+        let mut mutated = bases.to_vec();
+        for &position in positions {
+            mutated[position] = if mutated[position] == b'A' { b'C' } else { b'A' };
+        }
+        mutated
+    }
+
     #[test]
     fn default_arguments_are_mutect2s() {
         let args = default_args();
-        assert!(args.positional_assembly);
-        assert_eq!(args.positional_assembly_kmer_size, 10);
-        assert_eq!(args.kmer_sizes, vec![10, 25]);
+        assert_eq!(args.kmer_size, 10);
         assert_eq!(args.max_mnp_distance, 1);
         assert_eq!(args.min_base_quality_score, 10);
-        assert_eq!(args.dangling_end_sw_parameters(), STANDARD_NGS);
         assert_eq!(args.haplotype_to_reference_sw_parameters(), NEW_SW_PARAMETERS);
         assert_eq!(args.pruning_lod_threshold, LN_10);
         assert!(args.validate().is_ok());
@@ -387,20 +279,13 @@ mod tests {
             "test",
             "--kmer-size",
             "15",
-            "--smith-waterman-dangling-end-mismatch-penalty",
+            "--smith-waterman-haplotype-to-reference-mismatch-penalty",
             "-40",
-            "--positional-assembly",
-            "false",
         ])
         .assembly;
-        assert_eq!(args.kmer_sizes, vec![15]);
-        assert_eq!(args.dangling_end_sw_parameters().mismatch_penalty, -40);
-        assert!(!args.positional_assembly);
-        // as in GATK, a boolean argument without a value is true
-        assert!(
-            TestArgs::parse_from(["test", "--positional-assembly", "--kmer-size", "15"]).assembly.positional_assembly
-        );
-        let args = TestArgs::parse_from(["test", "--positional-assembly-kmer-size", "40"]).assembly;
+        assert_eq!(args.kmer_size, 15);
+        assert_eq!(args.haplotype_to_reference_sw_parameters().mismatch_penalty, -40);
+        let args = TestArgs::parse_from(["test", "--kmer-size", "40"]).assembly;
         assert!(args.validate().is_err());
     }
 
@@ -441,13 +326,7 @@ mod tests {
 
     #[test]
     fn assembling_a_snp_and_a_deletion() {
-        // with either assembler
-        for positional_assembly in [true, false] {
-            assemble_a_snp_and_a_deletion(&AssemblyArgs { positional_assembly, ..default_args() });
-        }
-    }
-
-    fn assemble_a_snp_and_a_deletion(args: &AssemblyArgs) {
+        let args = &default_args();
         let dir = tempfile::tempdir().unwrap();
         let contig = pseudorandom_bases(2000, 7);
         let fasta = write_fasta(dir.path(), &[("chr1", &contig)]);
@@ -524,7 +403,7 @@ mod tests {
                     }
                 }
                 let mut read =
-                    read(&format!("{sample}-{index}"), 1 + offset as i64, &format!("{read_length}M"), &bases);
+                    read(&format!("{sample}-{seed}-{index}"), 1 + offset as i64, &format!("{read_length}M"), &bases);
                 read.sample = sample;
                 read
             })
@@ -533,28 +412,53 @@ mod tests {
 
     #[test]
     fn assembling_noisy_reads_of_two_samples() {
-        // a graph with many error branches, dangling ends and junction trees yields the true haplotypes, aligned to the
-        // reference, which score better than the few others
+        // reads with an error in 40 bases yield the true haplotypes, aligned to the reference, and no errors.  Phase is
+        // known only within a read, so true events further apart than reads are also combined otherwise.
         let reference = pseudorandom_bases(300, 11);
-        let snps = with_snps(&reference, &[100, 130, 160]);
+        let snp_positions = [100, 130, 160];
+        let snps = with_snps(&reference, &snp_positions);
         let mut deletion = reference.clone();
         deletion.drain(220..223);
         let mut reads = noisy_reads(&reference, 40, 70, 40, 1, 1);
         reads.extend(noisy_reads(&snps, 25, 70, 40, 1, 2));
-        reads.extend(noisy_reads(&deletion, 20, 70, 40, 1, 3));
+        // enough reads of the deletion that those spanning it outweigh so many errors
+        reads.extend(noisy_reads(&deletion, 30, 70, 40, 1, 3).into_iter().map(|mut read| {
+            // aligned with the deletion, and those after it start 3 bases later
+            let offset = (read.start - 1) as usize;
+            if offset < 220 && offset + 70 > 220 {
+                read.cigar = format!("{}M3D{}M", 220 - offset, offset + 70 - 220).parse().unwrap();
+            } else if offset >= 220 {
+                read.start += 3;
+            }
+            read
+        }));
         reads.extend(noisy_reads(&reference, 40, 70, 40, 0, 4));
         reads.extend(noisy_reads(&snps, 6, 70, 40, 0, 5));
         let cigar = Cigar(vec![CigarElement::new(CigarOp::M, reference.len())]);
         let reference_haplotype = Haplotype::new(reference.clone(), true, Interval::new(0, 1, 300), &cigar, 0);
-        let mut haplotypes =
-            ReadThreadingAssembler::new(&default_args()).assemble(&reads, &reference_haplotype).unwrap();
+        let haplotypes =
+            PositionalAssembler::new(&default_args()).assemble(&reads, &reference_haplotype, &reference, 1).unwrap();
         assert!(haplotypes.len() < 10, "{} haplotypes", haplotypes.len());
-        haplotypes.sort_by(|a, b| b.score.total_cmp(&a.score));
-        let mut best: Vec<(&[u8], String)> =
-            haplotypes[..2].iter().map(|haplotype| (&haplotype.bases[..], haplotype.cigar.to_string())).collect();
-        best.sort();
-        let mut expected = vec![(&snps[..], "300M".to_string()), (&deletion[..], "220M3D77M".to_string())];
-        expected.sort();
-        assert_eq!(best, expected);
+        // every haplotype is some of the SNPs, with or without the deletion
+        let combinations: Vec<(Vec<u8>, &str)> = (0..16)
+            .map(|mask: usize| {
+                let positions: Vec<usize> =
+                    (0..3).filter(|&snp| mask & (1 << snp) != 0).map(|snp| snp_positions[snp]).collect();
+                let mut bases = with_snps(&reference, &positions);
+                if mask & 8 == 0 {
+                    (bases, "300M")
+                } else {
+                    bases.drain(220..223);
+                    (bases, "220M3D77M")
+                }
+            })
+            .collect();
+        let found: Vec<(Vec<u8>, String)> =
+            haplotypes.iter().map(|haplotype| (haplotype.bases.clone(), haplotype.cigar.to_string())).collect();
+        for haplotype in &found {
+            assert!(combinations.iter().any(|(bases, cigar)| (bases, *cigar) == (&haplotype.0, &haplotype.1[..])));
+        }
+        assert!(found.contains(&(snps, "300M".to_string())));
+        assert!(found.contains(&(deletion, "220M3D77M".to_string())));
     }
 }

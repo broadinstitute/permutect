@@ -1,5 +1,5 @@
-//! The positional assembler, a local assembler whose kmer graph is anchored to reference positions instead of a de
-//! Bruijn graph, as GATK Mutect2's `--positional-assembly`.
+//! The positional assembler, a local assembler whose kmer graph is anchored to reference positions instead of
+//! Mutect2's de Bruijn graphs, after GATK's `db_7_augmented_assembly` branch.
 //!
 //! Read kmers join graph nodes only in increasing order of rank, roughly the reference position, so the graph is acyclic
 //! for any kmer size and needs no larger kmers in repeats.  Haplotypes are not paths through the graph: the graph only
@@ -30,7 +30,7 @@ use finder::{AssembledHaplotype, Statistics, find_haplotypes};
 use read::PositionalRead;
 
 pub const DEFAULT_KMER_SIZE: usize = 10;
-/// Haplotypes must span at least this many reference bases, as those of the read-threading assembler
+/// Haplotypes must span at least this many reference bases, as those of Mutect2's read-threading assembler
 const MIN_HAPLOTYPE_REFERENCE_LENGTH: usize = 30;
 /// How far (in bases) a repeated kmer may join a node from where the read expects it
 const DELTA: f64 = 40.0;
@@ -71,10 +71,10 @@ pub struct Parameters {
 }
 
 impl Parameters {
-    /// The positional assembler's parameters, pruning events as the read-threading assembler prunes its graph
+    /// The positional assembler's parameters, pruning events as Mutect2's read-threading assembler prunes its graph
     pub fn new(args: &AssemblyArgs) -> Self {
         Self {
-            k: args.positional_assembly_kmer_size,
+            k: args.kmer_size,
             delta: DELTA,
             max_jump: MAX_JUMP,
             lookahead: LOOKAHEAD,
