@@ -497,8 +497,9 @@ task PermutectFiltering {
     }
 
     Int num_cpus = select_first([cpu, 4])
-    # In training, 2 DataLoader workers were as fast as more, and without them it was 16% slower.  They and the main process
-    # need at least 4 CPUs (2 cores).
+    # In filtering a WGS on a T4 with 4 vCPUs (December 2026), the artifact model's pass over the test data took 21 s with
+    # 2 DataLoader workers, 21 s with 3 or 4, 26 s with 1 and 38 s with none; in training, too, 2 were as fast as more.
+    # They and the main process need at least 4 CPUs (2 cores).
     Int num_dataloader_workers = select_first([num_workers, if num_cpus >= 4 then 2 else 0])
 
     # Without mem, an estimate of the peak memory from measurements in November 2026, plus 1.5 GB of margin:
