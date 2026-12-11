@@ -6,6 +6,7 @@ import pytest
 import torch
 from matplotlib import pyplot as plt
 from scipy.special import betainc
+from scipy.stats import binom
 
 from permutect.architecture.spectra.artifact_spectra import BACKGROUND_WEIGHT_BOUNDS
 from permutect.architecture.spectra.artifact_spectra import INITIAL_BACKGROUND_WEIGHT
@@ -13,11 +14,20 @@ from permutect.architecture.spectra.artifact_spectra import MAX_BETA_PARAMETER
 from permutect.architecture.spectra.artifact_spectra import MAX_CONCENTRATION
 from permutect.architecture.spectra.artifact_spectra import ArtifactSpectra
 from permutect.architecture.spectra.normal_artifact_spectrum import NormalArtifactSpectrum
+from permutect.architecture.spectra.somatic_spectrum import HIGH_PEAK
+from permutect.architecture.spectra.somatic_spectrum import LOW_PEAK
+from permutect.architecture.spectra.somatic_spectrum import MAX_PEAK_CONCENTRATION
 from permutect.architecture.spectra.somatic_spectrum import MIN_DETECTION_PROBABILITY
+from permutect.architecture.spectra.somatic_spectrum import MIN_PEAK_CONCENTRATION
+from permutect.architecture.spectra.somatic_spectrum import UNIFORM
 from permutect.architecture.spectra.somatic_spectrum import SomaticSpectrum
+from permutect.architecture.spectra.somatic_spectrum import peak_beta_parameters
 from permutect.architecture.spectra.spectrum import allele_fraction_grid
 from permutect.architecture.spectra.spectrum import smeared_densities
+from permutect.misc_utils import backpropagate
 from permutect.utils.enums import Variation
+from permutect.utils.stats_utils import beta_binomial_log_lk
+from permutect.utils.stats_utils import uniform_binomial_log_lk
 
 matplotlib.use("Agg")
 
@@ -68,22 +78,25 @@ def test_fit_improves_the_likelihood():
 @pytest.mark.parametrize("min_alt_count", [0, 1, 4])
 def test_undetected_per_variant_matches_binomial_sums(min_alt_count):
     # each cluster's chance of fewer than min_alt_count alt reads, and each variant's cluster responsibilities, from the
-    # binomial distribution averaged over the cluster's allele fractions, uniform on [x1, x2]: the integral of
-    # Binom(k | n, p) over [x1, x2] is [I_x2(k + 1, n - k + 1) - I_x1(k + 1, n - k + 1)] / (n + 1), I being the
-    # regularized incomplete beta function
+    # binomial distribution averaged over the cluster's allele fractions, uniform on [x1, x2] with all the shape weight
+    # on the uniform: the integral of Binom(k | n, p) over [x1, x2] is
+    # [I_x2(k + 1, n - k + 1) - I_x1(k + 1, n - k + 1)] / (n + 1), I being the regularized incomplete beta function, and
+    # at a MAF of 1/2, where x1 = x2, the average is the binomial at x1
     spectrum = SomaticSpectrum(num_components=3)
     depths, alt_counts = torch.tensor([10, 30, 30, 200, 5]), torch.tensor([2, 3, 12, 40, 4])
     mafs = torch.tensor([0.5, 0.3, 0.0, 0.2, 0.0])
     with torch.no_grad():
+        spectrum.parametrizations.log_shape_weights_s.original.copy_(torch.tensor([-100.0, -100.0, 0.0]))
         result = spectrum.undetected_per_variant_b(depths, alt_counts, mafs, min_alt_count).numpy()
         cell_fractions, weights = spectrum.cf_k.double().numpy(), torch.exp(spectrum.log_weights_k).numpy()
 
     def mean_binomial_k(alt_count, depth, x1_k, x2_k):
+        if np.all(x1_k == x2_k):
+            return binom.pmf(alt_count, depth, x1_k)
         a, b = alt_count + 1, depth - alt_count + 1
         return (betainc(a, b, x2_k) - betainc(a, b, x1_k)) / ((depth + 1) * (x2_k - x1_k))
 
     for depth, alt_count, maf, undetected in zip(depths.tolist(), alt_counts.tolist(), mafs.tolist(), result):
-        maf = min(maf, 0.49)
         x1_k, x2_k = cell_fractions * maf, cell_fractions * (1 - maf)
         responsibilities_k = weights * mean_binomial_k(alt_count, depth, x1_k, x2_k)
         responsibilities_k /= responsibilities_k.sum()
@@ -93,6 +106,78 @@ def test_undetected_per_variant_matches_binomial_sums(min_alt_count):
         detection_probs_k = np.maximum(1 - undetected_probs_k, MIN_DETECTION_PROBABILITY)
         expected = np.sum(responsibilities_k * undetected_probs_k / detection_probs_k)
         assert undetected == pytest.approx(expected, rel=1e-4, abs=1e-6)
+
+
+def test_the_uniform_shape_alone_is_the_plain_uniform_spectrum():
+    # with all the shape weight on the uniform, each component is c_k Uniform[f, 1 - f]
+    spectrum = SomaticSpectrum(num_components=3)
+    with torch.no_grad():
+        spectrum.parametrizations.log_shape_weights_s.original.copy_(torch.tensor([-100.0, -100.0, 0.0]))
+    depths = torch.tensor([30.0, 100.0, 50.0, 200.0])
+    alt_counts = torch.tensor([5.0, 40.0, 0.0, 30.0])
+    mafs = torch.tensor([0.2, 0.5, 0.0, 0.33])
+
+    mafs_b1, cf_1k = mafs.view(-1, 1), spectrum.cf_k.view(1, -1)
+    uniform_bk = uniform_binomial_log_lk(
+        depths.view(-1, 1), alt_counts.view(-1, 1), mafs_b1 * cf_1k, (1 - mafs_b1) * cf_1k
+    )
+    non_background_b = torch.logsumexp(spectrum.log_weights_k.view(1, -1) + uniform_bk, dim=-1)
+    background_b = beta_binomial_log_lk(depths, alt_counts, torch.tensor([1.0]), torch.tensor([1.0]))
+    expected_b = torch.logaddexp(math.log(1 - 1e-4) + non_background_b, math.log(1e-4) + background_b)
+    assert torch.allclose(spectrum.forward(depths, alt_counts, mafs), expected_b, atol=1e-5)
+
+
+def test_the_fit_learns_peaks_at_the_ends():
+    # A pure tumor's segments with one copy of the minor haplotype and 1 to 4 of the major: 70% of variants are on one
+    # copy, at u = f, and 30% on every copy of the major haplotype, at u = 1 - f
+    torch.manual_seed(0)
+    n = 3000
+    mafs = 1 / torch.randint(2, 6, (n,)).float()
+    fractions = torch.where(torch.rand(n) < 0.7, mafs, 1 - mafs)
+    depths = torch.full((n,), 200.0)
+    alt_counts = torch.distributions.Binomial(depths, fractions).sample()
+
+    spectrum = SomaticSpectrum(num_components=3)
+    optimizer = torch.optim.Adam(spectrum.parameters(), lr=0.1)
+    for _ in range(300):
+        backpropagate(optimizer, -torch.mean(spectrum.forward(depths, alt_counts, mafs)))
+    weights = torch.exp(spectrum.log_shape_weights_s).tolist()
+    assert weights[LOW_PEAK] == pytest.approx(0.7, abs=0.05)
+    assert weights[HIGH_PEAK] == pytest.approx(0.3, abs=0.05)
+    assert weights[UNIFORM] < 0.05
+
+
+def test_no_low_peak_below_the_minimum_maf():
+    # In LOH the low peak would be at an allele fraction of about 0, so there its weight doesn't matter: only the ratio
+    # of the other two shapes' weights does
+    depths = torch.full((4,), 50.0)
+    alt_counts = torch.tensor([0.0, 1.0, 10.0, 40.0])
+    spectrum, other = SomaticSpectrum(num_components=3), SomaticSpectrum(num_components=3)
+    with torch.no_grad():
+        other.parametrizations.log_shape_weights_s.original[LOW_PEAK] += 3
+    loh = torch.zeros(4)
+    assert torch.allclose(spectrum.forward(depths, alt_counts, loh), other.forward(depths, alt_counts, loh))
+    imbalanced = torch.full((4,), 0.2)
+    assert not torch.allclose(
+        spectrum.forward(depths, alt_counts, imbalanced), other.forward(depths, alt_counts, imbalanced)
+    )
+
+
+def test_the_peaks_are_unimodal_at_any_concentration():
+    # alpha and beta at least 1 for modes anywhere in [0, 1], so no peak is the U shape that puts density at allele
+    # fractions 0 and 1; at concentration 2 a peak is the uniform, which MIN_PEAK_CONCENTRATION keeps the fit well above
+    assert 2 < MIN_PEAK_CONCENTRATION < MAX_PEAK_CONCENTRATION
+    modes = torch.linspace(0, 1, 101)
+    for kappa in (2.0, 2.5, 10.0, MIN_PEAK_CONCENTRATION, MAX_PEAK_CONCENTRATION):
+        alpha, beta = peak_beta_parameters(modes, torch.tensor(kappa))
+        assert torch.all(alpha >= 1) and torch.all(beta >= 1)
+        assert torch.allclose(alpha + beta, torch.tensor(kappa))
+        interior = (modes > 0) & (modes < 1)
+        if kappa > 2:
+            # the mode of a beta with alpha, beta > 1 is (alpha - 1) / (alpha + beta - 2)
+            assert torch.allclose(((alpha - 1) / (alpha + beta - 2))[interior], modes[interior], atol=1e-6)
+    alpha, beta = peak_beta_parameters(modes, torch.tensor(2.0))
+    assert torch.allclose(alpha, torch.ones_like(alpha)) and torch.allclose(beta, torch.ones_like(beta))
 
 
 def test_artifact_spectra_concentrations_are_bounded():

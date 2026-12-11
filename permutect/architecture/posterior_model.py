@@ -655,6 +655,7 @@ class PosteriorModel(torch.nn.Module):
             f"AF spectra: {num_epochs} warm-start epochs ({warm_start_seconds:.1f} s), then {iteration} EM iterations "
             f"({em_seconds:.1f} s), {outcome}{sparsity}"
         )
+        print(f"Somatic spectrum: {self.spectra.somatic_spectrum.describe()}")
         if summary_writer is not None:
             self.plot_spectra_and_priors(summary_writer, totals.snv_context_totals_rrra, num_epochs + iteration)
         return iteration, converged
