@@ -7,7 +7,6 @@ from torch.utils.tensorboard import SummaryWriter
 
 from permutect.architecture.artifact_model import ArtifactModel
 from permutect.architecture.artifact_model import load_model
-from permutect.data.batch import Batch
 from permutect.data.memory_mapped_data import MemoryMappedData
 from permutect.data.reads_dataset import ReadsDataset
 from permutect.test.host_reads import permutect_calls
@@ -16,6 +15,7 @@ from permutect.test.test_file_names import RELEASE_ARTIFACT_MODEL
 from permutect.training import model_training
 from permutect.training.balancer import Balancer
 from permutect.training.downsampler import Downsampler
+from permutect.training.downsampler import DownsamplingCollate
 from permutect.utils.enums import Epoch
 
 
@@ -38,6 +38,7 @@ def run_validation_epoch(memory_mapped_data, tensorboard_dir, monkeypatch, epoch
     balancer = Balancer(num_sources=num_sources, device=device).to(device=device, dtype=model._dtype)
     downsampler = Downsampler(num_sources=num_sources).to(device=device, dtype=model._dtype)
     downsampler.optimize_downsampling_balance(train_dataset.count_totals_slvcd.to(device=device))
+    collate = DownsamplingCollate(downsampler, model_training.DOWNSAMPLINGS_PER_BATCH)
     balancer_state_before = {name: tensor.clone() for name, tensor in balancer.state_dict().items()}
 
     evaluations = []
@@ -54,7 +55,6 @@ def run_validation_epoch(memory_mapped_data, tensorboard_dir, monkeypatch, epoch
         balancer,
         checkpoint=None,
         device=device,
-        downsampler=downsampler,
         epoch=epoch,
         epoch_type=Epoch.VALID,
         epochs_per_evaluation=epochs_per_evaluation,
@@ -62,10 +62,10 @@ def run_validation_epoch(memory_mapped_data, tensorboard_dir, monkeypatch, epoch
         model=model,
         num_sources=num_sources,
         summary_writer=SummaryWriter(tensorboard_dir),
-        train_loader=train_dataset.make_data_loader(batch_size=64),
+        train_loader=train_dataset.make_data_loader(batch_size=64, collate_fn=collate),
         train_optimizer=None,
         train_scheduler=None,
-        valid_loader=valid_dataset.make_data_loader(batch_size=64),
+        valid_loader=valid_dataset.make_data_loader(batch_size=64, collate_fn=collate),
     )
 
     balancer_changed = any(
@@ -104,15 +104,18 @@ def test_validation_records_no_autograd_graph(memory_mapped_data, tmp_path, monk
     assert logits_require_grad and not any(logits_require_grad)
 
 
-def count_permutect_item_calls(memory_mapped_data, num_batches: int, tensorboard_dir, monkeypatch) -> int:
+def count_permutect_value_reads(memory_mapped_data, num_batches: int, tensorboard_dir, monkeypatch) -> int:
     """
-    the number of .item() calls by permutect's own code in a training epoch with num_batches batches of 16 data
+    the number of .item() and .tolist() calls by permutect's own code in a training epoch with num_batches batches of 16
+    data, whose downsamplings were drawn beforehand, as the DataLoader's workers draw them
     """
     device = torch.device("cpu")
     model = load_model(RELEASE_ARTIFACT_MODEL, device=device)
     data = list(itertools.islice(memory_mapped_data.generate(), 16 * num_batches))
+    collate = DownsamplingCollate(Downsampler(num_sources=1), model_training.DOWNSAMPLINGS_PER_BATCH)
+    batches = [collate(data[n * 16 : (n + 1) * 16]) for n in range(num_batches)]
     optimizer = torch.optim.AdamW(model.parameters())
-    with permutect_calls(monkeypatch, "item") as calls:
+    with permutect_calls(monkeypatch, "item", "tolist") as calls:
         # not the first epoch, which doesn't report very large losses, nor one that makes plots
         model_training.train_one_epoch(
             Balancer(num_sources=1, device=device),
@@ -120,7 +123,6 @@ def count_permutect_item_calls(memory_mapped_data, num_batches: int, tensorboard
                 save_checkpoint_if_needed=lambda *a: None, load_checkpoint_if_needed=lambda *a: None
             ),
             device=device,
-            downsampler=Downsampler(num_sources=1),
             epoch=2,
             epoch_type=Epoch.TRAIN,
             epochs_per_evaluation=5,
@@ -128,7 +130,7 @@ def count_permutect_item_calls(memory_mapped_data, num_batches: int, tensorboard
             model=model,
             num_sources=1,
             summary_writer=SummaryWriter(tensorboard_dir),
-            train_loader=[Batch(data[n * 16 : (n + 1) * 16]) for n in range(num_batches)],
+            train_loader=batches,
             train_optimizer=optimizer,
             train_scheduler=model_training.cosine_decay_schedule(optimizer, 3, 2 * num_batches),
             valid_loader=None,
@@ -137,10 +139,11 @@ def count_permutect_item_calls(memory_mapped_data, num_batches: int, tensorboard
 
 
 def test_training_reads_no_values_for_each_batch(memory_mapped_data, tmp_path, monkeypatch):
-    # .item() makes the CPU wait for the GPU, so permutect's training code reads values once per epoch, not for each
-    # batch.  PyTorch's optimizers also call .item() every step, but on step counters on the CPU, which don't wait.
-    one_batch = count_permutect_item_calls(memory_mapped_data, 1, tmp_path / "one", monkeypatch)
-    assert count_permutect_item_calls(memory_mapped_data, 3, tmp_path / "three", monkeypatch) == one_batch
+    # .item() and .tolist() make the CPU wait for the GPU, so permutect's training code reads values once per epoch,
+    # not for each batch.  PyTorch's optimizers also call .item() every step, but on step counters on the CPU, which
+    # don't wait.
+    one_batch = count_permutect_value_reads(memory_mapped_data, 1, tmp_path / "one", monkeypatch)
+    assert count_permutect_value_reads(memory_mapped_data, 3, tmp_path / "three", monkeypatch) == one_batch
 
 
 def test_the_learning_rate_is_constant_then_decays_along_a_cosine():
