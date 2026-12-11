@@ -3,6 +3,7 @@ import math
 import pytest
 import torch
 
+from permutect.slippage import bulk_slip_rates
 from permutect.slippage.bulk_slip_rates import EASY
 from permutect.slippage.bulk_slip_rates import HARD
 from permutect.slippage.bulk_slip_rates import MAX_CONCENTRATION
@@ -85,6 +86,22 @@ def test_binomial_slips_have_a_high_concentration_at_most_the_maximum(seed):
     slips_s = torch.binomial(torch.full((5000,), 100.0), torch.full((5000,), 0.02), generator=generator).long()
     _, concentration = fit_beta_binomial(slips_s, torch.full_like(slips_s, 100))
     assert 1000 < concentration <= MAX_CONCENTRATION
+
+
+def test_a_diverged_start_loses_to_the_others(monkeypatch):
+    """a first start that runs off to NaN isn't kept over the starts that converge (it was, under torch 2.9.0)"""
+    monkeypatch.setattr(bulk_slip_rates, "INITIAL_CONCENTRATIONS", (math.inf, 30.0, 300.0))
+    slips_s = simulated_slips(0.01, 30.0, 20000, 100).long()
+    mean, concentration = fit_beta_binomial(slips_s, torch.full_like(slips_s, 100))
+    assert mean == pytest.approx(0.01, rel=0.05)
+    assert concentration == pytest.approx(30.0, rel=0.2)
+
+
+def test_a_fit_whose_every_start_diverges_fails(monkeypatch):
+    monkeypatch.setattr(bulk_slip_rates, "INITIAL_CONCENTRATIONS", (math.inf,))
+    slips_s = simulated_slips(0.01, 30.0, 2000, 100).long()
+    with pytest.raises(RuntimeError, match="diverged"):
+        fit_beta_binomial(slips_s, torch.full_like(slips_s, 100))
 
 
 def str_counts_with_slips(unit_length: int, length: int, slips_s, depth: int = 100):
