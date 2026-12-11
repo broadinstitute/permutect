@@ -76,6 +76,38 @@ impl HmmRead<'_> {
     }
 }
 
+/// The log10 probability of a read's ungapped alignment to haplotype bases of its length, as the PairHMM's model gives
+/// it but without the 1/L start prior: from the initial deletion state into the match state at the first base, match
+/// to match into each later one, and each base's emission.  Given a haplotype that has these bases where the read is
+/// aligned, and no other differences near, a read has this likelihood less log10 L but for the small chance of its
+/// gapped alignments.  `None` if its mismatches cost it more than `max_mismatch_cost`, the log10 likelihood its
+/// mismatching bases lose against matching.
+pub fn ungapped_log10_likelihood(read: &HmmRead, haplotype_bases: &[u8], max_mismatch_cost: f64) -> Option<f64> {
+    assert_eq!(
+        read.bases.len(),
+        haplotype_bases.len(),
+        "an ungapped alignment covers a haplotype base for each read base"
+    );
+    let mut log10_likelihood = 0.0;
+    let mut mismatch_cost = 0.0;
+    let bases = read.bases.iter().zip(haplotype_bases);
+    for (r, (probabilities, (&base, &haplotype_base))) in read.base_probabilities().zip(bases).enumerate() {
+        let emission = if base == haplotype_base || base == b'N' || haplotype_base == b'N' {
+            probabilities.match_prior
+        } else {
+            mismatch_cost += (probabilities.match_prior / probabilities.mismatch_prior).log10();
+            if mismatch_cost > max_mismatch_cost {
+                return None;
+            }
+            probabilities.mismatch_prior
+        };
+        let transitions = &probabilities.transitions;
+        let transition = if r == 0 { transitions.gap_to_match } else { transitions.match_to_match };
+        log10_likelihood += (emission * transition).log10();
+    }
+    Some(log10_likelihood)
+}
+
 /// The PairHMM, with the working memory of its dynamic program
 #[derive(Clone, Debug, Default)]
 pub struct PairHmm {

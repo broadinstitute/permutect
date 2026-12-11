@@ -18,7 +18,7 @@ use crate::genome::{Contigs, Interval};
 use crate::genotyping::population_af::annotate_other_allele_frequencies;
 use crate::genotyping::{RegionResources, SomaticGenotyper};
 use crate::given_alleles::GivenAlleles;
-use crate::likelihoods::engine::ReadLikelihoodEngine;
+use crate::likelihoods::engine::{PairHmmSkips, ReadLikelihoodEngine};
 use crate::permutect::revert::{GermlineAllele, revert_allele};
 use crate::permutect::{NonArtifacts, PermutectFeaturizer, RegionRecords};
 use crate::read::fragment::clean_overlapping_read_pairs;
@@ -200,11 +200,17 @@ impl<'a> RegionCaller<'a> {
         genotyping_region.reads.retain(|read| read.len() >= MINIMUM_READ_LENGTH_AFTER_TRIMMING);
         let active_span = genotyping_region.span;
         let reads: Vec<Arc<_>> = std::mem::take(&mut genotyping_region.reads).into_iter().map(Arc::new).collect();
-        let mut likelihoods = self
-            .likelihood_engine
-            .compute_read_likelihoods(assembly.haplotypes().to_vec(), split_by_sample(reads, self.number_of_samples));
-        likelihoods.switch_to_natural_log();
         let reference_start = assembly.padded_reference_loc().start;
+        let margin = self.args.likelihoods.pairhmm_skip_margin;
+        let skips = (margin > 0).then(|| {
+            PairHmmSkips::new(assembly.haplotypes(), assembly.full_reference_with_padding(), reference_start, margin)
+        });
+        let mut likelihoods = self.likelihood_engine.compute_read_likelihoods(
+            assembly.haplotypes().to_vec(),
+            split_by_sample(reads, self.number_of_samples),
+            skips.as_ref(),
+        );
+        likelihoods.switch_to_natural_log();
         realignment::realign_reads_to_best_haplotypes(
             &mut likelihoods,
             assembly.reference_haplotype(),

@@ -10,9 +10,10 @@ use std::sync::Arc;
 use super::LikelihoodArgs;
 use super::allele_likelihoods::AlleleLikelihoods;
 use super::dragstr::DragstrParams;
-use super::pairhmm::{HmmRead, MAX_UNDERFLOW_LOG10_LIKELIHOOD, PairHmm};
+use super::pairhmm::{HmmRead, MAX_UNDERFLOW_LOG10_LIKELIHOOD, PairHmm, ungapped_log10_likelihood};
 use crate::haplotype::Haplotype;
 use crate::read::Read;
+use crate::read::cigar::CigarOp;
 
 /// The longest repeat unit of the tandem repeats of the PCR indel error model
 const MAX_STR_UNIT_LENGTH: usize = 8;
@@ -81,6 +82,116 @@ enum GapPenalties {
     Dragstr(Arc<DragstrParams>),
 }
 
+/// Reads shorter than this never skip the PairHMM: short reads in repeats, as at the ends of regions, fit several places
+/// of each haplotype, and different numbers of places of different haplotypes
+const MIN_SKIPPING_READ_LENGTH: usize = 30;
+
+/// Reads whose ungapped alignment to the reference loses more log10 likelihood than this to its mismatches, as one
+/// mismatching base of quality 16 or more does, never skip the PairHMM: a read that the aligner placed with mismatches,
+/// such as one whose soft clips were reverted or whose indel the aligner made mismatches, may fit some haplotype much
+/// better elsewhere
+const MAX_SKIPPING_MISMATCH_COST: f64 = 2.0;
+
+/// Which reads skip the PairHMM.  Inside the span every haplotype covers and away from every difference between a
+/// haplotype and the reference, every haplotype has the reference's bases, so the PairHMM would give a read aligned
+/// there without indels or clips the same likelihood given each: its ungapped alignment's, but for the 1/L start prior
+/// and the small chance of its other alignments.  An indel's difference reaches its length beyond it on both sides,
+/// since reads near a tandem duplication, or in a repeat whose copies it changes, fit its haplotype at a shift of its
+/// length too.  Short reads and reads that match the reference poorly don't skip, since they might fit elsewhere.
+pub struct PairHmmSkips<'a> {
+    /// the reference bases the haplotypes are aligned to, and the position of the first
+    reference: &'a [u8],
+    reference_start: i64,
+    /// the first and last positions of the span every haplotype covers
+    covered: (i64, i64),
+    /// the first and last positions of the reaches of the haplotypes' differences, disjoint and in order
+    differences: Vec<(i64, i64)>,
+    /// the fewest bases between a read that skips and any difference
+    margin: i64,
+}
+
+impl<'a> PairHmmSkips<'a> {
+    /// The skips of the reads of haplotypes aligned to reference bases that start at `reference_start`, for reads more
+    /// than `margin` bases from every difference
+    pub fn new(haplotypes: &[Haplotype], reference: &'a [u8], reference_start: i64, margin: u32) -> Self {
+        let mut covered = (i64::MIN, i64::MAX);
+        let mut differences = Vec::new();
+        for haplotype in haplotypes {
+            let start = reference_start + haplotype.alignment_start_hap_wrt_ref as i64;
+            covered = (covered.0.max(start), covered.1.min(start + haplotype.cigar.reference_length() as i64 - 1));
+            add_differences(haplotype, reference, reference_start, &mut differences);
+        }
+        differences.sort_unstable();
+        let mut merged: Vec<(i64, i64)> = Vec::with_capacity(differences.len());
+        for (first, last) in differences {
+            match merged.last_mut() {
+                Some(previous) if first <= previous.1 => previous.1 = previous.1.max(last),
+                _ => merged.push((first, last)),
+            }
+        }
+        Self { reference, reference_start, covered, differences: merged, margin: i64::from(margin) }
+    }
+
+    /// The read's ungapped log10 likelihood given the reference bases it's aligned to, without the 1/L start prior,
+    /// if it skips the PairHMM
+    fn ungapped_log10_likelihood(&self, read: &Read, hmm_read: &HmmRead) -> Option<f64> {
+        let ungapped = read
+            .cigar
+            .elements()
+            .iter()
+            .all(|element| matches!(element.op, CigarOp::M | CigarOp::Eq | CigarOp::X | CigarOp::H));
+        if !ungapped
+            || read.len() < MIN_SKIPPING_READ_LENGTH
+            || read.cigar.read_length() != read.len()
+            || read.start < self.covered.0
+            || read.end() > self.covered.1
+        {
+            return None;
+        }
+        let (start, end) = (read.start - self.margin, read.end() + self.margin);
+        let next = self.differences.partition_point(|&(_, last)| last < start);
+        if self.differences.get(next).is_some_and(|&(first, _)| first <= end) {
+            return None;
+        }
+        let offset = usize::try_from(read.start - self.reference_start).ok()?;
+        let bases = self.reference.get(offset..offset + read.len())?;
+        ungapped_log10_likelihood(hmm_read, bases, MAX_SKIPPING_MISMATCH_COST)
+    }
+}
+
+/// Adds the reaches of a haplotype's differences from the reference bases that start at `reference_start`: each base
+/// that differs, and each insertion's or deletion's base before it and deleted bases, widened by its length
+fn add_differences(haplotype: &Haplotype, reference: &[u8], reference_start: i64, differences: &mut Vec<(i64, i64)>) {
+    let (mut ref_offset, mut hap_offset) = (haplotype.alignment_start_hap_wrt_ref, 0);
+    for element in haplotype.cigar.elements() {
+        // the position of the reference base before the element
+        let before = reference_start + ref_offset as i64 - 1;
+        let length = element.len as i64;
+        match element.op {
+            CigarOp::M | CigarOp::Eq | CigarOp::X => {
+                let bases = &haplotype.bases[hap_offset..hap_offset + element.len];
+                for (offset, base) in bases.iter().enumerate() {
+                    if reference.get(ref_offset + offset) != Some(base) {
+                        let position = before + 1 + offset as i64;
+                        differences.push((position, position));
+                    }
+                }
+                ref_offset += element.len;
+                hap_offset += element.len;
+            }
+            CigarOp::I | CigarOp::S => {
+                differences.push((before - length, before + length));
+                hap_offset += element.len;
+            }
+            CigarOp::D | CigarOp::N => {
+                differences.push((before - length, before + 2 * length));
+                ref_offset += element.len;
+            }
+            CigarOp::H | CigarOp::P => {}
+        }
+    }
+}
+
 /// The computation of the likelihoods of reads given haplotypes by the PairHMM
 #[derive(Clone, Debug)]
 pub struct ReadLikelihoodEngine {
@@ -124,11 +235,14 @@ impl ReadLikelihoodEngine {
     }
 
     /// The log10 likelihoods of each sample's reads given each haplotype, with each read's likelihoods raised to at
-    /// least the global mismapping rate below its best, and without the reads that no haplotype explains
+    /// least the global mismapping rate below its best, and without the reads that no haplotype explains.  Reads that
+    /// `skips` says skip the PairHMM get their ungapped likelihood given the reference less the log10 of each
+    /// haplotype's length, the PairHMM's start prior.
     pub fn compute_read_likelihoods(
         &mut self,
         haplotypes: Vec<Haplotype>,
         reads_by_sample: Vec<Vec<Arc<Read>>>,
+        skips: Option<&PairHmmSkips>,
     ) -> AlleleLikelihoods<Arc<Read>, Haplotype> {
         let mut likelihoods = AlleleLikelihoods::new(haplotypes, reads_by_sample);
         let samples = 0..likelihoods.number_of_samples();
@@ -138,8 +252,41 @@ impl ReadLikelihoodEngine {
         let quals: Vec<HmmQuals> = reads.iter().map(|read| self.hmm_quals(read)).collect();
         let hmm_reads: Vec<HmmRead> =
             reads.iter().zip(&quals).map(|(read, quals)| quals.hmm_read(&read.bases)).collect();
+        let ungapped: Vec<Option<f64>> = match skips {
+            Some(skips) => reads
+                .iter()
+                .zip(&hmm_reads)
+                .map(|(read, hmm_read)| skips.ungapped_log10_likelihood(read, hmm_read))
+                .collect(),
+            None => vec![None; reads.len()],
+        };
+        let hmm_reads: Vec<HmmRead> = hmm_reads
+            .into_iter()
+            .zip(&ungapped)
+            .filter(|(_, ungapped)| ungapped.is_none())
+            .map(|(read, _)| read)
+            .collect();
         let haplotypes: Vec<&[u8]> = likelihoods.alleles().iter().map(|haplotype| haplotype.bases.as_slice()).collect();
-        let values = self.hmm.log10_likelihoods(&hmm_reads, &haplotypes);
+        let mut values = if hmm_reads.is_empty() && !reads.is_empty() {
+            vec![Vec::new(); haplotypes.len()]
+        } else {
+            self.hmm.log10_likelihoods(&hmm_reads, &haplotypes)
+        };
+        if hmm_reads.len() < reads.len() {
+            values = values
+                .into_iter()
+                .zip(&haplotypes)
+                .map(|(computed, bases)| {
+                    let log10_length = (bases.len() as f64).log10();
+                    let mut remaining = computed.into_iter();
+                    let mut next = || remaining.next().expect("the PairHMM gives the reads that don't skip it");
+                    ungapped
+                        .iter()
+                        .map(|ungapped| ungapped.map_or_else(&mut next, |ungapped| ungapped - log10_length))
+                        .collect()
+                })
+                .collect();
+        }
         let mut start = 0;
         for sample in samples {
             let end = start + likelihoods.evidence_count(sample);
@@ -468,10 +615,102 @@ mod tests {
         let mut engine = ReadLikelihoodEngine::new(&args(&[]));
         let haplotypes = vec![haplotype(b"AAAAAAAAAAA", true), haplotype(b"AAAAACAAAAA", false)];
         let read = Arc::new(test_read("r", b"AAAAAAAAAA", vec![30; 10], 60));
-        let likelihoods = engine.compute_read_likelihoods(haplotypes, vec![vec![read]]);
+        let likelihoods = engine.compute_read_likelihoods(haplotypes, vec![vec![read]], None);
         assert_eq!(likelihoods.evidence_count(0), 1);
         assert!(likelihoods.get(0, 0, 0) > likelihoods.get(0, 1, 0));
         assert!(!likelihoods.is_natural_log());
+    }
+
+    /// A reference of 160 bases at positions 1 to 160, without repeats, and the haplotypes of the reference, of an SNV
+    /// at 91, and of a deletion of 61 to 63
+    fn skip_haplotypes() -> (Vec<u8>, Vec<Haplotype>) {
+        let mut state = 12345u64;
+        let reference: Vec<u8> = (0..160)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                b"ACGT"[(state >> 33) as usize % 4]
+            })
+            .collect();
+        let mut snv = reference.clone();
+        snv[90] = if snv[90] == b'A' { b'C' } else { b'A' };
+        let deletion = [&reference[..60], &reference[63..]].concat();
+        let location = Interval::new(0, 1, 160);
+        let haplotypes = vec![
+            Haplotype::new(reference.clone(), true, location, &"160M".parse().unwrap(), 0),
+            Haplotype::new(snv, false, location, &"160M".parse().unwrap(), 0),
+            Haplotype::new(deletion, false, location, &"60M3D97M".parse().unwrap(), 0),
+        ];
+        (reference, haplotypes)
+    }
+
+    #[test]
+    fn pairhmm_skips_avoid_differences_and_reach_beyond_indels() {
+        let (reference, haplotypes) = skip_haplotypes();
+        let skips = PairHmmSkips::new(&haplotypes, &reference, 1, 5);
+        assert_eq!(skips.covered, (1, 160));
+        // the deletion, from the base before it at 60 through its bases to 63, reaches its length beyond them
+        assert_eq!(skips.differences, vec![(57, 66), (91, 91)]);
+        let deletion_alone = PairHmmSkips::new(&haplotypes[2..], &reference, 1, 5);
+        assert_eq!(deletion_alone.differences, vec![(57, 66)]);
+    }
+
+    #[test]
+    fn skipped_reads_get_their_pairhmm_likelihoods() {
+        let (reference, haplotypes) = skip_haplotypes();
+        let skips = PairHmmSkips::new(&haplotypes, &reference, 1, 5);
+        let mut engine = ReadLikelihoodEngine::new(&args(&[]));
+        // reads of the reference's bases but for a mismatch of a quality at an offset, by start, CIGAR and mismatch, and
+        // whether they skip: those far enough from the differences, but not the clipped, the short, or the one with a
+        // costly mismatch (quality 30), though one with a mismatch of quality 10, which the PairHMM takes as 6, skips;
+        // these are long enough that a mismatch doesn't make them poorly modeled
+        type Case = (i64, &'static str, Option<(usize, u8)>, bool);
+        let cases: [Case; 11] = [
+            (2, "30M", None, true),
+            (22, "30M", None, true),
+            (23, "30M", None, false),
+            (70, "30M", None, false),
+            (96, "30M", None, false),
+            (97, "30M", None, true),
+            (131, "30M", None, true),
+            (4, "2S28M", None, false),
+            (2, "29M", None, false),
+            (97, "60M", Some((10, 10)), true),
+            (97, "60M", Some((10, 30)), false),
+        ];
+        let reads: Vec<(Read, bool)> = cases
+            .into_iter()
+            .enumerate()
+            .map(|(index, (start, cigar, mismatch, expected))| {
+                let length = cigar.parse::<crate::read::cigar::Cigar>().unwrap().read_length();
+                let offset = start as usize - 1 - if cigar.contains('S') { 2 } else { 0 };
+                let mut read = read(&format!("r{index}"), start, cigar, &reference[offset..offset + length]);
+                if let Some((position, qual)) = mismatch {
+                    read.bases[position] = if read.bases[position] == b'A' { b'C' } else { b'A' };
+                    read.quals[position] = qual;
+                }
+                (read, expected)
+            })
+            .collect();
+        for (read, skipped) in &reads {
+            let quals = engine.hmm_quals(read);
+            let ungapped = skips.ungapped_log10_likelihood(read, &quals.hmm_read(&read.bases));
+            assert_eq!(ungapped.is_some(), *skipped, "read at {} {}", read.start, read.cigar);
+        }
+        let reads: Vec<Arc<Read>> = reads.into_iter().map(|(read, _)| Arc::new(read)).collect();
+        let haplotypes_count = haplotypes.len();
+        let skipping = engine.compute_read_likelihoods(haplotypes.clone(), vec![reads.clone()], Some(&skips));
+        let computing = engine.compute_read_likelihoods(haplotypes, vec![reads.clone()], None);
+        assert_eq!(skipping.evidence_count(0), reads.len());
+        assert_eq!(computing.evidence_count(0), reads.len());
+        for read in 0..reads.len() {
+            for haplotype in 0..haplotypes_count {
+                let (skipped, computed) = (skipping.get(0, haplotype, read), computing.get(0, haplotype, read));
+                assert!(
+                    (skipped - computed).abs() < 1e-3,
+                    "read {read} haplotype {haplotype}: {skipped} vs {computed}"
+                );
+            }
+        }
     }
 
     /// A reference haplotype and one with a long insertion, and a tumor and a normal sample of reads of many lengths,
@@ -511,11 +750,12 @@ mod tests {
             let arguments: Vec<&str> =
                 ["--phred-scaled-global-read-mismapping-rate", "-1"].into_iter().chain(precision).collect();
             let mut engine = ReadLikelihoodEngine::new(&args(&arguments));
-            let together = engine.compute_read_likelihoods(haplotypes.clone(), vec![tumor.clone(), normal.clone()]);
+            let together =
+                engine.compute_read_likelihoods(haplotypes.clone(), vec![tumor.clone(), normal.clone()], None);
             // below the smallest likelihood that single precision gives
             assert!(together.allele_values(0, 0).iter().any(|&likelihood| likelihood < -70.0));
             for (sample, reads) in [&tumor, &normal].into_iter().enumerate() {
-                let alone = engine.compute_read_likelihoods(haplotypes.clone(), vec![reads.clone()]);
+                let alone = engine.compute_read_likelihoods(haplotypes.clone(), vec![reads.clone()], None);
                 // the same reads kept, and so the same filtered out, some of them
                 assert_eq!(names(together.evidence(sample)), names(alone.evidence(0)));
                 assert!(!together.evidence(sample).is_empty() && together.evidence(sample).len() < reads.len());
@@ -543,8 +783,9 @@ mod tests {
         let reads_by_sample = vec![tumor, normal];
         let mut falling_back = ReadLikelihoodEngine::new(&args(&[]));
         falling_back.hmm = PairHmm::new(false);
-        let falling_back = falling_back.compute_read_likelihoods(haplotypes.clone(), reads_by_sample.clone());
-        let skipping = ReadLikelihoodEngine::new(&args(&[])).compute_read_likelihoods(haplotypes, reads_by_sample);
+        let falling_back = falling_back.compute_read_likelihoods(haplotypes.clone(), reads_by_sample.clone(), None);
+        let skipping =
+            ReadLikelihoodEngine::new(&args(&[])).compute_read_likelihoods(haplotypes, reads_by_sample, None);
         for sample in 0..2 {
             assert_eq!(names(skipping.evidence(sample)), names(falling_back.evidence(sample)));
             for haplotype in 0..2 {
@@ -608,7 +849,7 @@ mod tests {
             for precision in [Some("--native-pair-hmm-use-double-precision"), None] {
                 let arguments: Vec<&str> = ["--pcr-indel-model", model].into_iter().chain(precision).collect();
                 let mut engine = ReadLikelihoodEngine::new(&args(&arguments));
-                let likelihoods = engine.compute_read_likelihoods(haplotypes(), reads_by_sample.clone());
+                let likelihoods = engine.compute_read_likelihoods(haplotypes(), reads_by_sample.clone(), None);
                 for (sample, haplotypes_of_reads) in haplotypes_of_reads.iter().enumerate() {
                     let names: Vec<&str> = likelihoods.evidence(sample).iter().map(|read| read.name.as_str()).collect();
                     assert_eq!(names, haplotypes_of_reads.iter().map(|&(name, _)| name).collect::<Vec<_>>());
