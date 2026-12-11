@@ -283,7 +283,7 @@ mod tests {
             "chr1:5-10",
             "-normal",
             "NORMAL",
-            "-linked-de-bruijn-graph",
+            "-disable-adaptive-pruning",
             "-downsampling-stride",
             "20",
             "-max-mnp-distance=0",
@@ -305,7 +305,7 @@ mod tests {
         assert_eq!(args.normal_samples, ["NORMAL"]);
         assert_eq!(args.alleles, Some(PathBuf::from("given.vcf")));
         assert!(args.force_call_filtered_alleles);
-        assert!(args.assembly.linked_de_bruijn_graph);
+        assert!(args.assembly.disable_adaptive_pruning);
         assert_eq!(args.regions.downsampling_stride, 20);
         assert_eq!(args.assembly.max_mnp_distance, 0);
         assert_eq!(args.genotyping.normal_lod, -1.5);

@@ -1,7 +1,8 @@
 # propose_variants
 
 The part of Permutect that proposes the somatic variants that `filter_variants` filters.  It's a Rust port of GATK
-Mutect2, as of GATK's `db_6d_replace_locus_iterator` branch, with linked de Bruijn graph assembly as its only assembler.
+Mutect2, as of GATK's `db_6d_replace_locus_iterator` branch, whose de Bruijn graph assembly it replaces with the
+positional assembler of GATK's `db_7_augmented_assembly` branch, whose k-mer graph is anchored to reference positions.
 It makes Mutect2's calls and writes the outputs Permutect's pipeline uses: the VCF and its stats, F1R2 counts, pileup
 summaries, and Permutect training and test datasets with their contigs and read-groups tables.
 
@@ -38,10 +39,10 @@ propose_variants -R ref.fasta -I tumor.bam -I normal.bam --normal-sample NORMAL 
 every sample of an input a normal.  `--alleles given.vcf` force-calls the alleles of a VCF, and
 `--force-call-filtered-alleles` those of its filtered records too.  `-XL` excludes intervals, in the same forms as `-L`,
 from those to call.  `--scatter-count N --scatter-index i` calls only the i-th, from 0, of N scatters of the intervals
-with nearly equal numbers of bases.  `--linked-de-bruijn-graph` is accepted and does nothing.  Regions are called on
-`--threads` threads; the output doesn't depend on their number.  Every 5 minutes at most, propose_variants logs how far
-it has got: the end of its latest region, the share of the intervals' bases up to there, and the active regions so
-far, so a run that stops logging has stalled.
+with nearly equal numbers of bases.  `--kmer-size` is the positional assembler's one k-mer size (10), and of Mutect2's
+other assembly arguments it takes only those that carry over to it, such as `--min-pruning`.  Regions are called on `--threads` threads; the output doesn't depend on their number.  Every 5 minutes at most,
+propose_variants logs how far it has got: the end of its latest region, the share of the intervals' bases up to
+there, and the active regions so far, so a run that stops logging has stalled.
 
 ### Reading from buckets
 
@@ -75,7 +76,7 @@ the intervals, and then either filters its calls or prepares its training datase
 
 ## What isn't ported
 
-The plain de Bruijn graph and positional assemblers, pileup calling, GVCF output, bamouts, flow mode, DRAGEN mode (but
+De Bruijn graph assembly, plain or linked, pileup calling, GVCF output, bamouts, flow mode, DRAGEN mode (but
 `--dragstr-params-path`, DRAGstr's gap penalties, is ported) and PDHMM, the mitochondria and microbial modes, and
 Permutect's ULTIMA dataset mode.
 
@@ -83,7 +84,7 @@ Permutect's ULTIMA dataset mode.
 
 The port has GATK Mutect2's model but not its arbitrary choices, so its output differs from GATK's in details.  Random
 choices, such as which reads are downsampled, which reads go into Permutect datasets and which germline regions are
-kept, come from generators with fixed seeds; ties, as between equally good assembly paths, pruning chains or alleles,
+kept, come from generators with fixed seeds; ties, as between equally supported haplotypes or alleles,
 go whichever way is simplest; reads of several files merge by their starts; and numbers are written as Rust writes them.
 The output is deterministic and doesn't depend on the number of threads.  DRAGstr counts the copies of a repeat at the
 start of a read in full, where DRAGEN and GATK count one fewer.  Permutect datasets number read groups in the order of
