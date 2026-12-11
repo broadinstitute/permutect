@@ -50,6 +50,15 @@ pub struct LikelihoodArgs {
     #[arg(long)]
     pub native_pair_hmm_use_double_precision: bool,
 
+    /// Reads aligned without indels or clips, inside the span every haplotype covers and more than this many bases
+    /// from every difference between a haplotype and the reference, skip the PairHMM: every haplotype has the
+    /// reference's bases there, so each gets the read's ungapped likelihood less the log10 of its length, the
+    /// PairHMM's start prior.  An indel's difference reaches its length beyond it on both sides.  Reads shorter than 30
+    /// bases or with a mismatch of quality 16 or more there go to the PairHMM anyway.  0 sends every read to the
+    /// PairHMM.
+    #[arg(long, default_value_t = 10)]
+    pub pairhmm_skip_margin: u32,
+
     /// A DRAGstr model of the sample's indel errors in short tandem repeats, from GATK's CalibrateDragstrModel, from
     /// which the PairHMM takes its gap penalties instead of the reads' indel qualities and the PCR indel model
     #[arg(long)]
