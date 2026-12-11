@@ -737,9 +737,9 @@ task LearnReadOrientationModel {
     Int num_cpus = select_first([cpu, 4])
 
     # Without mem, an estimate of the peak memory from measurements in November and December 2026, plus 1.5 GB of margin:
-    # about 1.35 GB plus, per GB of F1R2 counts, 60 GB with a germline model, whose minor allele fraction mixtures multiply
-    # the distinct sites, or 32 GB without.  An FFPE genome's 80 MB of counts peaked at 5.9 GB with its germline model.
-    Float peak_gb = 1.35 + (if defined(germline_model) then 60 else 32) * size(f1r2_counts, "GB")
+    # about 1.35 GB plus, per GB of F1R2 counts, 38 GB with a germline model, whose minor allele fraction mixtures multiply
+    # the distinct sites, or 16 GB without.  An FFPE genome's 80 MB of counts peaked at 4.0 GB with its germline model.
+    Float peak_gb = 1.35 + (if defined(germline_model) then 38 else 16) * size(f1r2_counts, "GB")
     # in MB as Cromwell counts them, 2^20 bytes, so a little more than the estimate
     Int machine_mem = if defined(mem) then mem * 1000 else ceil((peak_gb + 1.5) * 1000)
     # the counts, which the tool reads without extracting them, and the germline model
