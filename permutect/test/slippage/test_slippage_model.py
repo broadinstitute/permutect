@@ -18,6 +18,7 @@ from permutect.slippage.slip_rates import MAX_UNIT_LENGTH
 from permutect.slippage.slip_rates import SLIPS
 from permutect.slippage.slip_rates import reference_slip_rates
 from permutect.slippage.slip_rates import reference_slip_rates_and_totals
+from permutect.slippage.slippage_counts import RepeatSettings
 from permutect.slippage.slippage_model import SLIPPAGE_ALLELE_FRACTION_PSEUDOCOUNTS
 from permutect.slippage.slippage_model import SlippageModel
 from permutect.slippage.slippage_model import StrAnnotations
@@ -75,13 +76,17 @@ def bulk_slip_rates() -> BulkSlipRates:
 
 
 def learned_model(
-    with_bulk_rates: bool = False, regions: EasyStrRegions = None, decouple: bool = False
+    with_bulk_rates: bool = False,
+    regions: EasyStrRegions = None,
+    decouple: bool = False,
+    repeat_settings: RepeatSettings = RepeatSettings(),
 ) -> SlippageModel:
     model = SlippageModel(
         slip_log_odds_jul=SLIP_LOG_ODDS_JUL,
         slip_concentration=SLIP_CONCENTRATION,
         bulk_slip_rates=bulk_slip_rates() if with_bulk_rates else None,
         easy_str_regions=regions,
+        repeat_settings=repeat_settings,
         decouple_tumor_and_normal_slippage=decouple,
     )
     model.bind_contigs({0: "chr1", CHR20: "chr20", 5: "chrM"})
@@ -155,6 +160,25 @@ def test_learned_slippage_is_a_change_of_one_or_two_units_of_an_str_with_a_short
     ]
     strs = strs_of([case[:4] for case in cases])
     model = learned_model()
+    assert model.learned_b(strs).tolist() == [case[4] for case in cases]
+    assert model.possible_b(strs).tolist() == [case[5] for case in cases]
+
+
+def test_learned_slippage_is_of_the_strs_of_the_models_repeat_settings():
+    # a model learned from a table of STRs of at least 10 bases with units of at most 3 bases; each variant's type,
+    # repeat unit length, reference STR length and change in repeat count, and whether it has learned likelihoods and
+    # whether it can be slippage
+    cases = [
+        (Variation.DELETION, 1, 10, -1, True, True),
+        (Variation.BIG_DELETION, 3, 12, -2, True, True),
+        (Variation.DELETION, 1, 9, -1, False, True),  # shorter than the table's STRs, but FilterMutectCalls' slippage
+        (Variation.BIG_DELETION, 3, 9, -1, False, True),
+        (Variation.DELETION, 1, 9, -2, False, False),
+        (Variation.BIG_INSERTION, 4, 12, 1, False, True),  # too long a unit for the table
+        (Variation.BIG_INSERTION, 5, 15, 2, False, False),
+    ]
+    strs = strs_of([case[:4] for case in cases])
+    model = learned_model(repeat_settings=RepeatSettings(min_length=10, max_unit_length=3))
     assert model.learned_b(strs).tolist() == [case[4] for case in cases]
     assert model.possible_b(strs).tolist() == [case[5] for case in cases]
 
@@ -341,12 +365,14 @@ def test_save_and_load(tmp_path):
         SLIP_CONCENTRATION,
         bulk_slip_rates(),
         REGIONS,
+        RepeatSettings(min_length=10, min_units=3, max_unit_length=4),
         decouple_tumor_and_normal_slippage=True,
     ).save(path)
     model = SlippageModel.load(path)
     assert model.allele_fraction_pseudocounts_2.tolist() == [67.13, 1055.24]
     assert model.allele_fraction_pseudocounts_2.dtype == torch.float64
     assert model.min_str_length == 10
+    assert model.repeat_settings == RepeatSettings(min_length=10, min_units=3, max_unit_length=4)
     assert model.has_slip_rates()
     assert torch.equal(model.slip_log_odds_jul, SLIP_LOG_ODDS_JUL)
     assert model.slip_concentration.item() == SLIP_CONCENTRATION
@@ -372,6 +398,16 @@ def test_save_and_load_without_slip_rates(tmp_path):
     assert math.isnan(model.slip_concentration.item())
     assert model.easy_str_regions is None
     assert torch.all(torch.isnan(model.cell_means_ul))
+
+
+def test_a_model_saved_without_repeat_settings_has_the_defaults(tmp_path):
+    # as models saved before they recorded them, eg integration-tests/seqc2-wes-chr20.slippage-model.pt
+    path = tmp_path / "slippage-model.pt"
+    learned_model(repeat_settings=RepeatSettings(min_length=10)).save(path)
+    state = torch.load(path, weights_only=True)
+    del state["repeat_settings"]
+    torch.save(state, path)
+    assert SlippageModel.load(path).repeat_settings == RepeatSettings()
 
 
 def test_bulk_length_bins_are_those_of_the_model():

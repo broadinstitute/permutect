@@ -96,7 +96,8 @@ given deletion whose first base is just before a haplotype isn't inserted into i
 
 The crate's second binary ports GATK CollectSTRSlippageCounts, which counts the fragments that change the length of each
 short tandem repeat by each number of repeat units, the training data of Permutect's slippage model
-(`scripts/learn_slippage_model.wdl`).  Its table is byte for byte GATK's, and its arguments are GATK's, with the same
+(`scripts/learn_slippage_model.wdl`).  Its table is byte for byte GATK's apart from more lines of metadata, which name
+the reference's contigs and their lengths and record which STRs it counts, and its arguments are GATK's, with the same
 names and defaults, so that a GATK command line carries over with `gatk CollectSTRSlippageCounts` replaced:
 
 ```

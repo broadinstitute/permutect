@@ -1,5 +1,5 @@
 //! collect_str_slippage_counts, a port of GATK's CollectSTRSlippageCounts whose table is byte for byte GATK's apart
-//! from one more line of metadata: the training data for Permutect's model of polymerase slippage, the PCR and
+//! from more lines of metadata: the training data for Permutect's model of polymerase slippage, the PCR and
 //! sequencing errors that change the number of repeat units in short tandem repeats (STRs).
 //!
 //! An STR is a run of at least `--min-repeat-units` whole copies of a repeat unit of at most `--max-repeat-unit-length`
@@ -25,11 +25,15 @@
 //!
 //! Unlike GATK's, the table names the contigs of the reference and their lengths, each a name, a colon and a length,
 //! separated by commas, which SAM doesn't allow in contig names, so that learn_slippage_model can check that easy STR
-//! regions are of the same reference.
+//! regions are of the same reference.  It also records the three settings of which STRs it counts, so that the
+//! learned model applies its slip rates to those STRs alone.
 //!
 //! ```text
 //! #<METADATA>SAMPLE=normal
 //! #<METADATA>CONTIG_LENGTHS=1:249250621,2:243199373,...
+//! #<METADATA>MIN_REPEAT_LENGTH=7
+//! #<METADATA>MIN_REPEAT_UNITS=2
+//! #<METADATA>MAX_REPEAT_UNIT_LENGTH=5
 //! contig  start     end       unit  units  minus_4_or_more  ...  not_whole_units  top_alt_change  top_alt_af  ...
 //! 20      10022592  10022599  T     8      0                ...  0                -1              3.4E-5      ...
 //! ```
@@ -155,12 +159,12 @@ pub fn collect_str_slippage_counts(args: CollectStrSlippageCountsArgs) -> Result
     let intervals =
         load_intervals(&args.intervals, &args.exclude_intervals, &contigs, |contig| reference.has_contig(contig))?;
     let mut resource = args.germline_resource.as_deref().map(GermlineResource::open).transpose()?;
-    let mut table = SlippageCountsTable::create(&args.output, &inputs.samples().join(","), &contigs)?;
     let settings = RepeatSettings {
         max_unit_length: args.max_repeat_unit_length,
         min_units: args.min_repeat_units,
         min_length: args.min_repeat_length,
     };
+    let mut table = SlippageCountsTable::create(&args.output, &inputs.samples().join(","), &contigs, settings)?;
     let flank = args.flanking_bases;
 
     for contig_intervals in intervals.chunk_by(|a, b| a.contig == b.contig) {
@@ -201,17 +205,23 @@ struct SlippageCountsTable {
 
 impl SlippageCountsTable {
     /// Create the table and write its sample metadata line, which names the samples in order, separated by commas, its
-    /// metadata line of the reference's contigs and their lengths, and its header line
-    fn create(path: &Path, samples: &str, contigs: &Contigs) -> Result<Self> {
+    /// metadata lines of the reference's contigs and their lengths and of the repeat settings, and its header line
+    fn create(path: &Path, samples: &str, contigs: &Contigs, settings: RepeatSettings) -> Result<Self> {
         let file = File::create(path).with_context(|| format!("can't create table {}", path.display()))?;
         let mut writer = BufWriter::new(file);
         let columns = LOCATION_COLUMNS.iter().chain(&COUNT_COLUMNS).chain(&ALT_COLUMNS);
         let contig_lengths: Vec<String> =
             (0..contigs.len()).map(|contig| format!("{}:{}", contigs.name(contig), contigs.length(contig))).collect();
-        writeln!(writer, "{}", table_field(&format!("#<METADATA>SAMPLE={samples}")))
-            .and_then(|()| {
-                writeln!(writer, "{}", table_field(&format!("#<METADATA>CONTIG_LENGTHS={}", contig_lengths.join(","))))
-            })
+        let metadata = [
+            format!("SAMPLE={samples}"),
+            format!("CONTIG_LENGTHS={}", contig_lengths.join(",")),
+            format!("MIN_REPEAT_LENGTH={}", settings.min_length),
+            format!("MIN_REPEAT_UNITS={}", settings.min_units),
+            format!("MAX_REPEAT_UNIT_LENGTH={}", settings.max_unit_length),
+        ];
+        metadata
+            .iter()
+            .try_for_each(|line| writeln!(writer, "{}", table_field(&format!("#<METADATA>{line}"))))
             .and_then(|()| write_row(&mut writer, columns))
             .with_context(|| format!("can't write table {}", path.display()))?;
         Ok(Self { path: path.to_path_buf(), writer, rows: 0 })
@@ -356,7 +366,8 @@ mod tests {
         let vcf = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
                    1\t100\t.\tTA\tT\t.\t.\tAF=0.25\n1\t100\t.\tT\tTA\t.\t.\tAF=3.18471e-05\n";
         std::fs::write(&resource, vcf).unwrap();
-        let header = "#<METADATA>SAMPLE=normal\n#<METADATA>CONTIG_LENGTHS=1:1000\n\
+        let header = "#<METADATA>SAMPLE=normal\n#<METADATA>CONTIG_LENGTHS=1:1000\n#<METADATA>MIN_REPEAT_LENGTH=7\n\
+                      #<METADATA>MIN_REPEAT_UNITS=2\n#<METADATA>MAX_REPEAT_UNIT_LENGTH=5\n\
                       contig\tstart\tend\tunit\tunits\tminus_4_or_more\tminus_3\tminus_2\t\
                       minus_1\tno_change\tplus_1\tplus_2\tplus_3\tplus_4_or_more\tnot_whole_units\ttop_alt_change\t\
                       top_alt_af\tsecond_alt_change\tsecond_alt_af\n";
