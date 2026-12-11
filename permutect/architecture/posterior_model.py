@@ -45,8 +45,10 @@ from permutect.utils.math_utils import prob_to_logit
 # Fitting the spectra and priors: Adam steps at a high learning rate warm-start a full-batch EM, which stops when an
 # iteration changes the mean log evidence per variant by less than the convergence threshold.  On DREAM chr20, 300
 # warm-start steps and 2 EM iterations came within 0.0006 nats per variant of the converged evidence.
+# In December 2026 on a T4, 100 steps and a few more EM iterations ended within 0.001 nats per variant of 300 steps,
+# at the same F1, in two genomes and an exome, and faster, since a step costs about 40 ms whatever its size.
 DEFAULT_SPECTRUM_LEARNING_RATE = 0.1
-DEFAULT_NUM_SPECTRUM_WARMUP_STEPS = 300
+DEFAULT_NUM_SPECTRUM_WARMUP_STEPS = 100
 DEFAULT_SPECTRUM_CONVERGENCE_THRESHOLD = 1e-4
 # the L-BFGS iterations on the spectra in each EM iteration, a generalized EM's partial maximization
 LBFGS_ITERATIONS_PER_EM_ITERATION = 5

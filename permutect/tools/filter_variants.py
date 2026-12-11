@@ -101,6 +101,15 @@ NO_POSTERIOR_FILTER = "no_posterior"
 FULL_PASS_BATCH_SIZE = 65536
 
 
+def default_spectrum_batch_size(num_variants: int, batch_size: int, num_warmup_steps: int) -> int:
+    """
+    Batches for the warm start of fitting the spectra that make it one epoch of num_warmup_steps steps, but no smaller
+    than batch_size, so that a small dataset takes several epochs.  A step's cost on a GPU hardly depends on its size,
+    so a genome's warm start is several times faster than in batches of batch_size.
+    """
+    return max(batch_size, math.ceil(num_variants / num_warmup_steps))
+
+
 def parse_arguments(argv=None):
     parser = argparse.ArgumentParser()
     add_training_params_to_parser(parser)  # most of these are only relevant in case of test time adaptation
@@ -185,10 +194,9 @@ def parse_arguments(argv=None):
     parser.add_argument(
         "--" + constants.SPECTRUM_BATCH_SIZE_NAME,
         type=int,
-        help="batch size for the warm start of fitting allele fraction spectra and for finding the error probability "
-        f"thresholds, by default --{constants.BATCH_SIZE_NAME}.  Each batch is a step of the warm start's optimizer, "
-        "whose fixed cost on a GPU is most of a small batch's cost: bigger batches are faster, but give fewer steps per "
-        "epoch.",
+        help="batch size for the warm start of fitting allele fraction spectra.  Each batch is a step of the warm "
+        "start's optimizer, whose cost on a GPU hardly depends on its size.  By default the warm start is one epoch of "
+        f"--{constants.NUM_SPECTRUM_WARMUP_STEPS_NAME} steps, in batches no smaller than --{constants.BATCH_SIZE_NAME}.",
     )
     parser.add_argument(
         "--" + constants.INITIAL_LOG_VARIANT_PRIOR_NAME,
@@ -412,8 +420,8 @@ def make_filtered_vcf(
 ):
     """
     :param num_processes: the number of processes that read and normalize chunks of the plain text test dataset at once
-    :param spectrum_batch_size: the batch size for the warm start of fitting the spectra and for finding the thresholds,
-        by default training_params.batch_size
+    :param spectrum_batch_size: the batch size for the warm start of fitting the spectra, by default
+        default_spectrum_batch_size's
     :param num_spectrum_iterations, spectrum_learning_rate, num_spectrum_warmup_steps, spectrum_convergence_threshold,
         spectrum_sparsity_threshold: the maximum number of EM iterations, the warm start's learning rate and minimum
         number of steps, and the convergence and sparsity thresholds of PosteriorModel.learn_priors_and_spectra
@@ -484,10 +492,12 @@ def make_filtered_vcf(
     )
     # the fields that fitting the spectra and finding the thresholds read, as tensors on the GPU if they fit, so that
     # those passes don't build a Datum and a Batch of every variant each time.  Writing the VCF needs the other fields.
+    if spectrum_batch_size is None:
+        spectrum_batch_size = default_spectrum_batch_size(
+            len(posterior_data), training_params.batch_size, num_spectrum_warmup_steps
+        )
     posterior_batches = CompactPosteriorData.from_memory_mapped_data(
-        posterior_data,
-        batch_size=training_params.batch_size if spectrum_batch_size is None else spectrum_batch_size,
-        device=device,
+        posterior_data, batch_size=spectrum_batch_size, device=device
     )
 
     print("Learning AF spectra")
@@ -514,8 +524,12 @@ def make_filtered_vcf(
         print(posterior_model.priors.replication_timing.summary())
 
     print("Calculating optimal logit threshold")
+    # a pass over all the data, whose batch size only changes its speed
     error_probability_thresholds = posterior_model.calculate_probability_thresholds(
-        posterior_batches, summary_writer, germline_mode=germline_mode, recall_weight=recall_weight
+        posterior_batches.in_order(FULL_PASS_BATCH_SIZE),
+        summary_writer,
+        germline_mode=germline_mode,
+        recall_weight=recall_weight,
     )
     print(f"Optimal probability threshold: {error_probability_thresholds}")
     apply_filtering_to_vcf(
