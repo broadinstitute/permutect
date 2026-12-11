@@ -40,7 +40,9 @@ every sample of an input a normal.  `--alleles given.vcf` force-calls the allele
 `--force-call-filtered-alleles` those of its filtered records too.  `-XL` excludes intervals, in the same forms as `-L`,
 from those to call.  `--scatter-count N --scatter-index i` calls only the i-th, from 0, of N scatters of the intervals
 with nearly equal numbers of bases.  `--kmer-size` is the positional assembler's one k-mer size (10), and of Mutect2's
-other assembly arguments it takes only those that carry over to it, such as `--min-pruning`.  Regions are called on `--threads` threads; the output doesn't depend on their number.  Every 5 minutes at most,
+other assembly arguments it takes only those that carry over to it, such as `--min-pruning`.  Aligned bases below
+`--min-event-base-quality` (12), such as NovaSeq's Q11 bin, read as the reference base in assembly: their errors make
+no k-mers, but unlike bases below `--min-base-quality-score` (10) they don't split reads.  Regions are called on `--threads` threads; the output doesn't depend on their number.  Every 5 minutes at most,
 propose_variants logs how far it has got: the end of its latest region, the share of the intervals' bases up to
 there, and the active regions so far, so a run that stops logging has stalled.
 

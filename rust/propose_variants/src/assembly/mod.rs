@@ -71,6 +71,12 @@ pub struct AssemblyArgs {
     #[arg(long, visible_alias = "mbq", default_value_t = 10)]
     pub min_base_quality_score: u8,
 
+    /// Aligned bases of at least --min-base-quality-score but below this quality, such as those of NovaSeq's Q11 bin,
+    /// can't make events: assembly reads them as the reference base, so that their errors make no k-mers but, unlike
+    /// bases below --min-base-quality-score, they don't split their reads
+    #[arg(long, default_value_t = 12)]
+    pub min_event_base_quality: u8,
+
     /// Substitutions within this distance of each other in a haplotype merge into MNPs.  0 turns MNPs off.
     #[arg(long, visible_alias = "mnp-dist", default_value_t = 1)]
     pub max_mnp_distance: usize,
@@ -272,6 +278,7 @@ mod tests {
         assert_eq!(args.kmer_size, 10);
         assert_eq!(args.max_mnp_distance, 1);
         assert_eq!(args.min_base_quality_score, 10);
+        assert_eq!(args.min_event_base_quality, 12);
         assert_eq!(args.haplotype_to_reference_sw_parameters(), NEW_SW_PARAMETERS);
         assert_eq!(args.pruning_lod_threshold, LN_10);
         assert!(args.validate().is_ok());

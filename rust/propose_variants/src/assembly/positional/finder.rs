@@ -121,7 +121,7 @@ impl Finder<'_, '_> {
             paths.push(
                 read.segments
                     .iter()
-                    .map(|segment| graph.thread(read.bases, &read.projection, segment.start, segment.end))
+                    .map(|segment| graph.thread(&read.bases, &read.projection, segment.start, segment.end))
                     .collect(),
             );
         }
