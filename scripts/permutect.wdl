@@ -331,7 +331,6 @@ workflow Permutect {
         call SplitMultiallelics {
             input:
                 input_vcf = select_first([MergeProposals.merged_vcf, ExtractProposals.proposed_vcf]),
-                reference = reference,
                 permutect_docker = permutect_docker
         }
 
@@ -545,8 +544,8 @@ task PermutectFiltering {
 
         tar cvf tensorboard.tar tensorboard/
 
-        # compress
-        bcftools view --no-version permutect-filtered.vcf -Oz -o permutect-filtered.vcf.gz
+        # left-align and trim the alleles, which SplitMultiallelics leaves as propose_variants wrote them, and compress
+        bcftools norm --no-version -f ~{reference[0]} permutect-filtered.vcf -Oz -o permutect-filtered.vcf.gz
 
         bcftools index -t permutect-filtered.vcf.gz
 
@@ -607,12 +606,13 @@ task PermutectFiltering {
     }
 }
 
-# split multiallelic records into biallelic ones
+# Split multiallelic records into biallelic ones, which keep the position and the (padded) alleles that propose_variants
+# wrote.  filter_variants finds each record's datum by these, and the datum has propose_variants' representation, so
+# left-aligning or trimming alleles here would leave any variant that propose_variants doesn't write in normal form
+# without a posterior.  PermutectFiltering normalizes its output instead.
 task SplitMultiallelics {
     input {
         File input_vcf
-        # the reference FASTA, then its .fai index and, if it's bgzipped, its .gzi block index
-        Array[File] reference
         String permutect_docker
         Int preemptible = 3
         Int max_retries = 0
@@ -623,13 +623,13 @@ task SplitMultiallelics {
 
     # Mem is in units of GB but the memory runtime value is in MB
     Int machine_mem = mem * 1000
-    # the reference, and the VCF and its split copy
-    Int default_disk_space = ceil(size(reference, "GB") + 2 * size(input_vcf, "GB")) + 10
+    # the VCF and its split copy
+    Int default_disk_space = ceil(2 * size(input_vcf, "GB")) + 10
 
     command <<<
         set -euo pipefail
 
-        bcftools norm --no-version -m -any -f ~{reference[0]} ~{input_vcf} > output.vcf
+        bcftools norm --no-version -m -any ~{input_vcf} > output.vcf
     >>>
 
     runtime {
