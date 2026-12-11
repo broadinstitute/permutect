@@ -239,7 +239,9 @@ class FullPassCache:
             )
             totals.record(batch, log_posteriors_bc)
             posteriors_bc = torch.softmax(log_posteriors_bc, dim=-1)
-            active_masks.append(posteriors_bc[:, LEARNED_CALLS].amax(dim=-1) > sparsity_threshold)
+            # columns one at a time: indexing with the tuple would copy it to the device and wait for the GPU
+            learned_bc = torch.stack([posteriors_bc[:, call] for call in LEARNED_CALLS], dim=-1)
+            active_masks.append(learned_bc.amax(dim=-1) > sparsity_threshold)
             somatic_masks.append(posteriors_bc[:, Call.SOMATIC] > sparsity_threshold)
             somatic_log_lks.append(learned[0])
         self._somatic_log_lks_b = somatic_log_lks
