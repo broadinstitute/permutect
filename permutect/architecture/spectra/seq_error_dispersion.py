@@ -123,6 +123,8 @@ class SeqErrorDispersion(nn.Module):
         self.alpha = alpha
         self.mean_base_error = mean_base_error
         self.register_buffer("calibration_factors_t", torch.tensor(calibration_factors))
+        # on the module's device, since copying it there for each batch would make the CPU wait for the GPU
+        self.register_buffer("substitution_types_ra", SUBSTITUTION_TYPES_RA.clone(), persistent=False)
 
     def __str__(self) -> str:
         factors = ", ".join(
@@ -180,7 +182,7 @@ class SeqErrorDispersion(nn.Module):
         """
         dtype = self.calibration_factors_t.dtype
         refs_b, alts_b = ref_bases_b.long(), alt_bases_b.long()
-        types_b = SUBSTITUTION_TYPES_RA.to(refs_b.device)[refs_b.clamp(0, 3), alts_b.clamp(0, 3)]
+        types_b = self.substitution_types_ra[refs_b.clamp(0, 3), alts_b.clamp(0, 3)]
         is_snv_b = (refs_b >= 0) & (refs_b < 4) & (alts_b >= 0) & (alts_b < 4) & (types_b >= 0)
         mu_b = self.calibration_factors_t[types_b.clamp(min=0)] * depths_b.to(dtype) * (self.mean_base_error / 3)
         k_b, alpha = alt_counts_b.to(dtype), self.alpha
