@@ -23,6 +23,8 @@ The hg38 track is the lateness of the UW Repli-seq wavelet-smoothed signals of 1
 wgEncodeUwRepliSeq*WaveSignalRep1): each standardized over the genome, then averaged, negated so that late is positive and
 standardized again, in 10-kb bins of hg19, looked up at the hg19 liftover of the center of each 10-kb bin of hg38.  The
 average fits the somatic variants of COLO829, HG008 and HCC1395 better than any one cell line's track.
+scripts/build_replication_timing_tracks.py builds it, and the b37 track of the hg19 bins, as published in
+gs://permutect/replication-timing/.
 """
 
 import gzip

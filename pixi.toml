@@ -48,12 +48,20 @@ propose-variants-build = { cmd = "cargo build --release", cwd = "rust/propose_va
 propose-variants-test = { cmd = "cargo test --release", cwd = "rust/propose_variants" }
 propose-variants-lint = { cmd = "cargo fmt --check && cargo clippy --all-targets -- -D warnings", cwd = "rust/propose_variants" }
 
+# for scripts that build resources, eg scripts/build_replication_timing_tracks.py, whose dependencies permutect doesn't need
+[feature.resources.dependencies]
+python = "3.12.*"
+numpy = ">=2"
+pybigwig = ">=0.3.22"
+pyliftover = ">=0.4"
+
 [environments]
 default = { features = ["cpu"], solve-group = "default" }
 py313 = { features = ["cpu", "py313"], solve-group = "py313" }
 gpu = { features = ["gpu"], solve-group = "gpu" }
 wdl = { features = ["cpu", "wdl"], solve-group = "default" }
 rust = { features = ["rust"], no-default-feature = true }
+resources = { features = ["resources"], no-default-feature = true }
 
 [tasks]
 test = "pytest permutect/test -x -v"
