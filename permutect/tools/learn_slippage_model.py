@@ -19,6 +19,7 @@ from permutect.slippage.slip_rates import SLIPS
 from permutect.slippage.slip_rates import SlippageData
 from permutect.slippage.slip_rates import fit_slip_rates
 from permutect.slippage.slip_rates import slip_probabilities
+from permutect.slippage.slippage_counts import RepeatSettings
 from permutect.slippage.slippage_counts import SlippageCounts
 from permutect.slippage.slippage_counts import read_slippage_counts
 from permutect.slippage.slippage_model import SlippageModel
@@ -46,7 +47,7 @@ def parse_arguments(argv=None):
         required=True,
         help="STR slippage counts table of one sample from collect_str_slippage_counts or GATK "
         "CollectSTRSlippageCounts, whose table doesn't name its reference, so that easy STR regions can't be checked "
-        "against it",
+        "against it, and doesn't record which STRs it counts, which are taken to be those of its default arguments",
     )
     parser.add_argument("--" + constants.OUTPUT_NAME, required=True, help="path to the output SlippageModel")
     parser.add_argument(
@@ -111,6 +112,7 @@ def learn_slippage_model(
         f"Slippage counts of sample {counts.sample}: {counts.num_strs()} STRs spanned by at least {min_depth} fragments, "
         f"{int(counts.depths_s().sum())} fragments in all"
     )
+    repeat_settings = table_repeat_settings(counts)
     # before the fit, which takes minutes, since easy_strs checks the regions' reference
     easy_s = None if easy_str_regions is None else easy_strs(easy_str_regions, counts)
     if easy_s is not None:
@@ -137,7 +139,26 @@ def learn_slippage_model(
         slip_concentration=fit.concentration,
         bulk_slip_rates=bulk_slip_rates,
         easy_str_regions=easy_str_regions,
+        repeat_settings=repeat_settings,
     ).save(output_path)
+
+
+def table_repeat_settings(counts: SlippageCounts) -> RepeatSettings:
+    """the settings of which STRs the counts' table counts, or CollectSTRSlippageCounts' defaults if it doesn't say"""
+    settings = counts.repeat_settings
+    if settings is None:
+        settings = RepeatSettings()
+        print(
+            "WARNING: the slippage counts table doesn't record which STRs it counts, as tables of GATK "
+            "CollectSTRSlippageCounts and older ones of collect_str_slippage_counts don't, so they're taken to be those "
+            "of its default arguments.  If the table was collected with others, the model's learned likelihoods are of "
+            "the wrong STRs."
+        )
+    print(
+        f"The STRs of the table have at least {settings.min_length} bases in at least {settings.min_units} whole copies "
+        f"of a repeat unit of at most {settings.max_unit_length} bases"
+    )
+    return settings
 
 
 def easy_strs(easy_str_regions: EasyStrRegions, counts: SlippageCounts) -> Tensor:

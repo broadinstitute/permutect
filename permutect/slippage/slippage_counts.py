@@ -4,9 +4,11 @@ Reading the STR slippage counts of GATK CollectSTRSlippageCounts, the training d
 spans, giving its location, repeat unit and number of whole units, the number of fragments that change its length by each
 number of units, and the population allele frequencies of the two most common non-zero changes.
 collect_str_slippage_counts also names the contigs of its reference and their lengths, in a line of metadata that GATK
-doesn't write, eg #<METADATA>CONTIG_LENGTHS=chr1:248956422,chr2:242193529.
+doesn't write, eg #<METADATA>CONTIG_LENGTHS=chr1:248956422,chr2:242193529, and records its settings of which STRs it
+counts, in lines such as #<METADATA>MIN_REPEAT_LENGTH=7.
 """
 
+import math
 from dataclasses import dataclass
 from dataclasses import field
 
@@ -43,18 +45,37 @@ LOCATION_COLUMNS = ("contig", "start", "unit", "units")
 # commas, which SAM doesn't allow in contig names
 CONTIG_LENGTHS_KEY = "CONTIG_LENGTHS"
 
-# CollectSTRSlippageCounts' defaults: STRs of at least MIN_REPEAT_LENGTH bases in at least MIN_REPEAT_UNITS whole units
-MIN_REPEAT_LENGTH = 7
-MIN_REPEAT_UNITS = 2
+
+@dataclass(frozen=True)
+class RepeatSettings:
+    """
+    CollectSTRSlippageCounts' settings of which STRs it counts, with its defaults: those of at least min_length bases in
+    at least min_units whole copies of a repeat unit of at most max_unit_length bases
+    """
+
+    min_length: int = 7
+    min_units: int = 2
+    max_unit_length: int = 5
+
+    def min_str_lengths(self, unit_lengths: Tensor) -> Tensor:
+        """
+        The length in bases of the shortest STR of each repeat unit length, eg 7, 8, 9, 8 and 10 bases for units of 1
+        to 5 bases with the defaults.  It's infinite for unit lengths above max_unit_length and NaN for a unit length
+        of 0 or NaN, so that no length reaches it.
+        """
+        lengths = unit_lengths * torch.clamp(torch.ceil(self.min_length / unit_lengths), min=self.min_units)
+        return torch.where(unit_lengths > self.max_unit_length, math.inf, lengths)
 
 
-def min_str_lengths(unit_lengths: Tensor) -> Tensor:
-    """
-    The length in bases of the shortest STR of each repeat unit length that CollectSTRSlippageCounts finds with its
-    default arguments: 7, 8, 9, 8 and 10 bases for units of 1 to 5 bases.  It's NaN for a unit length of 0 or NaN, so
-    that no length reaches it.
-    """
-    return unit_lengths * torch.clamp(torch.ceil(MIN_REPEAT_LENGTH / unit_lengths), min=MIN_REPEAT_UNITS)
+# the keys of the metadata of the repeat settings, in the order of RepeatSettings' fields
+REPEAT_SETTINGS_KEYS = ("MIN_REPEAT_LENGTH", "MIN_REPEAT_UNITS", "MAX_REPEAT_UNIT_LENGTH")
+
+
+def recorded_repeat_settings(metadata: dict[str, str]) -> RepeatSettings | None:
+    """the repeat settings that a table's metadata records, or none if it doesn't record them all"""
+    if not all(key in metadata for key in REPEAT_SETTINGS_KEYS):
+        return None
+    return RepeatSettings(*(int(metadata[key]) for key in REPEAT_SETTINGS_KEYS))
 
 
 @dataclass
@@ -75,6 +96,8 @@ class SlippageCounts:
     # the contigs of the counts' reference and their lengths, or none if the table doesn't name them
     reference_contigs: list[str] = field(default_factory=list)
     reference_contig_lengths: list[int] = field(default_factory=list)
+    # the settings of which STRs the table counts, or none if it doesn't record them
+    repeat_settings: RepeatSettings | None = None
 
     def num_strs(self) -> int:
         return len(self.contigs)
@@ -116,4 +139,5 @@ def read_slippage_counts(path, min_depth: int = 0) -> SlippageCounts:
         alt_allele_frequencies_sa=torch.tensor(rows[list(ALT_ALLELE_FREQUENCY_COLUMNS)].astype(float).to_numpy()),
         reference_contigs=[name for name, _, _ in contig_lengths],
         reference_contig_lengths=[int(length) for _, _, length in contig_lengths],
+        repeat_settings=recorded_repeat_settings(table.metadata),
     )

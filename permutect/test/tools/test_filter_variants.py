@@ -43,7 +43,7 @@ from permutect.slippage.easy_str_regions import EasyStrRegions
 from permutect.slippage.slip_rates import MAX_ALLELE_LENGTH
 from permutect.slippage.slip_rates import MAX_UNIT_LENGTH
 from permutect.slippage.slip_rates import SLIPS
-from permutect.slippage.slippage_counts import min_str_lengths
+from permutect.slippage.slippage_counts import RepeatSettings
 from permutect.slippage.slippage_model import MIN_SLIPPAGE_STR_LENGTH
 from permutect.slippage.slippage_model import SlippageModel
 from permutect.test.architecture.test_posterior_model import make_read_orientation_model
@@ -250,7 +250,7 @@ def test_filtering_on_seqc2_wes_chr20(seqc2_filtering):
             num_slippage_calls += 1
             assert find_variant_type(v) in INDEL_VARIATIONS
             (unit_length, length), change = str_repeat_lengths(v), abs(str_repeat_count_change(v))
-            min_length = min_str_lengths(torch.tensor(float(unit_length))).item()
+            min_length = RepeatSettings().min_str_lengths(torch.tensor(float(unit_length))).item()
             learned = 1 <= unit_length <= 5 and change in (1, 2) and length >= min_length
             like_filter_mutect_calls = unit_length > 5 and change == 1 and length >= MIN_SLIPPAGE_STR_LENGTH
             assert learned or like_filter_mutect_calls, f"{v.CHROM}:{v.POS}"
@@ -502,7 +502,7 @@ def test_filtering_with_a_learned_slippage_model(tmp_path):
         if find_variant_type(v) not in INDEL_VARIATIONS or unit_length == 0:
             continue
         possible = log_priors[Call.SLIPPAGE] > constants.IMPOSSIBLE_LOG_PROB / 2
-        min_length = min_str_lengths(torch.tensor(float(unit_length))).item()
+        min_length = RepeatSettings().min_str_lengths(torch.tensor(float(unit_length))).item()
         if 1 <= unit_length <= 5 and abs(change) in (1, 2) and length >= min_length:
             # learned likelihoods, including those of two-unit changes, with a normal likelihood of their own
             num_learned += 1

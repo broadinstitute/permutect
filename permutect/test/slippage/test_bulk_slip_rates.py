@@ -45,10 +45,8 @@ def test_length_bins():
 def test_bulk_strs():
     cases = [
         ((1, 12, bins(no_change=90, minus_1=10), 0, math.nan), True),
-        ((5, 10, bins(no_change=100), 0, math.nan), True),  # the shortest 5-mer STR
-        ((1, 7, bins(no_change=100), 0, math.nan), True),  # the shortest homopolymer
-        ((2, 6, bins(no_change=100), 0, math.nan), False),  # shorter than any dinucleotide STR
-        ((6, 12, bins(no_change=100), 0, math.nan), False),  # too long a repeat unit
+        ((2, 6, bins(no_change=100), 0, math.nan), True),  # however short, if the table has it
+        ((1, 40, bins(no_change=100), 0, math.nan), True),
         ((1, 41, bins(no_change=100), 0, math.nan), False),  # too long
         ((1, 12, bins(no_change=85, minus_1=15), 0, math.nan), False),  # a change in 15% of the fragments
         ((1, 12, bins(no_change=86, minus_1=14), 0, math.nan), True),

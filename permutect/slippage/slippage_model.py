@@ -7,8 +7,9 @@ of repeat units of an STR spanning at least 8 reference bases, and slippage give
 
 A model from learn_slippage_model has slip rates learned from a sample sequenced like the tumor.  An indel can be
 slippage, with learned likelihoods, if it changes by one or two the number of units of an STR whose repeat unit has at
-most MAX_UNIT_LENGTH bases and that's at least as long as the STRs of CollectSTRSlippageCounts.  Other indels, of STRs
-with longer units, keep FilterMutectCalls' rule and likelihoods.
+most MAX_UNIT_LENGTH bases and that CollectSTRSlippageCounts counts with the settings of the table that the model
+learned from, which the model records.  Other indels, eg of STRs with longer units, keep FilterMutectCalls' rule and
+likelihoods.
 
 Given slippage, each read of the STR, in the tumor or the normal, slips by the indel's change with a hidden probability θ
 that belongs to the STR, and which the tumor and normal therefore share.  (How much slip rates vary from STR to STR,
@@ -41,6 +42,7 @@ errors, and the tumor's likelihood doesn't depend on the normal.
 """
 
 import math
+from dataclasses import asdict
 from dataclasses import dataclass
 
 import torch
@@ -56,7 +58,7 @@ from permutect.slippage.easy_str_regions import EasyStrRegions
 from permutect.slippage.slip_rates import MAX_UNIT_LENGTH
 from permutect.slippage.slip_rates import reference_slip_rates_and_totals
 from permutect.slippage.slip_rates import unit_indices
-from permutect.slippage.slippage_counts import min_str_lengths
+from permutect.slippage.slippage_counts import RepeatSettings
 from permutect.utils.enums import is_indel_b
 from permutect.utils.stats_utils import beta_binomial_log_lk
 
@@ -93,14 +95,14 @@ class StrAnnotations:
     positions_b: Tensor
 
 
-def str_indels_b(strs: StrAnnotations) -> Tensor:
+def str_indels_b(strs: StrAnnotations, repeat_settings: RepeatSettings = RepeatSettings()) -> Tensor:
     """
-    whether each variant is an indel of an STR whose repeat unit has at most MAX_UNIT_LENGTH bases and that's at least as
-    long as the STRs of CollectSTRSlippageCounts, whatever its change in units
+    whether each variant is an indel, whatever its change in units, of an STR whose repeat unit has at most
+    MAX_UNIT_LENGTH bases and that CollectSTRSlippageCounts counts with repeat_settings, by default its defaults
     """
-    unit_lengths_b, lengths_b = strs.unit_lengths_b, strs.lengths_b
-    short_units_b = (unit_lengths_b >= 1) & (unit_lengths_b <= MAX_UNIT_LENGTH)
-    return is_indel_b(strs.variant_types_b) & short_units_b & (lengths_b >= min_str_lengths(unit_lengths_b))
+    unit_lengths_b = strs.unit_lengths_b
+    counted_b = strs.lengths_b >= repeat_settings.min_str_lengths(unit_lengths_b)
+    return is_indel_b(strs.variant_types_b) & (unit_lengths_b <= MAX_UNIT_LENGTH) & counted_b
 
 
 class SlippageModel(nn.Module):
@@ -117,6 +119,7 @@ class SlippageModel(nn.Module):
         slip_concentration: float = math.nan,
         bulk_slip_rates: BulkSlipRates = None,
         easy_str_regions: EasyStrRegions = None,
+        repeat_settings: RepeatSettings = RepeatSettings(),
         decouple_tumor_and_normal_slippage: bool = False,
     ):
         """
@@ -124,9 +127,11 @@ class SlippageModel(nn.Module):
             the concentration of their Dirichlet-multinomial fit, if any
         :param bulk_slip_rates: the beta-binomials of the bulk of the STRs, if any, by tier, unit length and length bin
         :param easy_str_regions: the regions of the reference whose STRs are easy, which the bulk slip rates' tiers need
+        :param repeat_settings: the settings of which STRs the slippage counts that the slip rates learned from count
         """
         super().__init__()
         self.min_str_length = min_str_length
+        self.repeat_settings = repeat_settings
         # whether, with learned slip rates, the tumor and normal have independent slip probabilities (see above)
         self.decouple_tumor_and_normal_slippage = decouple_tumor_and_normal_slippage
         # buffers rather than parameters, since nothing that uses the model changes them
@@ -151,12 +156,12 @@ class SlippageModel(nn.Module):
     def learned_b(self, strs: StrAnnotations) -> Tensor:
         """
         whether each variant has the learned slip rates' likelihoods given slippage: with learned slip rates, an indel
-        that changes by one or two the number of units of an STR of str_indels_b
+        that changes by one or two the number of units of an STR of str_indels_b with the model's repeat settings
         """
         if not self.has_slip_rates():
             return torch.zeros_like(strs.changes_b, dtype=torch.bool)
         slips_b = (strs.changes_b.abs() == 1) | (strs.changes_b.abs() == 2)
-        return str_indels_b(strs) & slips_b
+        return str_indels_b(strs, self.repeat_settings) & slips_b
 
     def possible_b(self, strs: StrAnnotations) -> Tensor:
         """
@@ -269,6 +274,7 @@ class SlippageModel(nn.Module):
             "cell_means": self.cell_means_ul,
             "cell_concentrations": self.cell_concentrations_ul,
             "easy_str_regions": None if regions is None else regions.state(),
+            "repeat_settings": asdict(self.repeat_settings),
         }
         torch.save(state, path)
 
@@ -279,6 +285,8 @@ class SlippageModel(nn.Module):
             state["bulk_means"], state["bulk_concentrations"], state["cell_means"], state["cell_concentrations"]
         )
         regions = state["easy_str_regions"]
+        # models saved before they recorded their repeat settings all learned from tables of the defaults
+        repeat_settings = RepeatSettings(**state.get("repeat_settings", {}))
         return cls(
             tuple(state["allele_fraction_pseudocounts"]),
             state["min_str_length"],
@@ -286,5 +294,6 @@ class SlippageModel(nn.Module):
             state["slip_concentration"],
             bulk_slip_rates,
             None if regions is None else EasyStrRegions.from_state(regions),
+            repeat_settings,
             decouple_tumor_and_normal_slippage,
         )

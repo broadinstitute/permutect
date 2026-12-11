@@ -27,7 +27,6 @@ from permutect.slippage.slippage_counts import COUNT_COLUMNS
 from permutect.slippage.slippage_counts import NO_CHANGE_BIN
 from permutect.slippage.slippage_counts import NOT_WHOLE_UNITS_BIN
 from permutect.slippage.slippage_counts import SlippageCounts
-from permutect.slippage.slippage_counts import min_str_lengths
 from permutect.utils.math_utils import prob_to_logit
 
 # the tiers, indexed by d
@@ -68,21 +67,13 @@ def length_bins(lengths: Tensor) -> Tensor:
 
 def bulk_strs(counts: SlippageCounts) -> Tensor:
     """
-    whether each STR of counts is in the bulk: of a unit length of at most MAX_UNIT_LENGTH, of a length from
-    CollectSTRSlippageCounts' default minimum to MAX_LENGTH, with no change of whole units in MAX_CHANGE_FRACTION of its
-    fragments and no alt allele more common than MAX_ALT_ALLELE_FREQUENCY
+    whether each STR of counts is in the bulk: at most MAX_LENGTH bases long, with no change of whole units in
+    MAX_CHANGE_FRACTION of its fragments and no alt allele more common than MAX_ALT_ALLELE_FREQUENCY
     """
-    unit_lengths_s, lengths_s = counts.unit_lengths_s, counts.repeat_lengths_s
     max_change_fractions_s = counts.counts_sk[:, list(CHANGE_BINS)].max(dim=-1).values / counts.depths_s().clamp(min=1)
     top_alt_changes_s, top_alt_frequencies_s = counts.alt_changes_sa[:, 0], counts.alt_allele_frequencies_sa[:, 0]
     common_alt_s = (top_alt_changes_s != 0) & (top_alt_frequencies_s > MAX_ALT_ALLELE_FREQUENCY)  # False for NaN
-    return (
-        (unit_lengths_s <= MAX_UNIT_LENGTH)
-        & (lengths_s >= min_str_lengths(unit_lengths_s))
-        & (lengths_s <= MAX_LENGTH)
-        & (max_change_fractions_s < MAX_CHANGE_FRACTION)
-        & ~common_alt_s
-    )
+    return (counts.repeat_lengths_s <= MAX_LENGTH) & (max_change_fractions_s < MAX_CHANGE_FRACTION) & ~common_alt_s
 
 
 def log_beta(a: Tensor, b: Tensor) -> Tensor:

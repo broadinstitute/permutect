@@ -5,7 +5,7 @@ import torch
 
 from permutect.slippage.slippage_counts import NO_CHANGE_BIN
 from permutect.slippage.slippage_counts import NOT_WHOLE_UNITS_BIN
-from permutect.slippage.slippage_counts import min_str_lengths
+from permutect.slippage.slippage_counts import RepeatSettings
 from permutect.slippage.slippage_counts import read_slippage_counts
 
 HEADER = (
@@ -69,6 +69,16 @@ def test_the_reference_contigs_are_read_if_the_table_names_them(tmp_path):
     assert counts.reference_contig_lengths == [64444167, 3503]
 
 
+def test_the_repeat_settings_are_read_if_the_table_records_them(tmp_path):
+    path = tmp_path / "slippage-counts.table"
+    path.write_text(TABLE)
+    assert read_slippage_counts(path).repeat_settings is None
+    # collect_str_slippage_counts records them, unlike GATK
+    settings = "#<METADATA>MIN_REPEAT_LENGTH=10\n#<METADATA>MIN_REPEAT_UNITS=3\n#<METADATA>MAX_REPEAT_UNIT_LENGTH=4\n"
+    path.write_text(TABLE.replace("NA12878\n", "NA12878\n" + settings))
+    assert read_slippage_counts(path).repeat_settings == RepeatSettings(min_length=10, min_units=3, max_unit_length=4)
+
+
 def test_strs_where_the_reference_has_neither_the_most_nor_second_most_fragments_are_dropped(tmp_path):
     path = tmp_path / "slippage-counts.table"
     path.write_text(TABLE + DROPPED_ROWS + KEPT_ROWS)
@@ -88,10 +98,15 @@ def test_strs_with_fewer_fragments_than_the_minimum_depth_are_dropped(tmp_path, 
 
 
 def test_min_str_lengths_are_those_of_collect_str_slippage_counts():
-    # the shortest STR of at least 7 bases in at least 2 whole units, for each repeat unit length
-    assert min_str_lengths(torch.tensor([1, 2, 3, 4, 5])).tolist() == [7, 8, 9, 8, 10]
+    # by default, the shortest STR of at least 7 bases in at least 2 whole units, for each repeat unit length
+    assert RepeatSettings().min_str_lengths(torch.tensor([1, 2, 3, 4, 5])).tolist() == [7, 8, 9, 8, 10]
+    # at least 10 bases in at least 3 whole units, and none with units longer than 3 bases
+    settings = RepeatSettings(min_length=10, min_units=3, max_unit_length=3)
+    assert settings.min_str_lengths(torch.tensor([1, 2, 3, 4, 5])).tolist() == [10, 10, 12, math.inf, math.inf]
     # none for variants outside STRs or without annotations
-    assert all(math.isnan(length) for length in min_str_lengths(torch.tensor([0.0, math.nan])).tolist())
+    assert all(
+        math.isnan(length) for length in RepeatSettings().min_str_lengths(torch.tensor([0.0, math.nan])).tolist()
+    )
 
 
 def test_table_without_a_sample_is_an_error(tmp_path):
