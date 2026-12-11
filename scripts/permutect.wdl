@@ -496,22 +496,24 @@ task PermutectFiltering {
     }
 
     Int num_cpus = select_first([cpu, 4])
-    # In training, 2 DataLoader workers were as fast as more, and without them it was 16% slower.  They and the main process
-    # need at least 4 CPUs (2 cores).
+    # In filtering a WGS on a T4 with 4 vCPUs (December 2026), the artifact model's pass over the test data took 21 s with
+    # 2 DataLoader workers, 21 s with 3 or 4, 26 s with 1 and 38 s with none; in training, too, 2 were as fast as more.
+    # They and the main process need at least 4 CPUs (2 cores).
     Int num_dataloader_workers = select_first([num_workers, if num_cpus >= 4 then 2 else 0])
 
-    # Without mem, an estimate of the peak memory from measurements in November 2026, plus 1.5 GB of margin:
-    # - preprocessing the test dataset, in a spawned process per CPU that imports torch and permutect, takes about 1.8 GB
-    #   plus 0.62 GB per process, whatever the dataset's size
-    # - afterwards memory peaks at about 3.75 GB plus 0.64 GB per GB of the test dataset's text, which bgzip compresses
-    #   about five-fold, so 3.2 GB per GB of the bgzipped dataset.  The data loader's chunks are at most an eighth of the
-    #   free memory, so this overestimates for a smaller machine.
-    # - each DataLoader worker adds up to about 0.5 GB.  The batch size and the number of GPUs don't matter.
-    Float preprocessing_gb = 1.8 + 0.62 * num_cpus
-    Float filtering_gb = 3.75 + 3.2 * size(test_dataset, "GB")
-    Float peak_gb = (if preprocessing_gb > filtering_gb then preprocessing_gb else filtering_gb) + 0.5 * num_dataloader_workers
-    # in MB as Cromwell counts them, 2^20 bytes, so a little more than the estimate
-    Int machine_mem = if defined(mem) then mem * 1000 else ceil((peak_gb + 1.5) * 1000)
+    # Without mem, an estimate of the peak memory, plus 1 GB of margin, from the VM's used memory, system included, in 14
+    # runs in December 2026 (bgzipped test datasets of 3 MB to 0.47 GB, 2 to 8 CPUs):
+    # - normalizing the test dataset, in a spawned process per CPU that imports torch and permutect, peaks at about 1.7 GB
+    #   plus 0.45 GB per process, whatever the dataset's size
+    # - afterwards memory peaks, in the artifact model's pass over the data or in writing the VCF, at about 2.4 GB plus
+    #   1.8 GB per GB of the bgzipped dataset plus 0.15 GB per DataLoader worker, which stop before the VCF.  The data
+    #   loader's chunks are at most an eighth of the memory, so this overestimates for a smaller machine.  The batch size
+    #   and the number of GPUs don't matter.
+    Float preprocessing_gb = 1.7 + 0.45 * num_cpus
+    Float filtering_gb = 2.4 + 1.8 * size(test_dataset, "GB") + 0.15 * num_dataloader_workers
+    Float peak_gb = if preprocessing_gb > filtering_gb then preprocessing_gb else filtering_gb
+    # in MB as Cromwell counts them, 2^20 bytes, since size counts a GB as 2^30 bytes
+    Int machine_mem = if defined(mem) then mem * 1000 else ceil((peak_gb + 1.0) * 1024)
     # the reference, the bgzipped test dataset and its normalized copy, in temporary memory maps, about half the size of
     # the dataset's text and so 2.5 times the dataset's size, the VCF, as given, pre-filtered and filtered, and the truth
     # VCF and concordance's VCFs of the calls
