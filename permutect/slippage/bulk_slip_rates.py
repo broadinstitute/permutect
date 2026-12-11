@@ -128,8 +128,16 @@ def fit_beta_binomial(slips_s: Tensor, depths_s: Tensor) -> tuple[float, float]:
         optimizer.step(closure)
         with torch.no_grad():
             value = loss(parameters).item()
+        # a start that ran off to NaN or infinity loses to any that didn't; a NaN best would never be replaced, since
+        # every comparison with NaN is false
+        if not (math.isfinite(value) and torch.all(torch.isfinite(parameters))):
+            continue
         if best is None or value < best[0]:
             best = (value, parameters.detach().clone())
+    if best is None:
+        raise RuntimeError(
+            f"every start of the beta-binomial fit to {len(slips_s)} STRs diverged (slip rate {rate:.3g})"
+        )
     mean, concentration = torch.sigmoid(best[1][0]).item(), torch.exp(best[1][1]).item()
     return mean, min(concentration, MAX_CONCENTRATION)
 
