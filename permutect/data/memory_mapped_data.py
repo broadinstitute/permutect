@@ -370,10 +370,15 @@ class MemoryMappedData:
         artifact_filters: Set[str],
         segmentation=None,
         normal_segmentation=None,
+        ibd_intervals=None,
+        normal_ibd_intervals=None,
     ) -> Generator[Datum, None, None]:
-        # a new empty segmentation for each call: lookups add an empty tree for each contig to a defaultdict
+        # A new empty segmentation for each call: lookups add an empty tree for each contig to a defaultdict.  The
+        # segmentations have the MAFs of segments, and the IBD intervals the segments in runs of homozygosity.
         segmentation = defaultdict(IntervalTree) if segmentation is None else segmentation
         normal_segmentation = defaultdict(IntervalTree) if normal_segmentation is None else normal_segmentation
+        ibd_intervals = defaultdict(IntervalTree) if ibd_intervals is None else ibd_intervals
+        normal_ibd_intervals = defaultdict(IntervalTree) if normal_ibd_intervals is None else normal_ibd_intervals
 
         print("recording filters, allele frequencies, repeat lengths and alt orientation counts from input VCF")
         # the annotations of each record go to a table in a temporary file rather than to memory, so that memory doesn't
@@ -413,7 +418,13 @@ class MemoryMappedData:
         annotations.sort()
         try:
             yield from self._annotated_data(
-                annotations, contig_ranks, contig_index_to_name_map, segmentation, normal_segmentation
+                annotations,
+                contig_ranks,
+                contig_index_to_name_map,
+                segmentation,
+                normal_segmentation,
+                ibd_intervals,
+                normal_ibd_intervals,
             )
         finally:
             annotations.close()
@@ -425,6 +436,8 @@ class MemoryMappedData:
         contig_index_to_name_map,
         segmentation,
         normal_segmentation,
+        ibd_intervals,
+        normal_ibd_intervals,
     ) -> Generator[Datum, None, None]:
         """the data that have records in the table of VCF annotations, annotated"""
         for datum in self.generate():
@@ -459,6 +472,8 @@ class MemoryMappedData:
                 new_datum.set(Data.LOG_ALLELE_FREQUENCY, log_allele_frequency)
                 new_datum.set(Data.MAF, maf)
                 new_datum.set(Data.NORMAL_MAF, normal_maf)
+                new_datum.set(Data.IBD, 1.0 if ibd_intervals[contig_name][position] else 0.0)
+                new_datum.set(Data.NORMAL_IBD, 1.0 if normal_ibd_intervals[contig_name][position] else 0.0)
                 for data_field, field in (
                     (Data.OTHER_ALLELE_FREQUENCY, "other_allele_frequency"),
                     (Data.REPEAT_UNIT_LENGTH, "repeat_unit_length"),
@@ -481,6 +496,8 @@ class MemoryMappedData:
         artifact_filters: Set[str],
         segmentation=None,
         normal_segmentation=None,
+        ibd_intervals=None,
+        normal_ibd_intervals=None,
     ) -> MemoryMappedData:
         generator = self.generate_vcf_annotated_data(
             input_vcf=input_vcf,
@@ -488,6 +505,8 @@ class MemoryMappedData:
             artifact_filters=artifact_filters,
             segmentation=segmentation,
             normal_segmentation=normal_segmentation,
+            ibd_intervals=ibd_intervals,
+            normal_ibd_intervals=normal_ibd_intervals,
         )
         return MemoryMappedData.from_generator(
             reads_datum_source=generator,

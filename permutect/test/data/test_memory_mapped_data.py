@@ -297,8 +297,8 @@ def test_reads_dataset_shards_share_the_memory(monkeypatch, capsys):
     assert chunk_messages == ["Worker 0 will divide its portion of the data into 3 chunks."] * 2
 
 
-def annotated_mafs(tmp_path, **segmentations) -> list:
-    # the MAF and normal MAF that VCF annotation gives an SNV at chr1:100 and a deletion at chr1:200
+def annotated_mafs(tmp_path, fields=(Data.MAF, Data.NORMAL_MAF), **segmentations) -> list:
+    # the MAF and normal MAF, or other fields, that VCF annotation gives an SNV at chr1:100 and a deletion at chr1:200
     vcf = tmp_path / "variants.vcf"
     vcf.write_text(
         VCF_HEADER
@@ -312,7 +312,7 @@ def annotated_mafs(tmp_path, **segmentations) -> list:
     annotated = memory_mapped_data.make_vcf_annotate_memory_mapped_data(
         str(vcf), {0: "chr1"}, artifact_filters=set(), **segmentations
     )
-    return [(float(datum.get(Data.MAF)), float(datum.get(Data.NORMAL_MAF))) for datum in annotated.generate()]
+    return [tuple(float(datum.get(field)) for field in fields) for datum in annotated.generate()]
 
 
 def test_vcf_annotation_without_a_segmentation(tmp_path):
@@ -326,6 +326,17 @@ def test_vcf_annotation_without_a_segmentation(tmp_path):
     segmentation = defaultdict(IntervalTree)
     segmentation["chr1"][90:150] = 0.25
     assert annotated_mafs(tmp_path, segmentation=segmentation) == [(0.25, 0.5), (0.5, 0.5)]
+
+
+def test_vcf_annotation_of_runs_of_homozygosity(tmp_path):
+    ibd_fields = (Data.IBD, Data.NORMAL_IBD)
+    # without runs, neither variant is in one
+    assert annotated_mafs(tmp_path, ibd_fields) == [(0.0, 0.0), (0.0, 0.0)]
+    tumor_runs, normal_runs = defaultdict(IntervalTree), defaultdict(IntervalTree)
+    tumor_runs["chr1"][150:250] = True
+    normal_runs["chr1"][50:250] = True
+    runs = dict(ibd_intervals=tumor_runs, normal_ibd_intervals=normal_runs)
+    assert annotated_mafs(tmp_path, ibd_fields, **runs) == [(0.0, 1.0), (1.0, 1.0)]
 
 
 def test_vcf_annotation_records_repeat_lengths(tmp_path):

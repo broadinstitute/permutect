@@ -670,7 +670,10 @@ task SegmentPileups {
 
     # numba parallelizes the E-step: in December 2026 segment_pileups took 6.6 minutes on a genome with 2 vCPUs, 4.3 with
     # 4 and 3.0 with 8.  The task also spends about 4 minutes starting its VM and copying files, so 8 vCPUs cost about 40%
-    # more than 4.  2 cost about 20% less, a fraction of a cent, but a 2-vCPU N2 VM has at most 16 GB.
+    # more than 4.  2 cost about 20% less, a fraction of a cent, but a 2-vCPU N2 VM has at most 16 GB.  Those times
+    # predate the hidden state for runs of homozygosity, whose factorial EM made segment_pileups 2 to 5 times slower on
+    # genomes: in December 2026 the task took 12 to 40 minutes on genomes with 4 vCPUs, rather than 6 to 17, and 4 to 8
+    # on exomes, rather than 3 to 5.
     Int num_cpus = select_first([cpu, 4])
 
     # Without mem, an estimate of the peak memory, plus 1.5 GB of margin.  In December 2026 the peak was about 1.1 GB plus

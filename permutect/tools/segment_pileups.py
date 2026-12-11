@@ -17,7 +17,6 @@ from permutect.segmentation.pileup_summaries import PileupSummaries
 from permutect.segmentation.pileup_summaries import read_pileup_summaries
 from permutect.segmentation.plotting import plot_segmentation
 from permutect.segmentation.segmenter import Segment
-from permutect.segmentation.segmenter import WarmStart
 from permutect.segmentation.segmenter import make_segments
 from permutect.segmentation.segmenter import refit_emissions
 from permutect.segmentation.segmenter import segment
@@ -30,6 +29,7 @@ SEGMENTS_COLUMNS = (
     "secondary_minor_allele_fraction",
     "minor_allele_fraction_low",
     "minor_allele_fraction_high",
+    "run_of_homozygosity",
 )
 
 # segment_pileups warns that a sample's population allele frequencies are miscalibrated if over at least
@@ -53,10 +53,13 @@ def parse_arguments(argv=None):
         "population allele frequencies of the common SNPs in their GATK GetPileupSummaries tables, and estimate the "
         "sample's contamination as GATK CalculateContamination does.  Segmentation and contamination alternate: the "
         "first segmentation assumes no contamination and each later one uses the latest estimate.  The segments "
-        "tables have the format of the segmentation of GATK CalculateContamination plus three columns.  The secondary "
+        "tables have the format of the segmentation of GATK CalculateContamination plus four columns.  The secondary "
         "MAF: between two segments a gap segment has the MAF of the first and the secondary MAF of the second, and "
         "within a segment the secondary MAF equals the MAF.  The low and high MAFs: the bounds of the narrowest interval "
-        "with 80% of the posterior of a segment's MAF, or NaN for a gap segment."
+        "with 80% of the posterior of a segment's MAF, or NaN for a gap segment.  Run of homozygosity: true if the "
+        "segment is in a run where the person's two haplotypes are identical by descent but for a few differences, "
+        "and otherwise false; a gap segment has the value of the segment before it.  A run's MAF is that of its "
+        "haplotypes, eg 1/2 in a normal."
     )
     parser.add_argument("--" + constants.INPUT_NAME, required=True, help="GetPileupSummaries table of the sample")
     parser.add_argument(
@@ -206,20 +209,26 @@ def segment_sites(
     """
     if len(sites.positions_n) == 0:
         return SampleSegmentation(sample, emission_model=EmissionModel(contamination=contamination))
-    if warm_start is not None:
-        warm_start = WarmStart(warm_start.maf_prior_k.numpy(), warm_start.jump_rate, warm_start.emission_model)
     segmentation = segment(
         sites.pileups,
         sites.positions_n,
         sites.lengths_c,
         contamination=contamination,
-        warm_start=warm_start,
+        warm_start=None if warm_start is None else warm_start.warm_start(),
         **segmentation_arguments,
     )
-    args = (sites.contigs_c, sites.lengths_c, sites.positions_n, segmentation.run_starts_r, segmentation.run_mafs_r3)
-    hmm_parameters = (torch.from_numpy(segmentation.mafs_k), torch.from_numpy(segmentation.prior_k))
+    runs = (segmentation.run_starts_r, segmentation.run_mafs_r3, segmentation.run_ibd_r)
+    segments = make_segments(sites.contigs_c, sites.lengths_c, sites.positions_n, *runs)
+    ibd_prior_z = None if segmentation.ibd_prior_z is None else torch.from_numpy(segmentation.ibd_prior_z)
     return SampleSegmentation(
-        sample, make_segments(*args), segmentation.emission_model, *hmm_parameters, segmentation.jump_rate
+        sample,
+        segments,
+        segmentation.emission_model,
+        torch.from_numpy(segmentation.mafs_k),
+        torch.from_numpy(segmentation.prior_k),
+        segmentation.jump_rate,
+        ibd_prior_z,
+        segmentation.ibd_jump_rate,
     )
 
 
@@ -229,7 +238,7 @@ def write_segments(table, sample: str, segments: list[Segment]):
         file.write("\t".join(SEGMENTS_COLUMNS) + "\n")
         for s in segments:
             mafs = "\t".join(_format_maf(maf) for maf in (s.maf, s.secondary_maf, s.maf_low, s.maf_high))
-            file.write(f"{s.contig}\t{s.start}\t{s.end}\t{mafs}\n")
+            file.write(f"{s.contig}\t{s.start}\t{s.end}\t{mafs}\t{str(s.ibd).lower()}\n")
 
 
 def _format_maf(maf: float) -> str:
@@ -265,13 +274,14 @@ def segment_pileups(
     sample = pileup_summaries.sample
     sites = segmentation_sites(pileup_summaries)
     warn_if_miscalibrated(sample, sites.pileups)
-    normal_pileup_summaries, normal_segmentation, normal_segments = None, None, None
+    normal_pileup_summaries, normal_segmentation, normal_segments, normal_ibd_het_rate = None, None, None, 1.0
     if normal_input_table is not None:
         normal_pileup_summaries = read_pileup_summaries(normal_input_table)
         normal_sites = segmentation_sites(normal_pileup_summaries)
         warn_if_miscalibrated(normal_pileup_summaries.sample, normal_sites.pileups)
         normal_segmentation = segment_sites(normal_pileup_summaries.sample, normal_sites, 0.0, **segmentation_arguments)
         normal_segments = normal_segmentation.segments
+        normal_ibd_het_rate = normal_segmentation.emission_model.ibd_het_rate.item()
 
     # each segmentation after the first starts from the previous one's parameters, since the contamination hardly changes
     # them
@@ -284,18 +294,19 @@ def segment_pileups(
                 "the emission parameters are refitted to it"
             )
             if len(sites.positions_n) > 0:
-                warm_start = WarmStart(
-                    tumor_segmentation.maf_prior_k.numpy(),
-                    tumor_segmentation.jump_rate,
-                    tumor_segmentation.emission_model,
-                )
                 tumor_segmentation.emission_model = refit_emissions(
-                    sites.pileups, sites.positions_n, sites.lengths_c, warm_start, contamination
+                    sites.pileups, sites.positions_n, sites.lengths_c, tumor_segmentation.warm_start(), contamination
                 )
             break
         tumor_segmentation = segment_sites(sample, sites, contamination, tumor_segmentation, **segmentation_arguments)
+        # the genotype model's priors in runs of homozygosity have the IBD het rate of the segmentation of its sites
         contamination, error = calculate_contamination(
-            pileup_summaries, tumor_segmentation.segments, normal_pileup_summaries, normal_segments
+            pileup_summaries,
+            tumor_segmentation.segments,
+            normal_pileup_summaries,
+            normal_segments,
+            ibd_het_rate=tumor_segmentation.emission_model.ibd_het_rate.item(),
+            normal_ibd_het_rate=normal_ibd_het_rate,
         )
         print(f"contamination iteration {iteration}: contamination {contamination:.6f}, error {error:.6f}")
     segments = tumor_segmentation.segments

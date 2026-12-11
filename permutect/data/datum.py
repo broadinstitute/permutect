@@ -82,8 +82,8 @@ class Data(enum.Enum):
 
     # float array elements
     # log allele frequency, maf, normal maf, cached artifact logit, the repeat lengths, the alt and ref orientation
-    # counts and the repeat count change are not used until the posterior model.  They are NaN until filter_variants
-    # sets them from the VCF, the germline model and the artifact model.
+    # counts, the repeat count change and the runs of homozygosity are not used until the posterior model.  They are NaN
+    # until filter_variants sets them from the VCF, the germline model and the artifact model.
     # allele frequency is stored as its natural log because population allele frequencies can be too small for float16
     SEQ_ERROR_LOG_LK = (FLOAT_DTYPE, 0)
     NORMAL_SEQ_ERROR_LOG_LK = (FLOAT_DTYPE, 1)
@@ -109,6 +109,10 @@ class Data(enum.Enum):
     # for an indel that the germline resource lacks, the largest population allele frequency of the resource's other
     # indel alleles at its locus, from the OTHERAF annotation of propose_variants, or else 0
     OTHER_ALLELE_FREQUENCY = (FLOAT_DTYPE, 13)
+    # 1 if the variant is in a run of homozygosity of the tumor's segmentation, and otherwise 0, and likewise for the
+    # normal's segmentation
+    IBD = (FLOAT_DTYPE, 14)
+    NORMAL_IBD = (FLOAT_DTYPE, 15)
     # after this, at the end of the float16 array comes the sub-array containing the INFO vector
 
     def __init__(self, dtype: np.dtype, idx: int):
@@ -145,9 +149,9 @@ Data.INFO_START_IDX = Data.NUM_SCALAR_FLOAT_ELEMENTS
 # layout fail to load rather than being misread.  Version 2 added REPEAT_UNIT_LENGTH and REPEAT_LENGTH, which moved the
 # INFO vector, version 3 likewise added ALT_F1R2_COUNT, ALT_F2R1_COUNT and REPEAT_COUNT_CHANGE, and version 4
 # REF_F1R2_COUNT and REF_F2R1_COUNT, version 5 ALLELE_KEY_HIGH and ALLELE_KEY_LOW, which moved the haplotypes, and
-# version 6 two slots each for the original depths and alt counts and the contig, and version 7 OTHER_ALLELE_FREQUENCY,
-# which moved the INFO vector.
-DATA_LAYOUT_VERSION = 7
+# version 6 two slots each for the original depths and alt counts and the contig, version 7 OTHER_ALLELE_FREQUENCY, and
+# version 8 IBD and NORMAL_IBD, which moved the INFO vector.
+DATA_LAYOUT_VERSION = 8
 
 
 def allele_key_halves(key):

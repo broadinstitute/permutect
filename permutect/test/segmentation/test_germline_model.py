@@ -21,7 +21,7 @@ EMISSION_PARAMETERS = dict(
 
 
 def emission_model() -> EmissionModel:
-    model = EmissionModel(**EMISSION_PARAMETERS, outlier_weight=0.005)
+    model = EmissionModel(**EMISSION_PARAMETERS, outlier_weight=0.005, ibd_het_rate=0.06)
     with torch.no_grad():
         model.parametrizations.outlier_weight.original.fill_(50.0)
     return model
@@ -30,14 +30,15 @@ def emission_model() -> EmissionModel:
 def sample_segmentation(sample: str) -> SampleSegmentation:
     segments = [
         Segment("chr1", 100, 2000, 0.3, 0.3, 0.28, 0.32),
-        # a gap between segments, with the MAFs of the segments before and after
-        Segment("chr1", 2001, 2999, 0.3, 0.5),
-        Segment("chr1", 3000, 5000, 0.5, 0.5, 0.48, 0.5),
+        # a gap between segments, with the MAFs of the segments before and after, in a run of homozygosity
+        Segment("chr1", 2001, 2999, 0.3, 0.5, ibd=True),
+        Segment("chr1", 3000, 5000, 0.5, 0.5, 0.48, 0.5, ibd=True),
         Segment("chr2", 10, 20, 0.1, 0.1, 0.0, 0.2),
     ]
     maf_states_k = torch.linspace(0, 0.5, 51, dtype=torch.float64)
     maf_prior_k = torch.softmax(torch.randn(51, dtype=torch.float64, generator=torch.Generator().manual_seed(0)), 0)
-    return SampleSegmentation(sample, segments, emission_model(), maf_states_k, maf_prior_k, 3e-8)
+    ibd_prior_z = torch.tensor([0.6, 0.4], dtype=torch.float64)
+    return SampleSegmentation(sample, segments, emission_model(), maf_states_k, maf_prior_k, 3e-8, ibd_prior_z, 3e-5)
 
 
 def all_alt_counts(depth: int, num_sites: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -54,17 +55,28 @@ def germline_model() -> GermlineModel:
     return model
 
 
-def tumor_only_germline_log_likelihoods(model: GermlineModel, alt_counts, depths, log_afs, mafs) -> torch.Tensor:
-    # without a normal, whose depths are 0 and MAFs 1/2
+def tumor_only_germline_log_likelihoods(
+    model: GermlineModel, alt_counts, depths, log_afs, mafs, tumor_ibd=None
+) -> torch.Tensor:
+    # without a normal, whose depths are 0, MAFs 1/2 and segmentation empty
+    tumor_only = GermlineModel(model.tumor, contamination=model.contamination, indel_parameters=model.indel_parameters)
     zeros = torch.zeros_like(alt_counts)
-    return model.germline_log_likelihoods(alt_counts, depths, zeros, zeros, log_afs, mafs, torch.full_like(mafs, 0.5))
+    return tumor_only.germline_log_likelihoods(
+        alt_counts, depths, zeros, zeros, log_afs, mafs, torch.full_like(mafs, 0.5), tumor_ibd=tumor_ibd
+    )
 
 
-def test_germline_log_likelihoods_are_normalized():
-    # the joint distribution of the tumor's and normal's alt counts given that the person carries the alt allele sums
-    # to 1, except where the normal has one distinct haplotype, so that no alt allele is on its minor haplotype alone,
-    # and it sums to 1 / (2 - q)
+@pytest.mark.parametrize("ibd", [False, True])
+def test_germline_log_likelihoods_are_normalized(ibd):
+    # The joint distribution of the tumor's and normal's alt counts given that the person carries the alt allele, with
+    # het rate rho relative to Hardy-Weinberg, 1 outside runs of homozygosity, sums to (1 + rho(1 - q)) / (2 - q), ie 1
+    # outside runs: the phases of a het, each of weight (1 - w) rho (1 - q) / (2 - q), the balanced het,
+    # w * 2 rho (1 - q) / (2 - q), and the hom alt, (1 - rho(1 - q)) / (2 - q).  Where the normal has one distinct
+    # haplotype no alt allele is on its minor haplotype alone, and it sums to (1 + w rho (1 - q)) / (2 - q).  The person's
+    # runs are the normal's, so the tumor's are ignored.
     model = germline_model()
+    w = model.tumor.emission_model.outlier_weight.item()
+    rho = model.normal.emission_model.ibd_het_rate.item() if ibd else 1.0
     allele_frequencies_n = torch.tensor([1e-6, 0.01, 0.3, 0.5, 0.9, 1.0, 0.2, 0.01], dtype=torch.float64)
     tumor_mafs_n = torch.tensor([0.5, 0.4, 0.2, 0.0, 0.5, 0.3, 0.0, 0.3], dtype=torch.float64)
     normal_mafs_n = torch.tensor([0.5, 0.45, 0.2, 0.5, 0.3, 0.5, 0.0, 0.01], dtype=torch.float64)
@@ -83,10 +95,14 @@ def test_germline_log_likelihoods_are_normalized():
         per_site(torch.log(allele_frequencies_n)),
         per_site(tumor_mafs_n),
         per_site(normal_mafs_n),
+        tumor_ibd=per_site(torch.full_like(tumor_mafs_n, not ibd, dtype=torch.bool)),
+        normal_ibd=per_site(torch.full_like(tumor_mafs_n, ibd, dtype=torch.bool)),
     )
     totals_n = torch.exp(torch.logsumexp(log_likelihoods_nkj.flatten(start_dim=1), dim=1))
     one_haplotype_n = normal_mafs_n < HOMOZYGOUS_NORMAL_MAF
-    expected_n = torch.where(one_haplotype_n, 1 / (2 - allele_frequencies_n), torch.ones_like(allele_frequencies_n))
+    q_n = allele_frequencies_n
+    one_haplotype_total_n = (1 + w * rho * (1 - q_n)) / (2 - q_n)
+    expected_n = torch.where(one_haplotype_n, one_haplotype_total_n, (1 + rho * (1 - q_n)) / (2 - q_n))
     assert torch.allclose(totals_n, expected_n)
 
 
@@ -130,7 +146,8 @@ def test_without_a_normal_haplotype_no_alt_allele_is_on_the_minor_haplotype_alon
     # where the normal has one distinct haplotype, a tumor MAF of 0.33, from a tumor segment that smooths over a short
     # run of homozygosity, can't explain a tumor alt fraction of 0.33 with a normal without alt reads.  That holds for a
     # normal MAF slightly above 0 too, at which the normal's lack of alt reads would be likely if the alt allele could be
-    # on its minor haplotype.
+    # on its minor haplotype.  Nor can a balanced het of a run of homozygosity, alt fraction 1/2 in the normal too, explain
+    # a normal without alt reads: with this normal's low het concentration, 20, it leaves about e^-32.
     model = germline_model()
     log_afs, tumor_mafs = torch.log(torch.tensor([1e-6])), torch.tensor([0.33])
     tumor_alt, tumor_depth = torch.tensor([46.0]), torch.tensor([136.0])
@@ -142,25 +159,117 @@ def test_without_a_normal_haplotype_no_alt_allele_is_on_the_minor_haplotype_alon
             tumor_alt, tumor_depth, normal_alt, normal_depth, log_afs, tumor_mafs, normal_mafs
         ).item()
 
-    assert germline(0.0) < -50
-    assert germline(HOMOZYGOUS_NORMAL_MAF / 10) < -50
+    assert germline(0.0) < -30
+    assert germline(HOMOZYGOUS_NORMAL_MAF / 10) < -30
 
 
-def test_without_a_normal_germline_log_likelihoods_are_the_carrier_part_of_the_tumors_emissions():
-    # the emission is a mixture of hom refs, carriers and outliers, with weights (1 - w)(1 - q)^2, (1 - w) q (2 - q) and w
+@pytest.mark.parametrize("ibd", [False, True])
+def test_without_a_normal_germline_log_likelihoods_are_the_carrier_part_of_the_tumors_emissions(ibd):
+    # The emission is a mixture of hom refs, carriers and outliers, with weights (1 - w)(1 - q)(1 - rho q),
+    # (1 - w) q(1 + rho(1 - q)) and w, where rho is the het rate relative to Hardy-Weinberg, 1 outside runs of
+    # homozygosity.  Relative to the Hardy-Weinberg probability of carrying the alt allele, q(2 - q), as the posterior
+    # model's prior is, the carriers' part is (rho (1 - q) H + ((1 - rho) + rho q) A) / (2 - q), where H sums the phases
+    # of a het.  The germline likelihood is this carrier part, except that of the outliers it keeps the balanced hets,
+    # w * 2 rho (1 - q) / (2 - q) * T(1/2), with the phased hets' weight times 1 - w.
     model = germline_model()
     emission_model = model.tumor.emission_model
-    alt_counts_n = torch.tensor([0.0, 5.0, 20.0, 39.0], dtype=torch.float64)
+    rho = emission_model.ibd_het_rate if ibd else 1.0
+    alt_counts_n = torch.tensor([0.0, 5.0, 20.0, 39.0, 21.0], dtype=torch.float64)
     depths_n = torch.full_like(alt_counts_n, 40.0)
-    q_n = torch.tensor([0.02, 0.2, 0.5, 0.7], dtype=torch.float64)
-    mafs_n = torch.tensor([0.5, 0.25, 0.45, 0.5], dtype=torch.float64)
-    hom_ref_n, _, _ = emission_model.genotype_log_likelihoods(alt_counts_n, depths_n, q_n, mafs_n)
-    carrier_n = tumor_only_germline_log_likelihoods(model, alt_counts_n, depths_n, torch.log(q_n), mafs_n)
+    q_n = torch.tensor([0.02, 0.2, 0.5, 0.7, 0.3], dtype=torch.float64)
+    mafs_n = torch.tensor([0.5, 0.25, 0.45, 0.5, 0.0], dtype=torch.float64)
+    hom_ref_n, het_n, hom_alt_n = emission_model.genotype_log_likelihoods(alt_counts_n, depths_n, q_n, mafs_n)
+    # genotype_log_likelihoods' het term sums the two phases, so at MAF 1/2 it's 2 T(1/2)
+    _, two_balanced_n, _ = emission_model.genotype_log_likelihoods(
+        alt_counts_n, depths_n, q_n, torch.full_like(mafs_n, 0.5)
+    )
     w = emission_model.outlier_weight
-    expected_n = (1 - w) * ((1 - q_n) ** 2 * torch.exp(hom_ref_n) + q_n * (2 - q_n) * torch.exp(carrier_n))
-    expected_n += w / (depths_n + 1)
-    emission_n = emission_model.log_likelihoods(Pileups(alt_counts_n, depths_n, q_n), mafs_n[:, None]).squeeze(1)
-    assert torch.allclose(torch.exp(emission_n), expected_n)
+    hom_alt_weight_n = (1 - rho) + rho * q_n
+
+    carrier_n = (rho * (1 - q_n) * torch.exp(het_n) + hom_alt_weight_n * torch.exp(hom_alt_n)) / (2 - q_n)
+    hom_ref_weight_n = (1 - q_n) * (1 - rho * q_n)
+    expected_emission_n = (1 - w) * (hom_ref_weight_n * torch.exp(hom_ref_n) + q_n * (2 - q_n) * carrier_n)
+    expected_emission_n += w / (depths_n + 1)
+    pileups = Pileups(alt_counts_n, depths_n, q_n)
+    emission_n = emission_model.log_likelihoods(pileups, mafs_n[:, None], ibd).squeeze(1)
+    assert torch.allclose(torch.exp(emission_n), expected_emission_n)
+
+    het_part_n = (1 - w) * torch.exp(het_n) + w * torch.exp(two_balanced_n)
+    expected_germline_n = (rho * (1 - q_n) * het_part_n + hom_alt_weight_n * torch.exp(hom_alt_n)) / (2 - q_n)
+    tumor_ibd_n = torch.full_like(q_n, ibd, dtype=torch.bool)
+    germline_n = tumor_only_germline_log_likelihoods(model, alt_counts_n, depths_n, torch.log(q_n), mafs_n, tumor_ibd_n)
+    assert torch.allclose(torch.exp(germline_n), expected_germline_n)
+
+
+def test_runs_of_homozygosity_are_the_normals():
+    # with a normal, the person's runs of homozygosity are the normal's, and without one, the tumor's.  In a run, a
+    # common germline variant is likelier hom alt, and a balanced het is a fraction rho as likely.
+    model = germline_model()
+    log_afs, mafs = torch.log(torch.tensor([0.3, 0.3])), torch.tensor([0.5, 0.5])
+    tumor_alt, tumor_depth = torch.tensor([30.0, 60.0]), torch.tensor([60.0, 60.0])
+    normal_alt, normal_depth = torch.tensor([40.0, 80.0]), torch.tensor([80.0, 80.0])
+    true, false = torch.tensor([True, True]), torch.tensor([False, False])
+    counts = (tumor_alt, tumor_depth, normal_alt, normal_depth)
+
+    def germline(tumor_ibd, normal_ibd) -> torch.Tensor:
+        return model.germline_log_likelihoods(*counts, log_afs, mafs, mafs, tumor_ibd=tumor_ibd, normal_ibd=normal_ibd)
+
+    outside, inside = germline(false, false), germline(false, true)
+    # the float64 IBD het rate doesn't promote float32 inputs, as on a GPU
+    assert inside.dtype == outside.dtype == torch.float32
+    assert torch.equal(germline(true, false), outside) and torch.equal(germline(true, true), inside)
+    assert torch.equal(germline(None, None), outside)
+    rho, q = model.normal.emission_model.ibd_het_rate.item(), 0.3
+    # practically all of the het's likelihood is its phased terms', and all of the hom alt's its own
+    assert (inside - outside)[0].item() == pytest.approx(math.log(rho), abs=1e-3)
+    assert (inside - outside)[1].item() == pytest.approx(math.log((1 - rho * (1 - q)) / q), abs=1e-3)
+
+    def tumor_only(tumor_ibd) -> torch.Tensor:
+        return tumor_only_germline_log_likelihoods(model, tumor_alt, tumor_depth, log_afs, mafs, tumor_ibd)
+
+    rho = model.tumor.emission_model.ibd_het_rate.item()
+    assert (tumor_only(true) - tumor_only(false))[0].item() == pytest.approx(math.log(rho), abs=1e-3)
+
+
+def test_a_balanced_het_in_a_segment_of_maf_0_is_germline():
+    # A balanced het, alt fraction 1/2, in a segment given MAF 0 outside runs of homozygosity, eg by an error of the
+    # segmentation, fits no genotype.  It keeps the outlier weight's share of the germline likelihood rather than being
+    # impossible, tumor-only and in tumor and normal alike.
+    model = germline_model()
+    w = model.tumor.emission_model.outlier_weight.item()
+    q = 0.3
+    log_afs, zero_mafs = torch.log(torch.tensor([q])), torch.tensor([0.0])
+    tumor_alt, tumor_depth = torch.tensor([30.0]), torch.tensor([60.0])
+    normal_alt, normal_depth = torch.tensor([40.0]), torch.tensor([80.0])
+
+    def germline(model: GermlineModel, tumor_only: bool) -> float:
+        if tumor_only:
+            return tumor_only_germline_log_likelihoods(model, tumor_alt, tumor_depth, log_afs, zero_mafs).item()
+        return model.germline_log_likelihoods(
+            tumor_alt, tumor_depth, normal_alt, normal_depth, log_afs, zero_mafs, zero_mafs
+        ).item()
+
+    def balanced(emission_model: EmissionModel, alt_count, depth) -> float:
+        _, alt_on_minor, _, _ = emission_model.phased_genotype_log_likelihoods(
+            alt_count, depth, torch.tensor([q]), torch.tensor([0.5])
+        )
+        return alt_on_minor.item()
+
+    # practically all of the germline likelihood is the balanced het's
+    tumor_balanced = balanced(model.tumor.emission_model, tumor_alt, tumor_depth)
+    normal_balanced = balanced(model.normal.emission_model, normal_alt, normal_depth)
+    balanced_het_weight = math.log(w * 2 * (1 - q) / (2 - q))
+    assert germline(model, tumor_only=True) == pytest.approx(balanced_het_weight + tumor_balanced, abs=1e-3)
+    assert germline(model, tumor_only=False) == pytest.approx(
+        balanced_het_weight + tumor_balanced + normal_balanced, abs=1e-3
+    )
+
+    # with a negligible outlier weight, such a het would be all but impossible
+    negligible = germline_model()
+    with torch.no_grad():
+        negligible.tumor.emission_model.parametrizations.outlier_weight.original.fill_(-50.0)
+    for tumor_only in (True, False):
+        assert germline(model, tumor_only) > germline(negligible, tumor_only) + 20
 
 
 def test_germline_log_likelihoods_of_no_reads_are_zero():
@@ -193,8 +302,9 @@ def test_maf_of_zero_or_one():
     alt_counts, depths = torch.tensor([0.0, 30.0, 15.0, 15.0]), torch.full((4,), 30.0)
     result = tumor_only_germline_log_likelihoods(model, alt_counts, depths, log_afs, mafs)
     assert torch.all(torch.isfinite(result))
-    # all reads ref or all alt are far likelier than half of them alt
-    assert torch.all(result[:2] > result[2:] + 10)
+    # all reads ref or all alt are far likelier than half of them alt, which only a balanced het of a run of homozygosity
+    # explains, with the default outlier weight 1e-3
+    assert torch.all(result[:2] > result[2:] + 5)
 
 
 def test_contamination_log_likelihoods_are_normalized():
@@ -263,6 +373,27 @@ def test_maf_intervals():
     assert mafs("chr1", 99) == mafs("chr1", 5001) == mafs("chr3", 1) == []
 
 
+def test_ibd_intervals():
+    intervals = sample_segmentation("tumor").ibd_intervals()
+
+    def in_run(contig, position) -> bool:
+        return bool(intervals[contig][position])
+
+    # the gap and the segment after it are in a run of homozygosity
+    assert in_run("chr1", 2001) and in_run("chr1", 2500) and in_run("chr1", 5000)
+    assert not any(in_run(*locus) for locus in (("chr1", 100), ("chr1", 2000), ("chr1", 5001), ("chr2", 15)))
+
+
+def test_warm_start():
+    segmentation = sample_segmentation("tumor")
+    warm_start = segmentation.warm_start()
+    assert np.array_equal(warm_start.prior_k, segmentation.maf_prior_k.numpy()) and warm_start.jump_rate == 3e-8
+    assert np.array_equal(warm_start.ibd_prior_z, [0.6, 0.4]) and warm_start.ibd_jump_rate == 3e-5
+    assert warm_start.emission_model is segmentation.emission_model
+    # without the IBD state
+    assert SampleSegmentation().warm_start().ibd_prior_z is None
+
+
 def test_save_and_load(tmp_path):
     model = GermlineModel(sample_segmentation("tumor"), sample_segmentation("normal"), 0.03, 0.002)
     path = tmp_path / "germline_model.pt"
@@ -275,6 +406,8 @@ def test_save_and_load(tmp_path):
         assert torch.equal(copy.maf_states_k, original.maf_states_k) and torch.equal(
             copy.maf_prior_k, original.maf_prior_k
         )
+        assert torch.equal(copy.ibd_prior_z, original.ibd_prior_z) and copy.ibd_jump_rate == original.ibd_jump_rate
+        assert [s.ibd for s in copy.segments] == [s.ibd for s in original.segments] == [False, True, True, False]
 
         def loci(segments):
             return [(segment.contig, segment.start, segment.end) for segment in segments]
@@ -303,10 +436,12 @@ def test_default_model(tmp_path):
     # without segments, every MAF is 1/2, and the emission models have their default parameters
     model = GermlineModel()
     assert all(len(intervals) == 0 for intervals in (model.tumor.maf_intervals(), model.normal.maf_intervals()))
+    assert len(model.tumor.ibd_intervals()) == 0
     path = tmp_path / "default.pt"
     model.save(path)
     loaded = GermlineModel.load(path)
     assert loaded.tumor.segments == [] and math.isnan(loaded.tumor.jump_rate)
+    assert len(loaded.tumor.ibd_prior_z) == 0 and math.isnan(loaded.tumor.ibd_jump_rate)
 
 
 def indel_parameters(shortfall_scale: float, log_concentration: float) -> IndelParameters:

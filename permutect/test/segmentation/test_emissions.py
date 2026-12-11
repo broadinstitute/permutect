@@ -16,13 +16,19 @@ def every_alt_count(depth: int, allele_frequency: float) -> Pileups:
     return Pileups(alt_counts_n, torch.full_like(alt_counts_n, depth), torch.full_like(alt_counts_n, allele_frequency))
 
 
-def simulate_pileups(model: EmissionModel, mafs_n: np.ndarray, rng: np.random.Generator) -> Pileups:
-    """sample sites from the emission model, given the MAF of each site"""
+def simulate_pileups(
+    model: EmissionModel, mafs_n: np.ndarray, rng: np.random.Generator, ibd_n: np.ndarray = None
+) -> Pileups:
+    """sample sites from the emission model, given the MAF of each site and whether it's in a run of homozygosity"""
     num_sites = len(mafs_n)
     allele_frequencies_n = rng.uniform(0.02, 0.98, num_sites)
     depths_n = rng.poisson(60, num_sites)
-    # the number of alt alleles, 0, 1 or 2 with the Hardy-Weinberg probabilities
+    # the number of alt alleles, 0, 1 or 2 with the Hardy-Weinberg probabilities, or in a run of homozygosity, where a
+    # fraction 1 - rho of sites have two copies of one allele, the inbred probabilities
     genotypes_n = rng.binomial(2, allele_frequencies_n)
+    if ibd_n is not None:
+        identical_n = ibd_n & (rng.random(num_sites) > model.ibd_het_rate.item())
+        genotypes_n = np.where(identical_n, 2 * rng.binomial(1, allele_frequencies_n), genotypes_n)
     het_alt_fractions_n = np.where(rng.random(num_sites) < 0.5, mafs_n, 1 - mafs_n)
     sample_alt_fractions_n = np.where(genotypes_n == 1, het_alt_fractions_n, genotypes_n / 2)
     with torch.no_grad():
@@ -62,7 +68,8 @@ def test_alt_fractions():
 
 @pytest.mark.parametrize("depth", [0, 1, 30])
 @pytest.mark.parametrize("allele_frequency", [0.01, 0.3, 0.9])
-def test_likelihoods_are_normalized(depth, allele_frequency):
+@pytest.mark.parametrize("ibd", [False, True])
+def test_likelihoods_are_normalized(depth, allele_frequency, ibd):
     model = EmissionModel(
         contamination=0.03,
         error_rate=0.01,
@@ -70,9 +77,10 @@ def test_likelihoods_are_normalized(depth, allele_frequency):
         het_concentration=80.0,
         reference_bias=1.15,
         outlier_weight=0.004,
+        ibd_het_rate=0.07,
     )
     with torch.no_grad():
-        log_likelihoods_nk = model.log_likelihoods(every_alt_count(depth, allele_frequency), MAFS_K)
+        log_likelihoods_nk = model.log_likelihoods(every_alt_count(depth, allele_frequency), MAFS_K, ibd)
     assert torch.allclose(torch.logsumexp(log_likelihoods_nk, dim=0), torch.zeros(len(MAFS_K), dtype=torch.float64))
 
 
@@ -91,6 +99,7 @@ def varied_model(contamination: float) -> EmissionModel:
         het_concentration=25.0,
         reference_bias=1.15,
         outlier_weight=0.004,
+        ibd_het_rate=0.07,
     )
 
 
@@ -107,33 +116,47 @@ def test_distinct_counts():
 
 
 @pytest.mark.parametrize("contamination", [0.0, 0.03])
-def test_compiled_log_likelihoods_match_torch(contamination):
+@pytest.mark.parametrize("ibd", [False, True])
+def test_compiled_log_likelihoods_match_torch(contamination, ibd):
     # without contamination, the compiled log likelihoods come from the terms of distinct pairs of alt count and depth
     model, pileups = varied_model(contamination), varied_pileups()
     mafs_k = np.linspace(0, 0.5, 11)
     with torch.no_grad():
-        expected_nk = model.log_likelihoods(pileups, torch.from_numpy(mafs_k)).numpy()
-    compiled_nk = model.compiled_log_likelihoods(pileups, mafs_k)
+        expected_nk = model.log_likelihoods(pileups, torch.from_numpy(mafs_k), ibd).numpy()
+    compiled_nk = model.compiled_log_likelihoods(pileups, mafs_k, ibd)
     assert compiled_nk.dtype == np.float64
     assert np.allclose(compiled_nk, expected_nk, rtol=1e-12, atol=1e-12)
-    # float32, as the segmenter's log emissions are by default, to float32 precision
-    float32_nk = model.compiled_log_likelihoods(pileups, mafs_k, dtype=np.float32)
+    # float32, to float32 precision
+    float32_nk = model.compiled_log_likelihoods(pileups, mafs_k, ibd, dtype=np.float32)
     assert float32_nk.dtype == np.float32 and np.allclose(float32_nk, expected_nk, rtol=1e-6, atol=1e-5)
+    # site by site
+    ibd_n = np.arange(len(pileups.alt_counts_n)) % 3 == 0
+    with torch.no_grad():
+        other_nk = model.log_likelihoods(pileups, torch.from_numpy(mafs_k), not ibd).numpy()
+    mixed_nk = model.compiled_log_likelihoods(pileups, mafs_k, ibd_n if ibd else ~ibd_n)
+    assert np.allclose(mixed_nk, np.where(ibd_n[:, None], expected_nk, other_nk), rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.parametrize("contamination", [0.0, 0.03])
+@pytest.mark.parametrize("num_ibd_states", [1, 2])
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_compiled_likelihoods_match_compiled_log_likelihoods(contamination, dtype):
+def test_factored_emissions_match_compiled_log_likelihoods(contamination, num_ibd_states, dtype):
     model, pileups = varied_model(contamination), varied_pileups()
     mafs_k = np.linspace(0, 0.5, 11)
-    expected_nk = model.compiled_log_likelihoods(pileups, mafs_k)
-    likelihoods_nk, log_scales_n = model.compiled_likelihoods(pileups, mafs_k, dtype)
-    assert likelihoods_nk.dtype == dtype
+    emissions = model.factored_emissions(pileups, mafs_k, num_ibd_states, dtype)
+    assert emissions.table_rk.dtype == dtype and emissions.num_ibd_states() == num_ibd_states
+    # without contamination, a table row per distinct pair of alt count and depth
+    num_rows = len(pileups.distinct_counts().alt_counts_u) if contamination == 0 else len(pileups.alt_counts_n)
+    assert emissions.table_rk.shape == (num_rows, len(mafs_k))
     tolerance = 1e-10 if dtype == np.float64 else 1e-6
-    assert np.allclose(np.log(likelihoods_nk) + log_scales_n[:, None], expected_nk, rtol=0, atol=tolerance)
-    # scaled so that the largest likelihood of a site is at most about 1, and none is below its outlier term
-    outlier_n = model.outlier_weight.item() / (pileups.depths_n.numpy() + 1)
-    assert np.all(likelihoods_nk <= 2) and np.all(likelihoods_nk >= (1 - tolerance) * outlier_n[:, None])
+    outlier_n1 = (model.outlier_weight.item() / (pileups.depths_n.numpy() + 1))[:, None]
+    for ibd in range(num_ibd_states):
+        ibd_n = np.full(len(pileups.alt_counts_n), ibd)
+        expected_nk = model.compiled_log_likelihoods(pileups, mafs_k, ibd_n)
+        assert np.allclose(emissions.log_emissions(ibd_n), expected_nk, rtol=0, atol=tolerance)
+        # scaled so that the largest likelihood of a site is at most about 1, and none is below its outlier term
+        likelihoods_nk = np.exp(expected_nk - emissions.log_scales_n[:, None])
+        assert np.all(likelihoods_nk <= 2) and np.all(likelihoods_nk >= (1 - tolerance) * outlier_n1)
 
 
 def test_ref_alt_symmetry():
@@ -143,6 +166,24 @@ def test_ref_alt_symmetry():
     mirrored = Pileups(30 - pileups.alt_counts_n, pileups.depths_n, 1 - pileups.allele_frequencies_n)
     with torch.no_grad():
         assert torch.allclose(model.log_likelihoods(pileups, MAFS_K), model.log_likelihoods(mirrored, MAFS_K))
+
+
+@pytest.mark.parametrize("allele_frequency", [0.1, 0.3, 0.5])
+def test_runs_of_homozygosity_have_few_hets(allele_frequency):
+    # in a run of homozygosity at MAF 1/2, a balanced het is a fraction rho as likely as in Hardy-Weinberg, and a site
+    # without alt reads has likelihood about (1 - q)(1 - rho q) rather than (1 - q)^2
+    model = EmissionModel(
+        error_rate=1e-4, hom_concentration=1000.0, het_concentration=1000.0, outlier_weight=1e-9, ibd_het_rate=0.05
+    )
+    sites = Pileups(
+        *(torch.tensor(values, dtype=torch.float64) for values in ([0, 20], [40, 40], [allele_frequency] * 2))
+    )
+    balanced = torch.tensor([0.5], dtype=torch.float64)
+    with torch.no_grad():
+        ratios_n = (model.log_likelihoods(sites, balanced, True) - model.log_likelihoods(sites, balanced))[:, 0]
+    q = allele_frequency
+    assert ratios_n[0].item() == pytest.approx(np.log((1 - 0.05 * q) / (1 - q)), rel=1e-4)
+    assert ratios_n[1].item() == pytest.approx(np.log(0.05), rel=1e-4)
 
 
 @pytest.mark.parametrize("allele_frequency", [0.1, 0.3, 0.5])
@@ -190,6 +231,28 @@ def test_fit_recovers_parameters(contamination):
     # only about 150 sites are outliers, and many of them look like plausible genotypes, so the outlier weight is
     # imprecise: different seeds give 0.0017 to 0.0049
     assert truth.outlier_weight.item() / 2 < model.outlier_weight.item() < 2 * truth.outlier_weight.item()
+
+
+@pytest.mark.parametrize("contamination", [0.0, 0.02])
+def test_fit_recovers_ibd_het_rate(contamination):
+    truth = EmissionModel(contamination=contamination, error_rate=0.005, reference_bias=1.1, ibd_het_rate=0.08)
+    rng = np.random.default_rng(6)
+    mafs_k = torch.tensor([0.2, 0.5], dtype=torch.float64)
+    states_n, ibd_n = rng.integers(0, 2, 50000), rng.random(50000) < 0.4
+    pileups = simulate_pileups(truth, mafs_k.numpy()[states_n], rng, ibd_n)
+    posteriors_nzk = torch.zeros(50000, 2, 2, dtype=torch.float64)
+    posteriors_nzk[np.arange(50000), ibd_n.astype(np.int64), states_n] = 1
+
+    model = EmissionModel(contamination=contamination)
+    model.fit(pileups, posteriors_nzk, mafs_k, max_iterations=100)
+    # about 20,000 sites in runs, about 500 of them hets
+    assert model.ibd_het_rate.item() == pytest.approx(truth.ibd_het_rate.item(), rel=0.1)
+    assert model.reference_bias.item() == pytest.approx(truth.reference_bias.item(), rel=0.01)
+
+    # posteriors without the IBD state are those of sites outside runs, which say nothing about the IBD het rate
+    outside = EmissionModel(contamination=contamination)
+    outside.fit(pileups, posteriors_nzk[:, 0, :], mafs_k, max_iterations=100)
+    assert outside.ibd_het_rate.item() == pytest.approx(0.04)
 
 
 def test_fit_step_size():
@@ -241,14 +304,19 @@ def test_pair_log_likelihoods_match_log_likelihoods():
     pileups = simulate_pileups(model, rng.choice([0.2, 0.5], 500), rng)
     mafs_k = torch.tensor([0.0, 0.2, 0.35, 0.5], dtype=torch.float64)
     sites_p, states_p = (torch.from_numpy(rng.integers(0, size, 2000)) for size in (500, 4))
+    ibd_p = torch.from_numpy(rng.random(2000) < 0.5)
     with torch.no_grad():
         expected_p = model.log_likelihoods(pileups, mafs_k)[sites_p, states_p]
         assert torch.allclose(model.pair_log_likelihoods(pileups, sites_p, mafs_k[states_p]), expected_p)
+        ibd_expected_p = model.log_likelihoods(pileups, mafs_k, True)[sites_p, states_p]
+        actual_p = model.pair_log_likelihoods(pileups, sites_p, mafs_k[states_p], ibd_p)
+        assert torch.allclose(actual_p, torch.where(ibd_p, ibd_expected_p, expected_p))
 
 
-def test_distinct_pair_log_likelihoods_match_pair_log_likelihoods():
+@pytest.mark.parametrize("with_ibd", [False, True])
+def test_distinct_pair_log_likelihoods_match_pair_log_likelihoods(with_ibd):
     # without contamination, the log likelihoods and their gradients from the terms of distinct pairs of alt count and
-    # depth are those of every pair of a site and a MAF
+    # depth are those of every pair of a site and a state
     model = EmissionModel(
         error_rate=0.002, hom_concentration=50.0, het_concentration=80.0, reference_bias=1.05, outlier_weight=0.004
     )
@@ -256,7 +324,8 @@ def test_distinct_pair_log_likelihoods_match_pair_log_likelihoods():
     pileups = simulate_pileups(model, rng.choice([0.2, 0.5], 500), rng)
     mafs_k = torch.tensor([0.0, 0.2, 0.35, 0.5], dtype=torch.float64)
     sites_p, states_p = (torch.from_numpy(rng.integers(0, size, 5000)) for size in (500, 4))
-    pairs = DistinctPairs.of(pileups, sites_p, states_p, mafs_k)
+    ibd_p = torch.from_numpy(rng.random(5000) < 0.3) if with_ibd else None
+    pairs = DistinctPairs.of(pileups, sites_p, states_p, mafs_k, ibd_p)
     assert len(pairs.alt_counts_u) < 500 and len(pairs.mafs_v) < 2000
     weights_p = torch.from_numpy(rng.random(5000))
 
@@ -264,10 +333,14 @@ def test_distinct_pair_log_likelihoods_match_pair_log_likelihoods():
         model.zero_grad()
         values_p = log_likelihoods()
         torch.sum(weights_p * values_p).backward()
-        return [values_p.detach()] + [parameter.grad.clone() for parameter in model.parameters()]
+        # a parameter that the log likelihoods don't depend on has no gradient
+        gradients = [torch.zeros_like(p) if p.grad is None else p.grad.clone() for p in model.parameters()]
+        return [values_p.detach()] + gradients
 
-    every_pair = values_and_gradients(lambda: model.pair_log_likelihoods(pileups, sites_p, mafs_k[states_p]))
+    every_pair = values_and_gradients(lambda: model.pair_log_likelihoods(pileups, sites_p, mafs_k[states_p], ibd_p))
     distinct_pairs = values_and_gradients(lambda: model.distinct_pair_log_likelihoods(pairs))
+    # the IBD het rate's gradient is 0 without IBD pairs, and not otherwise
+    assert (every_pair[-1].item() != 0) == with_ibd
     for every, distinct in zip(every_pair, distinct_pairs):
         assert torch.allclose(every, distinct, rtol=1e-10, atol=1e-10)
 

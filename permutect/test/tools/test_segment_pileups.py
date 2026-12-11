@@ -104,7 +104,8 @@ def check_true_mafs(germline_model: GermlineModel, sample: SimulatedSample):
     for true_start, true_end in runs(sample.true_mafs_n, sample.lengths_c):
         middle = (true_start + true_end) // 2
         (interval,) = segmentation[contigs_n[middle]][sample.positions_n[middle]]
-        assert interval.data == pytest.approx(sample.true_mafs_n[middle], abs=0.02)
+        # MAFs are on a grid of 0.005, and 0.5 - 0.48 is slightly more than 0.02 in floating point
+        assert interval.data == pytest.approx(sample.true_mafs_n[middle], abs=0.021)
 
 
 def test_segment_pileups(tmp_path, capsys):
@@ -229,6 +230,41 @@ def test_tumor_and_normal_with_different_sites(tmp_path):
     assert outputs.contamination == pytest.approx(0.05, abs=0.01)
     check_true_mafs(outputs.germline_model, tumor)
     check_normal_segments(outputs.normal_lines, tumor.contigs_c)
+
+
+def test_runs_of_homozygosity(tmp_path):
+    # The person's runs of homozygosity, which the tumor and the normal share, are segments marked as runs in both
+    # samples' tables and germline model, with the MAFs of the MAF segments they're in.  The normal is still balanced
+    # everywhere, and the contamination estimate is unaffected.
+    rng = np.random.default_rng(7)
+    tumor = simulate_sample(
+        rng,
+        purity=0.7,
+        cell_fractions=[1.0],
+        contaminations=[0.03],
+        num_contigs=2,
+        segments_per_contig=(2, 3),
+        sites_per_segment=(1500, 2500),
+        ibd_runs_per_contig=4,
+    )
+    normal = simulate_matched_normal(rng, tumor, [])
+    tumor_table, normal_table = tmp_path / "tumor.pileups.table", tmp_path / "normal.pileups.table"
+    write_simulated_pileup_summaries(tumor_table, tumor)
+    write_simulated_pileup_summaries(normal_table, normal, "normal")
+    outputs = run_segment_pileups(tmp_path, tumor_table, normal_table)
+
+    assert outputs.contamination == pytest.approx(0.03, abs=0.01)
+    check_true_mafs(outputs.germline_model, tumor)
+    normal_rows = segments(outputs.normal_lines)
+    assert all(float(row[3]) >= 0.45 for row in normal_rows)
+    assert {row[7] for row in normal_rows} == {"true", "false"}
+    contigs_n = np.repeat(tumor.contigs_c, tumor.lengths_c)
+    for segmentation in (outputs.germline_model.tumor, outputs.germline_model.normal):
+        intervals = segmentation.ibd_intervals()
+        called_n = np.array([bool(intervals[c][p]) for c, p in zip(contigs_n, tumor.positions_n)])
+        assert np.sum(called_n & tumor.ibd_n) > 0.9 * np.sum(tumor.ibd_n)
+        assert np.sum(called_n & ~tumor.ibd_n) < 0.1 * np.sum(tumor.ibd_n)
+        assert len(segmentation.ibd_prior_z) == 2 and 0 < segmentation.emission_model.ibd_het_rate.item() < 0.1
 
 
 def test_segment_pileups_without_sites(tmp_path):

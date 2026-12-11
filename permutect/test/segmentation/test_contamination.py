@@ -122,10 +122,12 @@ def test_segment_mafs():
         Segment("1", 200, 300, 0.3, 0.3),
         # a segment of a contig without sites
         Segment("3", 1, 1000, 0.1, 0.1),
-        # a segment that leaves out the last site of its contig
-        Segment("2", 50, 60, 0.4, 0.4),
+        # a segment that leaves out the last site of its contig, in a run of homozygosity
+        Segment("2", 50, 60, 0.4, 0.4, ibd=True),
     ]
-    assert np.array_equal(segment_mafs(sites, segments), [0.5, 0.3, 0.3, 0.4, np.nan, 0.5, np.nan], equal_nan=True)
+    mafs_n, ibd_n = segment_mafs(sites, segments)
+    assert np.array_equal(mafs_n, [0.5, 0.3, 0.3, 0.4, np.nan, 0.5, np.nan], equal_nan=True)
+    assert np.array_equal(ibd_n, [False, False, False, True, False, False, False])
 
 
 def test_non_loh_threshold():
@@ -184,6 +186,20 @@ def test_genotype_model_contamination():
     sites = pileups(["1"] * num_sites, positions_n, depth - alt_counts_n, alt_counts_n, None, allele_frequencies_n)
     model = GenotypeModel(sites, [Segment("1", 1, num_sites, 0.5, 0.5)])
     assert model.contamination == pytest.approx(contamination, abs=0.005)
+
+
+def test_genotype_model_priors_in_runs_of_homozygosity():
+    # in a run of homozygosity, the priors of an inbred individual, whose het rate relative to Hardy-Weinberg is 0.1,
+    # and which an IBD het rate of 1 makes Hardy-Weinberg
+    sites = pileups(["1", "1"], [1, 2], [50, 50], [50, 0], allele_frequencies=[0.3, 0.3])
+    segments = [Segment("1", 1, 1, 0.5, 0.5), Segment("1", 2, 2, 0.5, 0.5, ibd=True)]
+    f = 0.3
+    hardy_weinberg = [(1 - f) ** 2, f * (1 - f), f * (1 - f), f**2]
+    inbred = [(1 - f) * (1 - 0.1 * f), 0.1 * f * (1 - f), 0.1 * f * (1 - f), f * (0.9 + 0.1 * f)]
+    priors_ng = torch.exp(GenotypeModel(sites, segments, ibd_het_rate=0.1).log_priors_ng)
+    assert torch.allclose(priors_ng, torch.tensor([hardy_weinberg, inbred], dtype=torch.float64))
+    expected = torch.log(torch.tensor(hardy_weinberg, dtype=torch.float64))
+    assert torch.equal(GenotypeModel(sites, segments).log_priors_ng[1], expected)
 
 
 def test_write_contamination_table(tmp_path):
