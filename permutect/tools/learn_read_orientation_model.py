@@ -39,12 +39,13 @@ def parse_arguments(argv=None):
         "--" + constants.CONVERGENCE_THRESHOLD_NAME,
         type=float,
         default=1e-4,
-        help="EM stops when the prior changes by at most this much (Euclidean distance) in an iteration",
+        help="EM stops when no context pair's genotype prior changes by more than this much (Euclidean distance) in a "
+        "cycle of SQUAREM and the damage distributions have stopped changing",
     )
     parser.add_argument(
         "--" + constants.MAX_EM_ITERATIONS_NAME,
         type=int,
-        default=20,
+        default=50,
         help="maximum number of iterations of expectation maximization",
     )
     return parser.parse_args(argv)
@@ -65,7 +66,7 @@ def learn_read_orientation_model(
     input_tar_gzs,
     output_path,
     convergence_threshold: float = 1e-4,
-    max_em_iterations: int = 20,
+    max_em_iterations: int = 50,
     germline_model: GermlineModel = None,
 ):
     """

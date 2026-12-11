@@ -267,7 +267,8 @@ def read_f1r2_counts(tar_gz_paths, segmentation: SampleSegmentation = None) -> d
     tar_gz_paths = list(tar_gz_paths)
     maf_mixtures = MafMixtures(segmentation)
     alt_table_columns = [*ALT_TABLE_COLUMNS, *(ALT_TABLE_POSITION_COLUMNS if maf_mixtures.has_segments() else ())]
-    sites = defaultdict(list)  # by sample, DataFrames of the distinct sites of each table
+    # by sample and context, arrays of the distinct sites of each table, their SITE_COLUMNS after the context and count
+    sites = defaultdict(lambda: defaultdict(list))
     capture_counts = defaultdict(list)  # by sample, DataFrames of the depths and F1R2 counts of each alt table
     num_histogram_tables = Counter()  # by sample and extension
     depths = defaultdict(set)  # by sample, the depths of its histogram tables
@@ -278,7 +279,7 @@ def read_f1r2_counts(tar_gz_paths, segmentation: SampleSegmentation = None) -> d
                 context = alt_table_context(name)
                 table = read_gatk_table(file, usecols=alt_table_columns, dtype={"alt": str, "contig": str})
                 sample = _sample(table, name, path)
-                sites[sample].append(alt_table_sites(table.rows, context, maf_mixtures))
+                _add_by_context(sites[sample], alt_table_sites(table.rows, context, maf_mixtures))
                 capture_counts[sample].append(alt_table_capture_counts(table.rows))
             elif extension in (REF_HISTOGRAM_EXTENSION, ALT_HISTOGRAM_EXTENSION):
                 alt = extension == ALT_HISTOGRAM_EXTENSION
@@ -288,7 +289,8 @@ def read_f1r2_counts(tar_gz_paths, segmentation: SampleSegmentation = None) -> d
                 sample = _sample(table, name, path)
                 num_histogram_tables[sample, extension] += 1
                 depths[sample].add(histogram_depths(table.columns, alt, f"{name} in {path}"))
-                sites[sample].extend(histogram_sites(chunk, alt, maf_mixtures) for chunk in table.rows)
+                for chunk in table.rows:
+                    _add_by_context(sites[sample], histogram_sites(chunk, alt, maf_mixtures))
 
     result = {}
     for sample, sample_sites in sites.items():
@@ -304,15 +306,13 @@ def read_f1r2_counts(tar_gz_paths, segmentation: SampleSegmentation = None) -> d
             raise ValueError(f"The F1R2 histogram tables of sample {sample} have different depths")
         (sample_depths,) = depths[sample]
 
-        # combine identical sites, in lexicographic order, as Sites keeps them
-        counts = pd.concat(sample_sites).groupby(list(SITE_COLUMNS))["count"].sum()
-        if unknown := set(counts.index.get_level_values("context")) - set(CONTEXTS):
+        if unknown := set(sample_sites) - set(CONTEXTS):
             raise ValueError(f"The F1R2 counts of sample {sample} have sites of unknown contexts {sorted(unknown)}")
+        # combine identical sites one context at a time, which bounds the temporaries, freeing the tables' arrays as it goes
         sites_by_context = dict.fromkeys(CONTEXTS, Sites.empty())
-        for context, context_counts in counts.groupby(level="context"):
-            keys = torch.tensor(context_counts.index.droplevel("context").to_frame().to_numpy(dtype=np.int64))
-            counts_n = torch.tensor(context_counts.to_numpy(dtype=np.int64))
-            sites_by_context[context] = Sites(keys[:, :4], counts_n, keys[:, 4], keys[:, 5])
+        for context in sorted(sample_sites):
+            columns = torch.from_numpy(np.concatenate(sample_sites.pop(context))).T
+            sites_by_context[context] = Sites.of(columns[:4].T, columns[6], columns[4], columns[5])
         capture = CaptureCounts.empty()
         if capture_counts[sample]:
             summed = pd.concat(capture_counts[sample]).groupby(["depth", "f1r2"])["count"].sum()
@@ -324,6 +324,12 @@ def read_f1r2_counts(tar_gz_paths, segmentation: SampleSegmentation = None) -> d
     if maf_mixtures.has_segments():
         print(f"MAF mixtures of the F1R2 counts' sites: {maf_mixtures.summary()}")
     return result
+
+
+def _add_by_context(sites_by_context, frame: pd.DataFrame):
+    """add the distinct sites of a table, a DataFrame of the SITE_COLUMNS and count, to its contexts' lists of arrays"""
+    for context, group in frame.groupby("context", sort=False):
+        sites_by_context[context].append(group[[*SITE_COLUMNS[1:], "count"]].to_numpy(dtype=np.int64))
 
 
 def _sample(table, name: str, path) -> str:

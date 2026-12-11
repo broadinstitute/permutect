@@ -53,9 +53,9 @@ def test_arguments():
     args = learn_read_orientation_model.parse_arguments(["--input", "a.tar.gz", "b.tar.gz", "--output", "model.pt"])
     assert getattr(args, constants.INPUT_NAME) == ["a.tar.gz", "b.tar.gz"]
     assert getattr(args, constants.OUTPUT_NAME) == "model.pt"
-    # GATK's defaults
+    # GATK's threshold, but more iterations than GATK's 20, which stop FFPE genomes and exomes just short of convergence
     assert getattr(args, constants.CONVERGENCE_THRESHOLD_NAME) == 1e-4
-    assert getattr(args, constants.MAX_EM_ITERATIONS_NAME) == 20
+    assert getattr(args, constants.MAX_EM_ITERATIONS_NAME) == 50
     assert getattr(args, constants.GERMLINE_MODEL_NAME) is None
 
 
