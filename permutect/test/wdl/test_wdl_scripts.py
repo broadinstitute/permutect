@@ -11,6 +11,7 @@ import subprocess
 import tarfile
 from collections import defaultdict
 
+import cyvcf2
 import pytest
 
 from permutect import constants
@@ -19,6 +20,7 @@ from permutect.tools import edit_dataset
 from permutect.tools import learn_read_orientation_model
 from permutect.tools import learn_slippage_model
 from permutect.tools import segment_pileups
+from permutect.utils.allele_utils import allele_key
 
 SCRIPTS_DIR = os.path.abspath(os.path.join(test_dir, "..", "..", "scripts"))
 COMPARE_WDL = os.path.join(SCRIPTS_DIR, "compare_permutect_results.wdl")
@@ -566,13 +568,36 @@ def run_with_fake_tools(working_dir, command: str, fake_tools: dict) -> tuple[bo
 
 @pytest.mark.parametrize("bcftools_exit_code, expected_calls", [(0, ["bcftools"]), (255, ["bcftools"])])
 def test_split_multiallelics_stops_when_bcftools_fails(tmp_path, bcftools_exit_code, expected_calls):
-    # eg bcftools norm exits with 255 at a REF mismatch after writing part of its output
-    inputs = {"reference": ["ref.fasta", "ref.fasta.fai"], "input_vcf": "input.vcf"}
-    command = fill_placeholders(task_command(PERMUTECT_WDL, "SplitMultiallelics"), inputs)
+    # eg bcftools norm exits with 255 at a malformed record after writing part of its output
+    command = fill_placeholders(task_command(PERMUTECT_WDL, "SplitMultiallelics"), {"input_vcf": "input.vcf"})
     fake_tools = {"bcftools": fake_tool(bcftools_exit_code)}
     succeeded, calls = run_with_fake_tools(tmp_path, command, fake_tools)
     assert succeeded == (bcftools_exit_code == 0)
     assert calls == expected_calls
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="needs bcftools")
+def test_split_multiallelics_keeps_the_positions_and_alleles_of_the_datasets(tmp_path):
+    # filter_variants finds each split record's datum by its position and its alleles trimmed on the right, and
+    # propose_variants' datum of each alt allele has the position and alleles of its record.  So splitting mustn't
+    # left-align, as bcftools norm with the reference did to the deletions that #387 didn't left-align, which then
+    # passed without a posterior (BG-23).  Here the first record deletes a T from the run of Ts at 100-110.
+    reference = list(("ACG" * 100)[:300])
+    reference[99:110] = "T" * 11
+    (tmp_path / "ref.fasta").write_text(">chr1\n" + "".join(reference) + "\n")
+    (tmp_path / "ref.fasta.fai").write_text("chr1\t300\t6\t300\t301\n")
+    records = [(105, "TT", "T"), (200, "CGA", "C,TGA")]
+    lines = ["##fileformat=VCFv4.2", "##contig=<ID=chr1,length=300>", "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO"]
+    lines += [f"chr1\t{position}\t.\t{ref}\t{alts}\t.\t.\t." for position, ref, alts in records]
+    (tmp_path / "input.vcf").write_text("\n".join(lines) + "\n")
+    inputs = {"input_vcf": "input.vcf", "reference": ["ref.fasta", "ref.fasta.fai"]}
+    command = fill_placeholders(task_command(PERMUTECT_WDL, "SplitMultiallelics"), inputs)
+    result = run_bash(command, tmp_path)
+    assert result.returncode == 0, result.stderr.decode()
+
+    split = [(v.POS, allele_key(v.REF, v.ALT[0])) for v in cyvcf2.VCF(str(tmp_path / "output.vcf"))]
+    datum_keys = [(position, allele_key(ref, alt)) for position, ref, alts in records for alt in alts.split(",")]
+    assert split == datum_keys
 
 
 def test_merging_proposals(tmp_path):
@@ -694,6 +719,11 @@ def test_permutect_filtering_evaluates_the_calls_with_a_truth_vcf(tmp_path, spli
     assert result.returncode == 0, result.stderr.decode()
     calls = (tmp_path / "calls.txt").read_text().splitlines()
 
+    # the calls are left-aligned and trimmed after filter_variants, which needs propose_variants' representation
+    normalize_command = (
+        "bcftools norm --no-version -f ref.fasta permutect-filtered.vcf -Oz -o permutect-filtered.vcf.gz"
+    )
+    assert normalize_command in calls
     split_command = "bcftools norm --no-version -m -any --atomize permutect-filtered.vcf.gz -Oz -o mnvs-split.vcf.gz"
     assert (split_command in calls) == split_mnvs
     words = next(call.split() for call in calls if call.startswith("concordance "))

@@ -92,6 +92,9 @@ FILTER_NAMES = [call_type.name.lower() for call_type in Call]
 # the filter of a variant that is SEQ_ERROR only because of damage, given a read orientation model: without damage in
 # SEQ_ERROR's likelihood, it would pass or be another call
 ORIENTATION_FILTER = "read_orientation"
+# the filter of a variant with tumor alt reads but no posterior, which Permutect can't call.  The dataset should have a
+# datum for every such variant, so this is a bug, such as a datum whose position and alleles aren't the VCF record's.
+NO_POSTERIOR_FILTER = "no_posterior"
 
 # the batch size of the passes over all the posterior data in fitting the spectra.  Its 65536 variants' somatic spectrum
 # likelihoods take about 130 MB for each intermediate tensor.
@@ -861,6 +864,7 @@ def apply_filtering_to_vcf(
     values_format = ",".join(["%.3f"] * len(Call))
     format_values = lambda values: values_format % tuple(values)
     filter_descriptions = {name: name for n, name in enumerate(FILTER_NAMES) if n != passing_call_type}
+    filter_descriptions[NO_POSTERIOR_FILTER] = "tumor alt reads but no Permutect posterior, eg missing from the dataset"
     if posterior_model.spectra.read_orientation_model is not None:
         filter_descriptions[ORIENTATION_FILTER] = "sequencing error only because of damage to one strand"
     # an uncompressed VCF is edited as text, which is faster, and gives the same output for one written by htslib
@@ -871,7 +875,7 @@ def apply_filtering_to_vcf(
     embedding_metrics = EmbeddingMetrics()  # only if there is labeled truth for evaluation
     projection_data = ProjectionData(embedding_metrics)
 
-    num_missing, missing_examples = 0, []
+    num_missing, num_missing_with_alt_reads, missing_examples = 0, 0, []
     for v in editor:
         filters = overlapping_filters(v, TRUSTED_ARTIFACT_FILTERS)
 
@@ -946,23 +950,35 @@ def apply_filtering_to_vcf(
             # It is possible due to various quirks of Mutect2 assembly and flags such as --genotype-germline-sites etc
             # that a site with zero alt depth can end up in the output VCF.  However, Permutect exludes such sites from
             # the test dataset.  Therefore, we manually check for such sites and make sure they get filtered!
+            # Any other variant without a posterior is filtered too, rather than passing without a call.
             _, total_alt_depth = tumor_depths(v, editor.tumor_sample_index)
             if total_alt_depth == 0:
                 filters.add(FILTER_NAMES[Call.SEQ_ERROR])
-            # without a posterior Permutect has no call to make, so keep the input's filters rather than writing PASS
+            else:
+                filters.add(NO_POSTERIOR_FILTER)
+                num_missing_with_alt_reads += 1
+                if len(missing_examples) < 5:
+                    missing_examples.append(f"{v.CHROM}:{v.POS} {v.REF}>{v.ALT[0]}")
+            # the input's filters are kept too
             if v.FILTER is not None:
                 filters.update(v.FILTER.split(";"))
             num_missing += 1
-            if len(missing_examples) < 5:
-                missing_examples.append(f"{v.CHROM}:{v.POS} {v.REF}>{v.ALT[0]}")
         # sorted, since the order of a set of strings changes from run to run with Python's hash randomization
         v.FILTER = ";".join(sorted(filters)) if filters else "PASS"
     projection_data.flush()  # before closing the table, whose rows it holds
     results_table.close()
     if num_missing > 0:
         print(
-            f"{num_missing} variants in the input VCF had no Permutect posterior, for example because they "
-            f"are missing from the dataset, and keep their input filters.  Examples: {', '.join(missing_examples)}"
+            f"{num_missing} variants in the input VCF had no Permutect posterior and keep their input filters: "
+            f"{num_missing - num_missing_with_alt_reads} without tumor alt reads, filtered as "
+            f"{FILTER_NAMES[Call.SEQ_ERROR]}, and {num_missing_with_alt_reads} with them, filtered as "
+            f"{NO_POSTERIOR_FILTER}"
+        )
+    if num_missing_with_alt_reads > 0:
+        print(
+            f"WARNING: {num_missing_with_alt_reads} variants with tumor alt reads are missing from the dataset, for "
+            f"example because the dataset represents them with other positions or alleles.  This is a bug.  "
+            f"Examples: {', '.join(missing_examples)}"
         )
 
     embedding_metrics.output_to_summary_writer(summary_writer, is_filter_variants=True)

@@ -217,6 +217,8 @@ def test_filtering_on_seqc2_wes_chr20(seqc2_filtering):
     num_artifact_filtered = 0
     for v in output_records:
         filters = record_filters(v)
+        # every variant with tumor alt reads has a datum, and so a posterior
+        assert filter_variants.NO_POSTERIOR_FILTER not in filters, f"{v.CHROM}:{v.POS} {v.REF}>{v.ALT[0]}"
         assert filters <= own_filters | filter_variants.TRUSTED_ARTIFACT_FILTERS, f"{v.CHROM}:{v.POS} {filters}"
         posterior_probs = v.INFO.get(filter_variants.POST_PROB_INFO_KEY)
         if filters & filter_variants.TRUSTED_ARTIFACT_FILTERS:
@@ -722,8 +724,10 @@ def test_germline_mode_records_a_missed_artifact_as_a_germline_call(tmp_path, mo
 
 
 @pytest.mark.parametrize("output_name", ["filtered.vcf", "filtered.vcf.gz"])  # edited as text and with cyvcf2
-def test_variants_without_a_posterior_keep_their_filters(tmp_path, output_name):
-    # such as those missing from the dataset, which keep the filters they had in the input instead of becoming PASS
+def test_variants_without_a_posterior_are_filtered_and_keep_their_filters(tmp_path, output_name, capsys):
+    # Variants missing from the dataset keep the filters they had in the input, and are filtered as sequencing errors
+    # without tumor alt reads and as no_posterior with them, instead of passing without a call, as variants that
+    # propose_variants didn't left-align did when the WDL left-aligned them before filter_variants (BG-23)
     datum = make_datum_with_alleles(0, 100, "C", "T")
     datum.set(Data.LOG_ALLELE_FREQUENCY, math.log(0.01))
     for data_field in (Data.MAF, Data.NORMAL_MAF):
@@ -733,6 +737,8 @@ def test_variants_without_a_posterior_keep_their_filters(tmp_path, output_name):
     lines = [
         vcf_line("C", "T", pos=100, filters="germline") + "\tAD\t10,0\t6,3",
         vcf_line("C", "G", pos=200, filters="germline;normal_artifact") + "\tAD\t10,0\t6,3",
+        vcf_line("C", "A", pos=300) + "\tAD\t10,0\t6,3",
+        vcf_line("C", "T", pos=400) + "\tAD\t10,2\t6,0",
     ]
     input_vcf.write_text(TUMOR_NORMAL_VCF_HEADER + "".join(line + "\n" for line in lines))
 
@@ -742,10 +748,16 @@ def test_variants_without_a_posterior_keep_their_filters(tmp_path, output_name):
     filter_variants.apply_filtering_to_vcf(
         str(input_vcf), output_vcf, {0: "chr1"}, nothing_is_an_error, [Batch([datum])], model, summary_writer
     )
-    scored, unscored = cyvcf2.VCF(output_vcf)
+    output = cyvcf2.VCF(output_vcf)
+    assert filter_variants.NO_POSTERIOR_FILTER in output.raw_header
+    scored, *unscored = output
     assert scored.INFO.get(filter_variants.POST_PROB_INFO_KEY) is not None and scored.FILTER is None
-    assert unscored.INFO.get(filter_variants.POST_PROB_INFO_KEY) is None
-    assert record_filters(unscored) == {"germline", "normal_artifact"}
+    assert all(v.INFO.get(filter_variants.POST_PROB_INFO_KEY) is None for v in unscored)
+    no_posterior, seq_error = filter_variants.NO_POSTERIOR_FILTER, FILTER_NAMES_OF_CALLS[Call.SEQ_ERROR]
+    expected_filters = [{"germline", "normal_artifact", no_posterior}, {no_posterior}, {seq_error}]
+    assert [record_filters(v) for v in unscored] == expected_filters
+    # the variants with alt reads are reported as a bug
+    assert "WARNING: 2 variants with tumor alt reads are missing from the dataset" in capsys.readouterr().out
 
 
 def test_filtering_needs_a_vcf_sorted_by_position(tmp_path):
