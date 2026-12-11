@@ -311,6 +311,14 @@ def test_error_only_because_of_damage(error_probability_without_damage, error_ca
     )
 
 
+@pytest.mark.parametrize(
+    "num_variants, expected",
+    [(1_670_000, 16_700), (710_000, 7_100), (20_000, 2048), (100, 2048)],  # genomes are one epoch, smaller data more
+)
+def test_default_spectrum_batch_size(num_variants, expected):
+    assert filter_variants.default_spectrum_batch_size(num_variants, batch_size=2048, num_warmup_steps=100) == expected
+
+
 def test_posterior_data_in_order_are_the_stored_data_a_batch_at_a_time():
     # posterior data have no reads, and their INFO vectors hold the embeddings
     data = []
