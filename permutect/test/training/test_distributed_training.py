@@ -17,6 +17,7 @@ from permutect.test.test_file_names import RELEASE_ARTIFACT_MODEL
 from permutect.training import model_training
 from permutect.training.balancer import Balancer
 from permutect.training.downsampler import Downsampler
+from permutect.training.downsampler import DownsamplingCollate
 from permutect.training.loss_recorder import LossRecorder
 from permutect.utils.enums import Epoch
 from permutect.utils.enums import ParameterSet
@@ -86,20 +87,23 @@ def evaluated_and_expected_weights(tensorboard_dir) -> tuple[list[list[float]], 
 
     evaluated = []
     EvaluationMetrics.make_plots = lambda self, *args, **kwargs: evaluated.append(self)
+    collate = DownsamplingCollate(Downsampler(num_sources=1), model_training.DOWNSAMPLINGS_PER_BATCH)
     model_training.evaluate_model(
         load_model(RELEASE_ARTIFACT_MODEL, device=device),
         epoch=1,
         num_sources=1,
         balancer=Balancer(num_sources=1, device=device),  # whose weights are all 1
-        downsampler=Downsampler(num_sources=1),
-        train_loader=train_dataset.make_data_loader(batch_size=64),
-        valid_loader=valid_dataset.make_data_loader(batch_size=64),
+        train_loader=train_dataset.make_data_loader(batch_size=64, collate_fn=collate),
+        valid_loader=valid_dataset.make_data_loader(batch_size=64, collate_fn=collate),
         summary_writer=SummaryWriter(f"{tensorboard_dir}/{rank}"),
     )
     epoch_types = (Epoch.TRAIN, Epoch.VALID)
     weights = [[metrics.accuracy_metrics_by_epoch_type[e].sum().item() for e in epoch_types] for metrics in evaluated]
-    # each datum is downsampled three times, and with one worker per process the shards are the size of the datasets
-    expected = [3.0 * world_size * len(dataset) for dataset in (train_dataset, valid_dataset)]
+    # each datum is downsampled DOWNSAMPLINGS_PER_BATCH times, and with one worker per process the shards are the size
+    # of the datasets
+    expected = [
+        model_training.DOWNSAMPLINGS_PER_BATCH * world_size * len(dataset) for dataset in (train_dataset, valid_dataset)
+    ]
     return weights, expected
 
 

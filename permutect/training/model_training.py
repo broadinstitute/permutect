@@ -18,8 +18,8 @@ from tqdm import trange
 
 from permutect.architecture.artifact_model import ArtifactModel
 from permutect.architecture.artifact_model import record_embeddings
-from permutect.data.batch import Batch
 from permutect.data.batch import DownsampledBatch
+from permutect.data.batch import DrawnBatch
 from permutect.data.batches_on_device import batches_on_device
 from permutect.data.count_binning import round_alt_count_to_bin_center
 from permutect.data.datum import Data
@@ -38,13 +38,15 @@ from permutect.training.balancer import Balancer
 from permutect.training.balancer import PlotType
 from permutect.training.checkpoint import Checkpoint
 from permutect.training.downsampler import Downsampler
+from permutect.training.downsampler import DownsamplingCollate
 from permutect.training.loss_recorder import LossRecorder
 from permutect.utils.enums import Epoch
 from permutect.utils.enums import Label
 
 WORST_OFFENDERS_QUEUE_SIZE = 100
 
-# each parent batch is downsampled this many times per training epoch, with an optimizer step for each
+# each parent batch is downsampled this many times, in training with an optimizer step for each.  The DataLoader's
+# workers draw the downsamplings on the CPU (DownsamplingCollate), so that sizing them doesn't wait for the GPU.
 DOWNSAMPLINGS_PER_BATCH = 2
 
 # The learning rate is constant until the final NUM_DECAY_EPOCHS epochs and then falls along a cosine to this fraction of
@@ -132,11 +134,14 @@ def train_artifact_model(
         device_ids = [device.index] if is_cuda else None
         training_step = DistributedDataParallel(training_step, device_ids=device_ids, static_graph=True)
 
-    train_loader = train_dataset.make_data_loader(training_params.batch_size, is_cuda, training_params.num_workers)
+    collate = DownsamplingCollate(downsampler, DOWNSAMPLINGS_PER_BATCH)
+    train_loader = train_dataset.make_data_loader(
+        training_params.batch_size, is_cuda, training_params.num_workers, collate
+    )
     valid_loader = (
         None
         if valid_dataset is None
-        else valid_dataset.make_data_loader(training_params.batch_size, is_cuda, training_params.num_workers)
+        else valid_dataset.make_data_loader(training_params.batch_size, is_cuda, training_params.num_workers, collate)
     )
     train_scheduler = cosine_decay_schedule(
         train_optimizer, training_params.num_epochs, DOWNSAMPLINGS_PER_BATCH * len(train_loader)
@@ -153,7 +158,6 @@ def train_artifact_model(
                 balancer,
                 checkpoint,
                 device,
-                downsampler,
                 epoch,
                 epoch_type,
                 epochs_per_evaluation,
@@ -186,7 +190,6 @@ def train_one_epoch(
     balancer: Balancer,
     checkpoint: Checkpoint,
     device: device,
-    downsampler: Downsampler,
     epoch: int,
     epoch_type: Epoch,
     epochs_per_evaluation: int,
@@ -209,13 +212,10 @@ def train_one_epoch(
     largest_average_loss = torch.zeros((), device=model._device)
     num_very_large_losses = torch.zeros((), device=model._device, dtype=torch.long)
 
-    parent_batch: Batch
+    parent_batch: DrawnBatch
     parent_batches = batches_on_device(loader, device=model._device)
     for parent_batch in tqdm(parent_batches, mininterval=60, total=len(loader), disable=not is_main_process()):
-        batch: DownsampledBatch
-        for downsampling_iteration in range(DOWNSAMPLINGS_PER_BATCH):
-            ref_fracs_b, alt_fracs_b = downsampler.calculate_downsampling_fractions(parent_batch)
-            batch = DownsampledBatch(parent_batch, ref_fracs_b, alt_fracs_b)
+        for batch in parent_batch.downsampled_batches():
             # validation needs no autograd graph
             with torch.set_grad_enabled(epoch_type == Epoch.TRAIN):
                 total_loss, output, losses = training_step(batch, balancer, update_balancer=epoch_type == Epoch.TRAIN)
@@ -254,7 +254,6 @@ def train_one_epoch(
             epoch,
             num_sources,
             balancer,
-            downsampler,
             train_loader,
             valid_loader,
             summary_writer,
@@ -271,7 +270,6 @@ def collect_evaluation_data(
     model: ArtifactModel,
     num_sources: int,
     balancer: Balancer,
-    downsampler: Downsampler,
     train_loader,
     valid_loader,
     report_worst: bool,
@@ -285,13 +283,11 @@ def collect_evaluation_data(
         assert epoch_type == Epoch.TRAIN or epoch_type == Epoch.VALID  # not doing TEST here
         loader = train_loader if epoch_type == Epoch.TRAIN else valid_loader
 
-        parent_batch: Batch
+        parent_batch: DrawnBatch
         parent_batches = batches_on_device(loader, device=model._device)
         for parent_batch in tqdm(parent_batches, mininterval=60, total=len(loader), disable=not is_main_process()):
-            # TODO: magic constant
-            for _ in range(3):
-                ref_fracs_b, alt_fracs_b = downsampler.calculate_downsampling_fractions(parent_batch)
-                batch = DownsampledBatch(parent_batch, ref_fracs_b=ref_fracs_b, alt_fracs_b=alt_fracs_b)
+            # the loader's DOWNSAMPLINGS_PER_BATCH downsamplings of each parent batch
+            for batch in parent_batch.downsampled_batches():
                 output = model.compute_batch_output(batch, balancer, update_balancer=False)
 
                 evaluation_metrics.record_batch(epoch_type, batch, logits=output.logits_b, weights=output.weights)
@@ -344,7 +340,6 @@ def evaluate_model(
     epoch: int,
     num_sources: int,
     balancer: Balancer,
-    downsampler: Downsampler,
     train_loader,
     valid_loader,
     summary_writer: SummaryWriter,
@@ -352,7 +347,7 @@ def evaluate_model(
 ):
     # self.freeze_all()
     evaluation_metrics, worst_offenders_by_label_and_alt_count = collect_evaluation_data(
-        model, num_sources, balancer, downsampler, train_loader, valid_loader, report_worst
+        model, num_sources, balancer, train_loader, valid_loader, report_worst
     )
     # in distributed training each process evaluates its own shard, in the same order of epoch types
     for epoch_type in (Epoch.TRAIN, Epoch.VALID):

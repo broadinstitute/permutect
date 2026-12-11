@@ -3,7 +3,9 @@ from __future__ import annotations
 import copy
 import math
 from enum import IntEnum
+from typing import Callable
 from typing import List
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -364,6 +366,33 @@ def report_data_without_alt_reads(batch: Batch):
     )
 
 
+class DownsamplingDraw(NamedTuple):
+    """
+    One downsampling of a batch: each datum's kept ref and alt counts, the indices of the kept reads in the batch's
+    reads, and the total numbers of kept ref and alt reads
+    """
+
+    ref_counts: Tensor
+    alt_counts: Tensor
+    read_indices: Tensor
+    ref_and_alt_totals: tuple[int, int]
+
+    def pin_memory(self) -> DownsamplingDraw:
+        return self._replace(
+            ref_counts=self.ref_counts.pin_memory(),
+            alt_counts=self.alt_counts.pin_memory(),
+            read_indices=self.read_indices.pin_memory(),
+        )
+
+    def to(self, device: torch.device) -> DownsamplingDraw:
+        is_cuda = device.type == "cuda"
+        return self._replace(
+            ref_counts=self.ref_counts.to(device, non_blocking=is_cuda),
+            alt_counts=self.alt_counts.to(device, non_blocking=is_cuda),
+            read_indices=self.read_indices.to(device, non_blocking=is_cuda),
+        )
+
+
 class DownsampledBatch(Batch):
     """
     wrapper class that downsamples reads on the fly without copying data
@@ -374,11 +403,7 @@ class DownsampledBatch(Batch):
         """
         This is delicate.  We're constructing it without calling super().__init__
         """
-        self.int_tensor = original_batch.int_tensor  # note: no copy -- we never modify it!!!
-        self.float_tensor = original_batch.float_tensor  # note: no copy -- we never modify it!!!
-        self.device = self.int_tensor.device
-        self.reads_re = original_batch.reads_re
-        self._finish_initialization_from_arrays()
+        self._share_tensors_of(original_batch)
         # at this point all member variables needed by the parent class are available
 
         old_ref_counts, old_alt_counts = (
@@ -406,7 +431,8 @@ class DownsampledBatch(Batch):
         offset_b = torch.randint(0, 2**31, (len(old_alt_counts),), device=self.device) % old_alt_counts.clamp(min=1)
         alt_ends = torch.cumsum(old_alt_counts, dim=0)
         alt_override_idx = torch.where(has_alts_b, alt_ends - offset_b - 1, old_total_alt)
-        keep_alt_mask[alt_override_idx] = 1
+        # unlike assigning the Python scalar 1, which copies it to the device, index_fill_ doesn't wait for the GPU
+        keep_alt_mask.index_fill_(0, alt_override_idx, 1)
         keep_alt_mask = keep_alt_mask[:old_total_alt]
 
         # the alt counts are the sums of the mask within the ranges of each datum
@@ -418,8 +444,9 @@ class DownsampledBatch(Batch):
         )
         # randomly assign ref reads to keep
 
-        # the number of kept reads is random, so the CPU waits for the GPU once, here, to size the downsampled reads and
-        # to learn whether any data had no alt reads
+        # the number of kept reads is random, so on a GPU the CPU waits for it here, to size the downsampled reads and to
+        # learn whether any data had no alt reads.  Training avoids that by drawing its downsamplings on the CPU
+        # (DrawnBatch).
         kept_ref, kept_alt, num_without_alts = torch.stack(
             (torch.sum(self.ref_counts), torch.sum(self.alt_counts), torch.sum(~has_alts_b))
         ).tolist()
@@ -433,6 +460,24 @@ class DownsampledBatch(Batch):
         kept_alt_indices = old_total_ref + torch.argsort(keep_alt_mask, descending=True, stable=True)[:kept_alt]
 
         self.read_indices = torch.hstack((kept_ref_indices, kept_alt_indices))
+
+    def _share_tensors_of(self, original_batch: Batch):
+        self.int_tensor = original_batch.int_tensor  # note: no copy -- we never modify it!!!
+        self.float_tensor = original_batch.float_tensor  # note: no copy -- we never modify it!!!
+        self.device = self.int_tensor.device
+        self.reads_re = original_batch.reads_re
+        self._finish_initialization_from_arrays()
+
+    @classmethod
+    def from_draw(cls, original_batch: Batch, draw: DownsamplingDraw) -> DownsampledBatch:
+        """a downsampling of a batch drawn elsewhere, eg on the CPU, whose tensors are on the batch's device"""
+        batch = cls.__new__(cls)
+        batch._share_tensors_of(original_batch)
+        batch.ref_counts, batch.alt_counts, batch.read_indices, batch.ref_and_alt_totals = draw
+        return batch
+
+    def draw(self) -> DownsamplingDraw:
+        return DownsamplingDraw(self.ref_counts, self.alt_counts, self.read_indices, self.ref_and_alt_totals)
 
     # override for downsampled counts
     def get(self, data_field: Data):
@@ -453,3 +498,29 @@ class DownsampledBatch(Batch):
     # override
     def get_reads_re(self) -> Tensor:
         return self.reads_re[self.read_indices]
+
+
+class DrawnBatch(Batch):
+    """
+    A batch and downsamplings of it drawn on the CPU, as training's DataLoader workers make them, so that the training
+    process knows the sizes of the downsampled batches without waiting for the GPU
+    """
+
+    def __init__(self, data: List[Datum], draw_fractions: Callable[[Batch], tuple[Tensor, Tensor]], num_draws: int):
+        super().__init__(data)
+        self.draws = [DownsampledBatch(self, *draw_fractions(self)).draw() for _ in range(num_draws)]
+        # drawing the fractions computed batch indices on the CPU, which a copy on a GPU mustn't share
+        self._finish_initialization_from_arrays()
+
+    def pin_memory(self):
+        super().pin_memory()
+        self.draws = [draw.pin_memory() for draw in self.draws]
+        return self
+
+    def copy_to(self, device, dtype):
+        new_batch = super().copy_to(device, dtype)
+        new_batch.draws = [draw.to(device) for draw in self.draws]
+        return new_batch
+
+    def downsampled_batches(self) -> list[DownsampledBatch]:
+        return [DownsampledBatch.from_draw(self, draw) for draw in self.draws]
