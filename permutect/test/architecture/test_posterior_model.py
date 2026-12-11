@@ -12,6 +12,7 @@ from permutect.architecture.posterior_model import PosteriorModel
 from permutect.architecture.posterior_model import best_error_probability_threshold
 from permutect.architecture.posterior_model import nonzero_by_part
 from permutect.architecture.posterior_model_priors import PosteriorModelPriors
+from permutect.architecture.spectra.seq_error_dispersion import SeqErrorDispersion
 from permutect.data.batch import Batch
 from permutect.data.count_binning import COUNT_BIN_SKIP
 from permutect.data.count_binning import NUM_ALT_COUNT_BINS
@@ -36,6 +37,7 @@ from permutect.slippage.slip_rates import SLIPS
 from permutect.slippage.slip_rates import reference_slip_rates
 from permutect.slippage.slippage_model import SlippageModel
 from permutect.test.architecture.test_posterior_model_priors import make_batch
+from permutect.test.architecture.test_seq_error_dispersion import nb_over_poisson
 from permutect.test.host_reads import permutect_calls
 from permutect.test.host_reads import permutect_device_tensors
 from permutect.test.segmentation.test_germline_model import sample_segmentation
@@ -443,6 +445,33 @@ def test_damage_needs_snvs_with_orientation_counts():
     assert torch.equal(seq_error_b, model.spectra.seq_error_log_likelihoods_b(batch, with_damage=True))
     assert torch.all(model.spectra.seq_error_log_likelihoods_b(batch, with_damage=False) == -30)
     assert_no_nan(model, batch)
+
+
+def test_seq_error_dispersion_changes_mutect2s_likelihood_of_snvs_alone():
+    # 6 alt reads of 100 are likelier as errors with overdispersion; an indel's likelihood doesn't change
+    dispersion = SeqErrorDispersion(0.8, 1e-3, [1.0] * 6)
+    batch = make_snv_batch([("ACG", "T", 6, 0)] * 2, SNV_VALUES)
+    batch.int_tensor[1, Data.VARIANT_TYPE.idx] = Variation.INSERTION
+    ratio = nb_over_poisson(6, 0.8, 100 * 1e-3 / 3)
+    model = PosteriorModel(-10, -10, device="cpu", seq_error_dispersion=dispersion)
+    seq_error_b = model.spectra.seq_error_log_likelihoods_b(batch)
+    assert ratio > 5
+    assert seq_error_b[0].item() == pytest.approx(SNV_VALUES[Data.SEQ_ERROR_LOG_LK] + ratio, abs=1e-4)
+    assert seq_error_b[1].item() == SNV_VALUES[Data.SEQ_ERROR_LOG_LK]
+    assert_no_nan(model, batch)
+
+    # with damage, the overdispersion changes Mutect2's half of the mixture alone, which without damage is all of it
+    with_dispersion, without = (
+        PosteriorModel(-10, -10, device="cpu", read_orientation_model=make_read_orientation_model(), **dispersion_arg)
+        for dispersion_arg in ({"seq_error_dispersion": dispersion}, {})
+    )
+    mixed, mixed_without = (
+        model.spectra.seq_error_log_likelihoods_b(batch)[0].item() for model in (with_dispersion, without)
+    )
+    mutect2 = math.exp(SNV_VALUES[Data.SEQ_ERROR_LOG_LK])
+    assert math.exp(mixed) == pytest.approx(math.exp(mixed_without) + 0.5 * mutect2 * math.expm1(ratio), rel=1e-4)
+    without_damage_b = with_dispersion.spectra.seq_error_log_likelihoods_b(batch, with_damage=False)
+    assert without_damage_b[0].item() == pytest.approx(SNV_VALUES[Data.SEQ_ERROR_LOG_LK] + ratio, abs=1e-4)
 
 
 def test_learning_leaves_the_germline_and_read_orientation_models_unchanged():

@@ -2,7 +2,8 @@
 //! Rather than building a pileup at every locus, each read's alignment is walked once, when the read arrives, adding to
 //! its sample's evidence at each locus: the number of pileup elements (bases and deletions), the qualities of the
 //! elements that are evidence of an alt allele and, when F1R2 counts are collected, the F1R2 statistics of each tumor
-//! sample.  When pileup summaries are collected, the elements of their tables' pileups at their sites are counted too.
+//! sample.  When pileup summaries are collected, the elements of their tables' pileups at their sites are counted too,
+//! and when the tumor's sequencing errors are tallied, its samples' bases at the loci that the tallies take.
 //!
 //! The elements are those of GATK's pileups with deletions: one for each aligned base and each deleted reference base,
 //! except inside the adaptor.  Reads must be added in order of their starts, so that once every read starting at or
@@ -16,6 +17,7 @@ use crate::genome::Interval;
 use crate::outputs::ContigOutputs;
 use crate::outputs::f1r2::{F1R2CountsCollector, F1R2Thresholds, PileupStatistics};
 use crate::outputs::pileup_summaries::PileupSummarySites;
+use crate::outputs::seq_error_counts::{self, ErrorProbabilities, LOCUS_STRIDE, LocusBases, SeqErrorCounts};
 use crate::read::Read;
 use crate::read::cigar::{CigarOp, indel_after};
 use crate::reference::CachedReference;
@@ -117,6 +119,11 @@ pub struct LocusEvidence<'a> {
     f1r2_counts: Option<&'a mut F1R2CountsCollector>,
     f1r2_thresholds: F1R2Thresholds,
     pileup_summaries: Option<PileupSummarySites<'a>>,
+    /// each tumor sample's bases at the same slots, at the loci that the tallies of the tumor's sequencing errors take,
+    /// if they are collected, and none for normal samples
+    seq_error_bases: Vec<Vec<LocusBases>>,
+    seq_error_counts: Option<&'a mut SeqErrorCounts>,
+    error_probabilities: ErrorProbabilities,
 }
 
 impl<'a> LocusEvidence<'a> {
@@ -132,11 +139,18 @@ impl<'a> LocusEvidence<'a> {
         outputs: ContigOutputs<'a>,
     ) -> Self {
         let samples = is_normal.len();
-        let ContigOutputs { f1r2: f1r2_counts, pileup_summaries } = outputs;
+        let ContigOutputs { f1r2: f1r2_counts, pileup_summaries, seq_error_counts } = outputs;
         let f1r2_statistics = is_normal
             .iter()
             .map(|&normal| match f1r2_counts {
                 Some(_) if !normal => vec![PileupStatistics::default(); INITIAL_CAPACITY],
+                _ => Vec::new(),
+            })
+            .collect();
+        let seq_error_bases = is_normal
+            .iter()
+            .map(|&normal| match seq_error_counts {
+                Some(_) if !normal => vec![LocusBases::default(); INITIAL_CAPACITY],
                 _ => Vec::new(),
             })
             .collect();
@@ -154,6 +168,9 @@ impl<'a> LocusEvidence<'a> {
             f1r2_thresholds: f1r2_counts.as_deref().map(F1R2CountsCollector::thresholds).unwrap_or_default(),
             f1r2_counts,
             pileup_summaries,
+            seq_error_bases,
+            seq_error_counts,
+            error_probabilities: ErrorProbabilities::default(),
         }
     }
 
@@ -201,6 +218,8 @@ impl<'a> LocusEvidence<'a> {
         let F1R2Thresholds { min_base_quality: f1r2_min_base_quality, min_median_mapping_quality } =
             self.f1r2_thresholds;
         let is_f1r2 = read.is_f1r2();
+        let seq_error_bases = &mut self.seq_error_bases[read.sample];
+        let error_probabilities = &self.error_probabilities;
 
         let cigar = read.cigar.elements();
         let mut element_start = read.start; // the locus of the current element's first on-genome base
@@ -285,6 +304,24 @@ impl<'a> LocusEvidence<'a> {
                             }
                         }
                     }
+
+                    // the bases at the loci that the tallies of the tumor's sequencing errors take, if they are collected
+                    if !seq_error_bases.is_empty() {
+                        let first_tallied = from + (LOCUS_STRIDE - from.rem_euclid(LOCUS_STRIDE)) % LOCUS_STRIDE;
+                        for locus in (first_tallied..=to).step_by(LOCUS_STRIDE as usize) {
+                            let offset = offset_of(locus);
+                            let qual = read.quals[offset];
+                            if qual >= seq_error_counts::MIN_BASE_QUALITY {
+                                let reference = reference_bases[(locus - first_locus) as usize];
+                                seq_error_bases[(locus as usize) & mask].add(
+                                    read.bases[offset],
+                                    reference,
+                                    qual,
+                                    error_probabilities,
+                                );
+                            }
+                        }
+                    }
                     element_start += length;
                     element_offset += element.len;
                 }
@@ -333,6 +370,11 @@ impl<'a> LocusEvidence<'a> {
             } else {
                 vec![PileupStatistics::default(); new_capacity]
             };
+            let mut seq_error_bases = if self.seq_error_bases[sample].is_empty() {
+                Vec::new()
+            } else {
+                vec![LocusBases::default(); new_capacity]
+            };
             for locus in self.start..self.start + self.capacity as i64 {
                 let (old_slot, new_slot) = ((locus as usize) & old_mask, (locus as usize) & new_mask);
                 depths[new_slot] = self.depths[sample][old_slot];
@@ -340,10 +382,14 @@ impl<'a> LocusEvidence<'a> {
                 if !f1r2_statistics.is_empty() {
                     f1r2_statistics[new_slot] = self.f1r2_statistics[sample][old_slot];
                 }
+                if !seq_error_bases.is_empty() {
+                    seq_error_bases[new_slot] = self.seq_error_bases[sample][old_slot];
+                }
             }
             self.depths[sample] = depths;
             self.alt_quals[sample] = alt_quals;
             self.f1r2_statistics[sample] = f1r2_statistics;
+            self.seq_error_bases[sample] = seq_error_bases;
         }
         self.capacity = new_capacity;
     }
@@ -360,6 +406,9 @@ impl<'a> LocusEvidence<'a> {
                 self.alt_quals[sample][slot].clear();
                 if let Some(statistics) = self.f1r2_statistics[sample].get_mut(slot) {
                     *statistics = PileupStatistics::default();
+                }
+                if let Some(bases) = self.seq_error_bases[sample].get_mut(slot) {
+                    *bases = LocusBases::default();
                 }
             }
         }
@@ -388,6 +437,22 @@ impl<'a> LocusEvidence<'a> {
             collector.process(tumor, &statistics[slot], self.contig, locus)?;
         }
         Ok(())
+    }
+
+    /// Tally the tumor's sequencing errors at a complete locus, if they are collected and it is a locus they take, from
+    /// the tumor samples' bases there
+    pub fn collect_seq_error_counts(&mut self, locus: i64) {
+        if self.seq_error_counts.is_none() || locus % LOCUS_STRIDE != 0 {
+            return;
+        }
+        let slot = self.slot(locus);
+        let mut bases = LocusBases::default();
+        for sample_bases in self.seq_error_bases.iter().filter(|sample_bases| !sample_bases.is_empty()) {
+            bases.combine(&sample_bases[slot]);
+        }
+        if let Some(counts) = self.seq_error_counts.as_deref_mut() {
+            counts.process(&bases);
+        }
     }
 
     /// The total size of the tumor or normal samples' pileups at a complete locus
@@ -523,7 +588,7 @@ mod tests {
             F1R2CountsCollector::new(&args, &path, &contigs, vec!["tumor".to_string()]).unwrap().unwrap();
         let empty = PileupStatistics::default();
         let mut reference = CachedReference::new(Reference::open(&path, &contigs).unwrap(), 1000);
-        let outputs = ContigOutputs { f1r2: Some(&mut collector), pileup_summaries: None };
+        let outputs = ContigOutputs { f1r2: Some(&mut collector), ..ContigOutputs::default() };
         let mut evidence = LocusEvidence::new(0, 1, &mut reference, vec![false, true], 40, 5, outputs);
 
         // a read with a base of low quality at 4, an F1R2 read with an insertion after 4, a read with a deletion after
@@ -632,5 +697,66 @@ mod tests {
             evidence.add(&r).unwrap();
         }
         assert!(starts.last().unwrap() + 150 > 2 * INITIAL_CAPACITY as i64);
+    }
+
+    #[test]
+    fn seq_error_tallies() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reference_bases = pseudorandom_bases(10_000, 3);
+        reference_bases[..20].copy_from_slice(b"ACGTACGTACGTACGTACGT");
+        let mut reference = reference(&reference_bases, dir.path());
+        let mut counts = SeqErrorCounts::default();
+        let outputs = ContigOutputs { seq_error_counts: Some(&mut counts), ..ContigOutputs::default() };
+        let mut evidence = LocusEvidence::new(0, 1, &mut reference, vec![false, true, false], 40, 5, outputs);
+
+        // two tumor samples' reads of loci 1 to 20, of quality 30, one with a C at locus 8, a T on the reference, and one
+        // with a G there of too low a quality, and a normal sample's reads, all with an A there
+        let reads = (0..16).map(|n| {
+            let mut r = read(&n.to_string(), 1, "20M", &reference_bases[..20]);
+            r.sample = [0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1][n];
+            match n {
+                0 => r.bases[7] = b'C',
+                1 => (r.bases[7], r.quals[7]) = (b'G', 9),
+                11.. => r.bases[7] = b'A',
+                _ => {}
+            }
+            r
+        });
+        for r in reads {
+            evidence.add(&r).unwrap();
+        }
+        // a tumor read of loci 9 to 16, after a soft clip, and one with a deletion of locus 16
+        let mut clipped_bases = b"AA".to_vec();
+        clipped_bases.extend_from_slice(&reference_bases[8..16]);
+        evidence.add(&read("clipped", 9, "2S8M", &clipped_bases)).unwrap();
+        let deletion_bases = [&reference_bases[11..15], &reference_bases[16..20]].concat();
+        let mut deletion = read("deletion", 12, "4M1D4M", &deletion_bases);
+        deletion.sample = 2;
+        evidence.add(&deletion).unwrap();
+        // a read far away, for which the bases move to larger arrays
+        evidence.add(&read("far", 9_000, "50M", &reference_bases[8_999..9_049])).unwrap();
+        assert!(evidence.seq_error_bases[1].is_empty());
+        (1..=20).for_each(|locus| evidence.collect_seq_error_counts(locus));
+        evidence.discard_loci_before(9);
+        assert_eq!(evidence.seq_error_bases[0][evidence.slot(8)], LocusBases::default());
+        drop(evidence);
+
+        // only loci 8 and 16 are tallied.  At 8 the tumor has 10 bases of quality at least 10, 9 Ts and a C, so its
+        // exposure is 10 * 0.001 / 3, in bin floor(ln(0.01 / 3) / ln 1.08) = -75, and at 16 it has 12 Ts, in bin -72.
+        let (exposure_8, exposure_16) = (0.01 / 3.0, 0.012 / 3.0);
+        let mut expected = vec![("seq_error_bases".to_string(), 22.0), ("seq_error_error_sum".to_string(), 0.022)];
+        for kind in ["T>A", "T>C", "T>G"] {
+            let alt_count_8 = if kind == "T>C" { 1 } else { 0 };
+            expected.push((format!("seq_error_points:{kind}:-75:{alt_count_8}"), 1.0));
+            expected.push((format!("seq_error_exposure:{kind}:-75"), exposure_8));
+            expected.push((format!("seq_error_points:{kind}:-72:0"), 1.0));
+            expected.push((format!("seq_error_exposure:{kind}:-72"), exposure_16));
+        }
+        let statistics = counts.statistics();
+        assert_eq!(statistics.len(), expected.len());
+        for ((name, value), (expected_name, expected_value)) in statistics.iter().zip(expected) {
+            assert_eq!(*name, expected_name);
+            assert!((value.parse::<f64>().unwrap() - expected_value).abs() < 1e-12, "{name}: {value}");
+        }
     }
 }

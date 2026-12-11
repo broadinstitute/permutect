@@ -532,6 +532,7 @@ task PermutectFiltering {
             ~{" --germline_model " + germline_model} \
             ~{" --read_orientation_model " + read_orientation_model} \
             ~{" --slippage_model " + slippage_model} \
+            --proposal_stats ~{proposal_stats} \
             --genomic_span $genomic_span ~{permutect_filtering_extra_args}
 
         tar cvf tensorboard.tar tensorboard/
@@ -1085,8 +1086,10 @@ task MergeProposals {
         bcftools concat --no-version -Oz -o merged.vcf.gz ~{sep=" " input_vcfs}
         bcftools index -t merged.vcf.gz
 
-        # propose_variants' stats are its count of callable sites, of which the merged count is the scatters' sum
-        awk -F'\t' '$1 == "callable" { callable += $2 } END { printf "statistic\tvalue\ncallable\t%.0f\n", callable }' \
+        # propose_variants' stats, its count of callable sites and its tallies of the tumor's sequencing errors, are sums
+        # over the loci, so each merged statistic is the scatters' sum, in the order of first appearance
+        awk -F'\t' 'FNR > 1 { if (!($1 in sum)) names[++n] = $1; sum[$1] += $2 }
+            END { print "statistic\tvalue"; for (i = 1; i <= n; i++) printf "%s\t%.17g\n", names[i], sum[names[i]] }' \
             ~{sep=" " stats} > merged.stats
 
         # Each scatter's table of pileups has a sample metadata line and a header line, and then its rows.  The merged

@@ -91,6 +91,7 @@ impl LocusEvaluator {
             self.callable_sites += 1;
         }
         evidence.collect_f1r2_counts(position)?;
+        evidence.collect_seq_error_counts(position);
 
         let tumor_alt_quals = evidence.alt_quals(position, false);
         let (tumor_alt, tumor_quals) = tumor_alt_quals.likeliest();

@@ -68,6 +68,7 @@ READ_ORIENTATION_MODEL_NAME = "read_orientation_model"
 # also the output of learn_slippage_model
 SLIPPAGE_MODEL_NAME = "slippage_model"
 DECOUPLE_TUMOR_AND_NORMAL_SLIPPAGE_NAME = "decouple_tumor_and_normal_slippage"
+PROPOSAL_STATS_NAME = "proposal_stats"
 GERMLINE_MODE_NAME = "germline_mode"
 NO_GERMLINE_MODE_NAME = "no_germline_mode"
 NO_CONTEXT_DEPENDENT_ARTIFACT_PRIORS_NAME = "no_context_dependent_artifact_priors"

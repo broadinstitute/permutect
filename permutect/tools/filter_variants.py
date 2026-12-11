@@ -20,6 +20,7 @@ from permutect.architecture.posterior_model import DEFAULT_SPECTRUM_LEARNING_RAT
 from permutect.architecture.posterior_model import DEFAULT_SPECTRUM_SPARSITY_THRESHOLD
 from permutect.architecture.posterior_model import PosteriorModel
 from permutect.architecture.posterior_model_priors import DEFAULT_CONTEXT_DEPENDENT_ARTIFACT_PRIORS
+from permutect.architecture.spectra.seq_error_dispersion import SeqErrorDispersion
 from permutect.data import plain_text_data
 from permutect.data.batch import Batch
 from permutect.data.batches_on_device import batches_on_device
@@ -233,6 +234,17 @@ def parse_arguments(argv=None):
         "counts given slippage are independent beta-binomials, rather than one shared probability, which conditions the "
         f"tumor's likelihood on the normal's reads.  It only matters with --{constants.SLIPPAGE_MODEL_NAME}.",
     )
+    parser.add_argument(
+        "--" + constants.PROPOSAL_STATS_NAME,
+        type=str,
+        default=None,
+        help="propose_variants' stats, whose tallies of the tumor's sequencing errors at its reference sites give the "
+        "overdispersion of its errors: the shape of the gamma distribution of sites' error rate multipliers, the mean "
+        "error probability of its bases and each strand-collapsed substitution type's calibration factor on its bases' "
+        "error probabilities.  An SNV's sequencing error likelihood is then Mutect2's times the ratio of the negative "
+        "binomial to the Poisson probability of its alt count (see SeqErrorDispersion).  Without it, or without enough "
+        "tallies, Mutect2's alone.",
+    )
 
     parser.add_argument(
         "--" + constants.GERMLINE_MODE_NAME,
@@ -293,6 +305,18 @@ def load_slippage_model(path, decouple_tumor_and_normal_slippage: bool = False) 
     return SlippageModel.load(path, decouple_tumor_and_normal_slippage)
 
 
+def load_seq_error_dispersion(proposal_stats) -> SeqErrorDispersion | None:
+    """the SeqErrorDispersion fit to the tallies of propose_variants' stats, if given and if there are enough of them"""
+    if proposal_stats is None:
+        return None
+    dispersion = SeqErrorDispersion.from_proposal_stats(proposal_stats)
+    if dispersion is None:
+        print("too few tallies of sequencing errors, or none, in the proposal stats for their overdispersion")
+    else:
+        print(f"sequencing error dispersion: {dispersion}")
+    return dispersion
+
+
 def main_without_parsing(args):
     # default for filtering is not to retrain any of the model on test data
     training_params = parse_training_params(args, default_training_params=[])
@@ -329,6 +353,7 @@ def main_without_parsing(args):
             getattr(args, constants.SLIPPAGE_MODEL_NAME),
             getattr(args, constants.DECOUPLE_TUMOR_AND_NORMAL_SLIPPAGE_NAME),
         ),
+        seq_error_dispersion=load_seq_error_dispersion(getattr(args, constants.PROPOSAL_STATS_NAME)),
         num_processes=getattr(args, constants.NUM_PROCESSES_NAME),
     )
 
@@ -353,6 +378,7 @@ def make_filtered_vcf(
     germline_model: GermlineModel = None,
     read_orientation_model: ReadOrientationModel = None,
     slippage_model: SlippageModel = None,
+    seq_error_dispersion: SeqErrorDispersion = None,
     num_processes: int = 1,
     spectrum_batch_size: int = None,
     num_spectrum_warmup_steps: int = DEFAULT_NUM_SPECTRUM_WARMUP_STEPS,
@@ -422,6 +448,7 @@ def make_filtered_vcf(
         context_dependent_artifact_priors=context_dependent_artifact_priors,
         read_orientation_model=read_orientation_model,
         slippage_model=slippage_model,
+        seq_error_dispersion=seq_error_dispersion,
     )
     posterior_data = make_posterior_data(
         annotated_dataset=annotated_dataset,

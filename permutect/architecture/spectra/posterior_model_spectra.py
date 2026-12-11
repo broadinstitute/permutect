@@ -9,6 +9,7 @@ from permutect.architecture.posterior_model_priors import get_ref_contexts_and_a
 from permutect.architecture.posterior_model_priors import str_annotations
 from permutect.architecture.spectra.artifact_spectra import ArtifactSpectra
 from permutect.architecture.spectra.normal_artifact_spectrum import NormalArtifactSpectrum
+from permutect.architecture.spectra.seq_error_dispersion import SeqErrorDispersion
 from permutect.architecture.spectra.somatic_spectrum import SomaticSpectrum
 from permutect.data.batch import Batch
 from permutect.data.datum import Data
@@ -49,6 +50,7 @@ class PosteriorModelSpectra(nn.Module):
         4) germline and contamination likelihoods, of the germline model, which are fixed
         5) damage's likelihoods, of the read orientation model, which are fixed and part of SEQ_ERROR's
         6) slippage likelihoods, of the slippage model, which are fixed
+        7) the overdispersion of sequencing errors, which is fixed and changes Mutect2's part of SEQ_ERROR's
     Basically, anything that computes the likelihood of alt and ref read counts goes here.
     """
 
@@ -58,6 +60,7 @@ class PosteriorModelSpectra(nn.Module):
         device=None,
         read_orientation_model: ReadOrientationModel = None,
         slippage_model: SlippageModel = None,
+        seq_error_dispersion: SeqErrorDispersion = None,
     ):
         super(PosteriorModelSpectra, self).__init__()
 
@@ -67,6 +70,8 @@ class PosteriorModelSpectra(nn.Module):
         self.germline_model = GermlineModel() if germline_model is None else germline_model
         # without one, SEQ_ERROR's likelihood is Mutect2's alone
         self.read_orientation_model = read_orientation_model
+        # without one, Mutect2's sequencing error likelihood is that of a Poisson count of independent errors
+        self.seq_error_dispersion = seq_error_dispersion
         self.slippage_model = SlippageModel() if slippage_model is None else slippage_model
 
         # TODO introduce parameters class so that num_components is not hard-coded
@@ -191,11 +196,27 @@ class PosteriorModelSpectra(nn.Module):
 
         return spectra_log_lks_bc, normal_log_lks_bc
 
+    def mutect2_seq_error_log_likelihoods_b(self, batch: Batch) -> Tensor:
+        """
+        Mutect2's sequencing error log likelihood of each variant's alt reads, plus, given a SeqErrorDispersion, an SNV's
+        log ratio of the negative binomial to the Poisson probability of its alt count
+        """
+        seq_error_b = batch.get(Data.SEQ_ERROR_LOG_LK)
+        if self.seq_error_dispersion is None:
+            return seq_error_b
+        _, ref_bases_b, _, alt_bases_b = get_ref_contexts_and_alt_bases(batch)
+        ratios_b = self.seq_error_dispersion.log_likelihood_ratios_b(
+            ref_bases_b, alt_bases_b, batch.get(Data.ORIGINAL_DEPTH), batch.get(Data.ORIGINAL_ALT_COUNT)
+        )
+        is_snv_b = batch.get(Data.VARIANT_TYPE) == Variation.SNV
+        return seq_error_b + torch.where(is_snv_b, ratios_b, 0).to(seq_error_b.dtype)
+
     def seq_error_log_likelihoods_b(self, batch: Batch, with_damage: bool = True) -> Tensor:
         """
         The log likelihood of each variant's alt reads given that the site has no variant, SEQ_ERROR.  Without a read
         orientation model, or for a variant that isn't an SNV or lacks the orientation counts of its ref or alt reads,
-        it's Mutect2's sequencing error likelihood.  Otherwise it mixes that with the likelihood of the alt reads from
+        it's Mutect2's sequencing error likelihood (with its overdispersion, given a SeqErrorDispersion; see
+        mutect2_seq_error_log_likelihoods_b).  Otherwise it mixes that with the likelihood of the alt reads from
         damage, which puts them in each orientation at the rates of damage to that orientation's strand (see
         permutect.read_orientation.read_orientation_model), weighted by SEQ_ERROR_DAMAGE_WEIGHT.  Damage's likelihood is
         relative to the hypergeometric split of a real variant's alt reads between the orientations, a factor that
@@ -204,7 +225,7 @@ class PosteriorModelSpectra(nn.Module):
         Mutect2 gives the orientations of only some reads, so damage's likelihood includes the other reads too, as the
         other calls' likelihoods do, each with damage at the rate expected of a read of either orientation.
         """
-        seq_error_b = batch.get(Data.SEQ_ERROR_LOG_LK)
+        seq_error_b = self.mutect2_seq_error_log_likelihoods_b(batch)
         model = self.read_orientation_model
         if model is None or not with_damage:
             return seq_error_b
