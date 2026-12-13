@@ -55,7 +55,20 @@ LOG_COMMON_POPULATION_ALLELE_FREQUENCY = math.log(1e-4)
 # the first MAX_NUM_BASES_FOR_ENCODING bases of each allele, so longer indels all count as that many bases less one.
 PRIOR_STRATA_INDEL_LENGTHS = (6, 10)
 assert max(PRIOR_STRATA_INDEL_LENGTHS) < MAX_NUM_BASES_FOR_ENCODING
-NUM_INDEL_LENGTH_STRATA = len(PRIOR_STRATA_INDEL_LENGTHS) + 1
+# Indels of the longest range in a periodic reference context get a stratum of their own.  In tandem repeats the
+# positional assembler proposes many junk long indels, where reads leave their alignments or carry germline expansions
+# longer than a read (BG-28).  As real artifacts, they doubled the artifact prior of all rare long deletions in the SEQC2
+# tumor-only calls, which filtered true ones.  A context is periodic if, for some unit of 1 to MAX_CONTEXT_PERIOD bases,
+# at least PERIODIC_CONTEXT_MIN_FRACTION of its bases equal the base a unit later.  In the SEQC2 WGS_IL and SPP
+# tumor-only calls, that is true of 59-64% of the positional-only junk deletions of 10+ bases and of 2-4% of true ones,
+# and of the bases before 56-58% of the positional-only junk insertions of 10+ bases, of which there are over ten
+# times as many, while those truth sets have just 2 true ones.
+MAX_CONTEXT_PERIOD = 6
+PERIODIC_CONTEXT_MIN_FRACTION = 0.6
+# the code of a gap in the haplotypes, where an insertion's inserted bases are in the ref haplotype (see
+# get_ref_and_alt_sequences)
+HAPLOTYPE_GAP_CODE = 4
+NUM_INDEL_LENGTH_STRATA = len(PRIOR_STRATA_INDEL_LENGTHS) + 2
 NUM_PRIOR_STRATA = 2 * NUM_INDEL_LENGTH_STRATA
 STRATIFIED_CALLS = (Call.SOMATIC, Call.ARTIFACT, Call.NORMAL_ARTIFACT)
 # SNV artifact priors depend on the substitution and flanking bases by default, since artifacts concentrate in a
@@ -96,10 +109,28 @@ def allele_lengths_b(base5_alleles_b: Tensor) -> Tensor:
     return torch.sum(base5_alleles_b.long()[:, None] >= powers_n, dim=-1)
 
 
+def context_periodicities_b(batch: Batch) -> Tensor:
+    """
+    the periodicity of each variant's reference context: the largest fraction, over units of 1 to MAX_CONTEXT_PERIOD
+    bases, of its bases that equal the base a unit later.  Only bases count, not the gaps of an insertion's inserted
+    bases, so that an insertion's periodicity is that of the reference bases before it.
+    """
+    haplotypes_bs = batch.get_haplotypes_bs()
+    ref_bs = haplotypes_bs[:, : haplotypes_bs.shape[-1] // 2]
+    fractions = []
+    for unit in range(1, min(MAX_CONTEXT_PERIOD, ref_bs.shape[-1] - 1) + 1):
+        earlier_bs, later_bs = ref_bs[:, :-unit], ref_bs[:, unit:]
+        bases_bs = (earlier_bs != HAPLOTYPE_GAP_CODE) & (later_bs != HAPLOTYPE_GAP_CODE)
+        repeats_b = ((earlier_bs == later_bs) & bases_bs).sum(dim=-1)
+        fractions.append(repeats_b / bases_bs.sum(dim=-1).clamp(min=1))
+    return torch.stack(fractions, dim=-1).amax(dim=-1)
+
+
 def prior_strata_b(batch: Batch) -> Tensor:
     """
     each variant's stratum of the priors: 1 if it is common in the population, otherwise 0, plus twice the index of its
-    range of PRIOR_STRATA_INDEL_LENGTHS, 0 for indels shorter than all of them and for substitutions
+    range of PRIOR_STRATA_INDEL_LENGTHS, 0 for indels shorter than all of them and for substitutions, and one more for an
+    indel of the longest range in a periodic reference context (context_periodicities_b)
     """
     strata_b = (batch.get(Data.LOG_ALLELE_FREQUENCY) > LOG_COMMON_POPULATION_ALLELE_FREQUENCY).long()
     ref_lengths_b, alt_lengths_b = (
@@ -108,7 +139,8 @@ def prior_strata_b(batch: Batch) -> Tensor:
     indel_lengths_b = torch.abs(ref_lengths_b - alt_lengths_b).to(strata_b.device)
     for length in PRIOR_STRATA_INDEL_LENGTHS:
         strata_b = strata_b + 2 * (indel_lengths_b >= length).long()
-    return strata_b
+    periodic_b = context_periodicities_b(batch).to(strata_b.device) >= PERIODIC_CONTEXT_MIN_FRACTION
+    return strata_b + 2 * ((indel_lengths_b >= max(PRIOR_STRATA_INDEL_LENGTHS)) & periodic_b).long()
 
 
 def log_rates_vc(posterior_totals_vc: Tensor, overall_total: float) -> Tensor:
@@ -246,7 +278,8 @@ class PosteriorModelPriors(nn.Module):
     The slippage prior is zero for the same reason as the sequencing error prior: slippage can always happen in a long
     enough STR.  It is IMPOSSIBLE_LOG_PROB for a variant that can't be slippage.
     The somatic, artifact and normal artifact priors of each variant type also have offsets in each stratum of
-    prior_strata_b, of common and rare variants and of indel lengths, which the M step learns.
+    prior_strata_b, of common and rare variants, of indel lengths and of long indels in periodic contexts, which the M
+    step learns.
     With a replication timing track, the somatic prior of each SNV also has the factor of ReplicationTimingPrior.
     """
 

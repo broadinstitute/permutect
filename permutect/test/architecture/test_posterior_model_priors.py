@@ -9,6 +9,7 @@ from permutect.architecture.posterior_model_priors import OVERALL_RATE_PRIOR_BET
 from permutect.architecture.posterior_model_priors import PosteriorModelPriors
 from permutect.architecture.posterior_model_priors import allele_lengths_b
 from permutect.architecture.posterior_model_priors import context_dependent_snv_log_rates_sc
+from permutect.architecture.posterior_model_priors import context_periodicities_b
 from permutect.architecture.posterior_model_priors import convert_rrra_tensor_to_sc
 from permutect.architecture.posterior_model_priors import prior_strata_b
 from permutect.data.batch import Batch
@@ -30,15 +31,16 @@ TWO_SLOT_FIELDS_THAT_WERE_INT16 = (
 )
 
 
-def make_batch(allele_frequencies, values: dict = None) -> Batch:
+def make_batch(allele_frequencies, values: dict = None, haplotype_length: int = 3) -> Batch:
     """
-    a batch with the given allele frequencies, and other data fields set to the given values or else 0
+    a batch with the given allele frequencies, and other data fields set to the given values or else 0, including the
+    bases of the ref and alt haplotypes of the given length, which are all A
     """
     data = []
     for _ in allele_frequencies:
-        # ref and alt haplotypes of length 3 follow the scalar int elements
+        # the ref and alt haplotypes follow the scalar int elements
         datum = Datum(
-            int_array=np.zeros(Data.HAPLOTYPES_START_IDX + 6),
+            int_array=np.zeros(Data.HAPLOTYPES_START_IDX + 2 * haplotype_length),
             float_array=np.zeros(Data.NUM_SCALAR_FLOAT_ELEMENTS),
             reads_re=np.zeros((0, 2), dtype=RAW_READS_ARRAY_DTYPE),
         )
@@ -279,9 +281,55 @@ STR = {Data.REPEAT_UNIT_LENGTH: 1, Data.REPEAT_LENGTH: 12, Data.REPEAT_COUNT_CHA
 )
 def test_prior_strata_of_indel_lengths(variant_type, ref, alt, values, expected_length_stratum):
     alleles = {Data.REF_ALLELE_AS_BASE_5: bases_as_base5_int(ref), Data.ALT_ALLELE_AS_BASE_5: bases_as_base5_int(alt)}
+    # a context without a period, so that no indel is in the periodic stratum
     batch = make_batch([1e-6, 0.3], {Data.VARIANT_TYPE: variant_type} | alleles | values)
+    batch = with_reference_contexts(batch, ["ACG"] * 2)
     base = 2 * expected_length_stratum
     assert prior_strata_b(batch).tolist() == [base, base + 1]
+
+
+def with_reference_contexts(batch: Batch, contexts: list[str]) -> Batch:
+    """the batch with each variant's ref haplotype set to its context, of A, C, G, T and gaps (-)"""
+    for n, context in enumerate(contexts):
+        codes = torch.tensor(["ACGT-".index(base) for base in context])
+        batch.int_tensor[n, Data.HAPLOTYPES_START_IDX : Data.HAPLOTYPES_START_IDX + len(context)] = codes
+    return batch
+
+
+@pytest.mark.parametrize(
+    "variant_type, ref, alt, context, expected_length_stratum",
+    [
+        # indels of 10 or more bases in a periodic context have a stratum of their own, insertions and deletions alike
+        (Variation.BIG_DELETION, "ACGTACGTACG", "A", "AAA", 3),
+        (Variation.BIG_INSERTION, "A", "ACGTACGTACG", "AAA", 3),
+        (Variation.BIG_DELETION, "ACGTACGTACG", "A", "ACG", 2),
+        # shorter indels and SNVs don't, however periodic their context
+        (Variation.BIG_DELETION, "ACGTACG", "A", "AAA", 1),
+        (Variation.SNV, "A", "C", "AAA", 0),
+    ],
+)
+def test_long_indels_in_periodic_contexts_have_a_stratum(variant_type, ref, alt, context, expected_length_stratum):
+    alleles = {Data.REF_ALLELE_AS_BASE_5: bases_as_base5_int(ref), Data.ALT_ALLELE_AS_BASE_5: bases_as_base5_int(alt)}
+    batch = with_reference_contexts(make_batch([1e-6, 0.3], {Data.VARIANT_TYPE: variant_type} | alleles), [context] * 2)
+    base = 2 * expected_length_stratum
+    assert prior_strata_b(batch).tolist() == [base, base + 1]
+
+
+def test_context_periodicity_is_the_best_fraction_of_bases_repeated_a_unit_later():
+    # 21-base contexts, as propose_variants writes them
+    contexts_and_periodicities = [
+        ("A" * 21, 1.0),
+        ("CA" * 10 + "C", 1.0),  # a unit of 2 bases
+        ("ACGTAC" * 3 + "ACG", 1.0),  # of 6 bases
+        ("ACGTACG" * 3, 9 / 17),  # a unit of 7 bases is too long, and a unit of 4 repeats at 9 of 17 bases
+        ("A" * 10 + "CGTTGCAGTCA", 10 / 20),  # a homopolymer of 10 bases, then 11 without a period
+        # an insertion's 9 gaps don't count, else 12 of the 20 bases would repeat a base later; of the 11 bases before
+        # them, 4 of 10 do
+        ("AACCGGTTACG" + "-" * 9 + "A", 4 / 10),
+    ]
+    contexts, expected = zip(*contexts_and_periodicities, strict=True)
+    batch = with_reference_contexts(make_batch([1e-6] * len(contexts), haplotype_length=21), list(contexts))
+    torch.testing.assert_close(context_periodicities_b(batch), torch.tensor(expected), rtol=0, atol=1e-6)
 
 
 def stratified_m_step(totals_vsc: torch.Tensor, counts_vs: torch.Tensor) -> PosteriorModelPriors:
