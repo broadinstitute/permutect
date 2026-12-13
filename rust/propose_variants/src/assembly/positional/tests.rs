@@ -210,6 +210,54 @@ fn short_dangling_ends_only_support_events() {
     }
 }
 
+/// SNVs 3 bases apart make no reference kmer (k = 10) between them, so a read supports their haplotype only if it has
+/// anchors on both sides within one run of usable bases.  Every read here has a Q11 base near the SNVs, an error in
+/// half of them, as NovaSeq's 4-bin qualities have at a few percent of bases.  Read as the reference base, as by
+/// default, those bases neither make events nor split the reads, and the haplotype of the SNVs is assembled; with the
+/// minimum base quality at 12 instead they split every read, and it is lost.
+#[test]
+fn low_quality_bases_dont_split_reads() {
+    let reference = random_bases(&mut fastrand::Rng::with_seed(5), 400);
+    let mut rng = fastrand::Rng::with_seed(6);
+    let p = 200;
+    let snvs: Vec<PositionalEvent> = (0..4)
+        .map(|i| p + 3 * i)
+        .map(|q| PositionalEvent::new(q, &reference[q..q + 1], if reference[q] == b'A' { b"C" } else { b"A" }))
+        .collect();
+    let length = 80;
+    let mut reads = Vec::new();
+    for i in 0..60 {
+        let start = p + 30 - length + i % 30;
+        let mut read = reference_read(&reference, start, length, None, &format!("read{i}"));
+        if i % 2 == 0 {
+            for snv in &snvs {
+                read.bases[snv.position - start] = snv.alt_bases[0];
+            }
+        }
+        let low = loop {
+            let q = p - 10 + rng.usize(..30);
+            if !snvs.iter().any(|snv| snv.position == q) {
+                break q - start;
+            }
+        };
+        read.quals[low] = 11;
+        if i % 4 < 2 {
+            read.bases[low] = if read.bases[low] == b'A' { b'G' } else { b'A' };
+        }
+        reads.push(read);
+    }
+    reads.sort_by(|a, b| (a.start, &a.name).cmp(&(b.start, &b.name)));
+    let has_snvs =
+        |haplotypes: &[super::finder::AssembledHaplotype]| haplotypes.iter().any(|haplotype| haplotype.events == snvs);
+    let (haplotypes, _) = assembler().assembled_haplotypes(&reads, &reference, 1);
+    assert!(has_snvs(&haplotypes), "{haplotypes:?}");
+    assert!(haplotypes.iter().flat_map(|haplotype| &haplotype.events).all(|event| snvs.contains(event)));
+
+    let splitting = TestArgs::parse_from(["test", "--min-base-quality-score", "12"]).assembly;
+    let (haplotypes, _) = PositionalAssembler::new(&splitting).assembled_haplotypes(&reads, &reference, 1);
+    assert!(!has_snvs(&haplotypes), "{haplotypes:?}");
+}
+
 /// An unpaired read of the reference from 0-based offset `start`, with an SNV if one is given
 fn reference_read(reference: &[u8], start: usize, length: usize, snv: Option<&PositionalEvent>, name: &str) -> Read {
     let mut bases = reference[start..start + length].to_vec();

@@ -61,6 +61,8 @@ pub struct Parameters {
     pruning_log_odds_threshold: f64,
     /// bases of lower quality are not used in kmers and don't count as mismatches
     min_base_quality: u8,
+    /// aligned bases of lower quality (and at least the minimum) read as the reference base
+    min_event_base_quality: u8,
     /// a read's dangling end with fewer kmers than this, like a de Bruijn graph's dangling branch, can't make an event
     /// by itself; it only supports events that other reads make
     min_dangling_branch_length: usize,
@@ -83,6 +85,7 @@ impl Parameters {
             initial_error_rate: args.adaptive_pruning_initial_error_rate,
             pruning_log_odds_threshold: args.pruning_lod_threshold,
             min_base_quality: args.min_base_quality_score,
+            min_event_base_quality: args.min_event_base_quality,
             min_dangling_branch_length: args.min_dangling_branch_length,
             max_site_mismatches: MAX_SITE_MISMATCHES,
             max_tail_mismatches: MAX_TAIL_MISMATCHES,
@@ -161,16 +164,25 @@ impl PositionalAssembler {
         window_start: i64,
     ) -> (Vec<AssembledHaplotype>, Statistics) {
         let parameters = &self.parameters;
+        let window = window.to_ascii_uppercase();
         let mut fragments: FxHashMap<(usize, &str), usize> = FxHashMap::default();
         let prepared = reads
             .iter()
             .filter_map(|read| {
                 let next_fragment = fragments.len();
                 let fragment = *fragments.entry((read.sample, &read.name)).or_insert(next_fragment);
-                PositionalRead::new(read, fragment, window_start, parameters.k, parameters.min_base_quality)
+                PositionalRead::new(
+                    read,
+                    fragment,
+                    &window,
+                    window_start,
+                    parameters.k,
+                    parameters.min_base_quality,
+                    parameters.min_event_base_quality,
+                )
             })
             .collect();
-        find_haplotypes(parameters, &window.to_ascii_uppercase(), prepared)
+        find_haplotypes(parameters, &window, prepared)
     }
 }
 
