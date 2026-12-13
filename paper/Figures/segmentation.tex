@@ -1,71 +1,95 @@
-% segment_pileups (Supplement, "Auxiliary tools"): (a) a simulated chromosome of common-SNP pileups, segmented by
-% permutect's own segment() (data: segmentation-sites.dat and the segments below, from
-% ~/claude/permutect-paper/segmentation_figure.py); (b) the model: the hidden MAF chain, emissions, EM and Viterbi, and
-% the alternation with the contamination estimate.  pgfplots and TikZ, \input from Permutect.tex; full text width.
+% segment_pileups (Supplement, "Auxiliary tools"): (a-c) a window of chr14 of the SEQC2 WGS_IL pair, the normal segmented
+% without and with the IBD state of runs of homozygosity, and the tumor with it (sites: segmentation-{normal,tumor}-
+% sites.png; segments and runs: segmentation-data.tex; both from ~/claude/permutect-paper/roh_segmentation_figure.py);
+% (d) the model: the IBD and MAF chains, emissions, two-stage EM and Viterbi, and the alternation with the contamination
+% estimate.  pgfplots and TikZ, \input from Permutect.tex; full text width.
+\input{Figures/segmentation-data}
 \begin{tikzpicture}[font=\sffamily\scriptsize,
+    seg/.style={segc, line width=1.0pt},
+    ibd/.style={fill=ibdc},
     box/.style={draw=black!70, line width=0.4pt, rounded corners=1.5pt, fill=black!4, align=center, inner sep=3pt},
-    state/.style={circle, draw=black!70, line width=0.4pt, fill=segc!15, minimum size=0.62cm, inner sep=0pt},
-    obs/.style={draw=black!55, line width=0.4pt, fill=white, minimum size=0.42cm, inner sep=0pt},
+    state/.style={circle, draw=black!70, line width=0.4pt, fill=segc!15, minimum size=0.72cm, inner sep=0pt},
+    ibdstate/.style={state, fill=ibdc},
+    obs/.style={draw=black!55, line width=0.4pt, fill=white, minimum size=0.42cm, inner sep=1.5pt},
     flow/.style={-{Stealth[length=1.3mm]}, line width=0.4pt, black!70}]
   \definecolor{segc}{HTML}{2A78D6}
+  \definecolor{ibdc}{HTML}{E4DCF3}
+  \pgfplotsset{roh panel/.style={scale only axis, width=15.6cm, height=1.75cm, xmin=86, xmax=101, ymin=-0.02,
+      ymax=1.02, axis lines=left, axis line style={black!60}, tick label style={font=\scriptsize},
+      label style={font=\sffamily\scriptsize}, ylabel={alt fraction}, ytick={0, 0.5, 1},
+      xtick={86, 88, ..., 100}, clip=true,
+      title style={font=\sffamily\scriptsize, inner sep=1pt, at={(0, 1)}, anchor=south west, yshift=1pt}}}
 
-  % ---------------------------------------------------------------- (a) a simulated chromosome, segmented
-  \begin{axis}[name=a, scale only axis, width=15.6cm, height=3.0cm, xmin=0, xmax=120, ymin=-0.02, ymax=1.02,
-               axis lines=left, axis line style={black!60}, tick label style={font=\scriptsize},
-               label style={font=\sffamily\scriptsize}, xlabel={position (Mb)}, ylabel={alt fraction},
-               ytick={0, 0.25, 0.5, 0.75, 1}, xtick={0, 20, 40, 60, 80, 100, 120}, clip=false,
-               title={(a) a simulated chromosome of common SNPs, segmented by \texttt{segment\_pileups}},
-               title style={font=\sffamily\scriptsize, inner sep=1pt, yshift=10pt}]
-    \addplot[only marks, mark=*, mark size=0.45pt, black!40] table[x=mb, y=fraction] {Figures/segmentation-sites.dat};
-    % the inferred segments: MAF f and 1 - f (start Mb / end Mb / f)
-    \foreach \start/\finish/\maf/\label in {0.01/34.76/0.500/{$f = 0.50$}, 35.35/61.62/0.330/{$0.33$},
-                                            61.82/85.04/0.500/{$0.50$}, 85.13/119.97/0.095/{$0.095$}} {
-      \edef\segmentlines{
-        \noexpand\draw[segc, line width=1.1pt] (axis cs:\start, \maf) -- (axis cs:\finish, \maf);
-        \noexpand\draw[segc, line width=1.1pt] (axis cs:\start, {1 - \maf}) -- (axis cs:\finish, {1 - \maf});
-        \noexpand\node[segc!80!black, anchor=south, inner sep=1pt] at (axis cs:{(\start + \finish) / 2}, 1.02)
-          {\noexpand\strut\label};}
-      \segmentlines
-    }
+  % ---------------------------------------------------------------- (a) the normal without the IBD state
+  \begin{axis}[name=a, roh panel,
+               title={(a) normal (HCC1395BL), without the IBD state: 107 MAF segments, 54 of them below 0.05}]
+    \addplot graphics[xmin=86, xmax=101, ymin=-0.02, ymax=1.02] {Figures/segmentation-normal-sites.png};
+    \segbasenormal
   \end{axis}
 
-  % ---------------------------------------------------------------- (b) the model
-  % shifted left under (a)'s y-axis label, so that (b) fits the text width
-  \begin{scope}[shift={($(a.south west) + (-0.9, -1.6)$)}]
-    \node[anchor=west, inner sep=1pt] at (-0.1, 0.35) {(b) the model};
+  % ---------------------------------------------------------------- (b) the normal with it
+  \begin{axis}[name=b, roh panel, at={($(a.south west) + (0, -1.2cm)$)}, anchor=north west,
+               title={(b) the same with the IBD state: one MAF segment of 1/2, with 89 runs of homozygosity (shaded)}]
+    \runsnormal
+    \addplot graphics[xmin=86, xmax=101, ymin=-0.02, ymax=1.02] {Figures/segmentation-normal-sites.png};
+    \segnormal
+  \end{axis}
+
+  % ---------------------------------------------------------------- (c) the tumor with it
+  \begin{axis}[name=c, roh panel, at={($(b.south west) + (0, -1.2cm)$)}, anchor=north west,
+               xlabel={position on chromosome 14 (Mb)},
+               title={(c) tumor (HCC1395), with the IBD state: the same runs inside copy-number segments, then a
+                      copy-number loss of heterozygosity}]
+    \runstumor
+    \addplot graphics[xmin=86, xmax=101, ymin=-0.02, ymax=1.02] {Figures/segmentation-tumor-sites.png};
+    \segtumor
+  \end{axis}
+
+  % ---------------------------------------------------------------- (d) the model
+  % shifted left under (c)'s y-axis label, so that (d) fits the text width
+  \begin{scope}[shift={($(c.south west) + (-0.9, -1.75)$)}]
+    \node[anchor=west, inner sep=1pt] at (-0.1, 0.35) {(d) the model};
     % input
     \node[box, anchor=north west, text width=2.6cm] (input) at (0, 0)
       {common-SNP pileups:\\alt count $a_n$,\\depth $d_n$,\\population AF $q_n$};
-    % the hidden chain
-    \node[state] (s1) at (4.3, -0.7) {$f_{n-1}$};
-    \node[state] (s2) at (7.3, -0.7) {$f_n$};
-    \node[state] (s3) at (10.0, -0.7) {$f_{n+1}$};
-    \node at (3.4, -0.7) {$\cdots$};
-    \node at (10.85, -0.7) {$\cdots$};
-    \draw[flow] (input.east |- 0, -0.7) -- (3.15, -0.7);
-    \draw[flow] (s1) -- node[above, align=center, inner sep=1.5pt] {stay, or redraw\\from $\pi$ with prob.\\$1 - e^{-\lambda \Delta_n}$} (s2);
-    \draw[flow] (s2) -- (s3);
-    \node[anchor=south, inner sep=1pt, black!60, align=center] at (10.0, -0.36) {hidden MAF $f_n$, on a\\grid from 0 to 1/2};
-    \foreach \s/\i in {s1/{n-1}, s2/n, s3/{n+1}} {
-      \node[obs] (o\s) at ($(\s) + (0, -1.05)$) {$a_{\i}$};
-      \draw[flow] (\s) -- (o\s);
+    % the two hidden chains, the IBD state z above the MAF f, and the alt counts, offset so that the arrows from z pass f
+    \node[anchor=south, inner sep=1pt, black!60] at (7.0, 0.2)
+      {hidden: $z_n$, in a run of homozygosity ($z_n = 1$) or not, and $f_n$, the MAF, on a grid from 0 to 1/2};
+    \foreach \x/\i/\name in {4.2/{n-1}/1, 7.0/n/2, 9.8/{n+1}/3} {
+      \node[ibdstate] (z\name) at (\x, -0.55) {$z_{\i}$};
+      \node[state] (f\name) at (\x, -1.75) {$f_{\i}$};
+      \node[obs] (o\name) at (\x + 1.1, -2.95) {$a_{\i}$};
+      \draw[flow] (f\name) -- (o\name);
+      \draw[flow] (z\name) -- (o\name);
     }
-    \node[anchor=north, align=center, text width=7.5cm, inner sep=1pt] at (7.15, -2.15)
-      {genotype hom ref, het, or hom alt (Hardy--Weinberg in $q_n$):\\alt fraction 0, $f$ or $1-f$, or 1; then contamination $c$,\\
-       reference bias, and sequencing error; beta-binomial alt count};
+    \foreach \y in {-0.55, -1.75} {
+      \node at (3.3, \y) {$\cdots$};
+      \node at (10.6, \y) {$\cdots$};
+    }
+    \draw[flow] (input.east |- 0, -1.15) -- (3.05, -1.15);
+    \draw[flow] (z1) -- node[above, pos=0.54, align=center, inner sep=1.5pt] {redraw from $\phi$\\w.p.\ $1 - e^{-\mu \Delta}$} (z2);
+    \draw[flow] (z2) -- (z3);
+    \draw[flow] (f1) -- node[above, pos=0.54, align=center, inner sep=1.5pt] {redraw from $\pi$\\w.p.\ $1 - e^{-\lambda \Delta}$} (f2);
+    \draw[flow] (f2) -- (f3);
+    \node[anchor=north, align=center, text width=11cm, inner sep=1pt] (emission) at (7.0, -3.4)
+      {genotype hom ref, het, or hom alt, with probabilities\\
+       Hardy--Weinberg outside runs ($z = 0$): $(1-q)^2$, $2q(1-q)$, $q^2$\\
+       inbred inside runs ($z = 1$): $(1-q)(1-\rho q)$, $2\rho q(1-q)$, $q(1-\rho(1-q))$\\
+       alt fraction 0, $f$ or $1-f$, or 1; then contamination $c$, reference bias, and sequencing error;\\
+       beta-binomial alt count, mixed with uniform outliers};
     % fitting and segments
     \node[box, anchor=north west, text width=2.75cm] (em) at (11.3, 0)
-      {EM: forward--backward;\\update $\pi$ (a sparse prior\\prunes MAFs), $\lambda$, and\\the emission parameters;\\Viterbi $\to$ segments};
-    \draw[flow] (11.1, -0.7) -- (em.west |- 0, -0.7);
+      {EM: forward--backward\\over $(z, f)$, first without\\$z$, then with it; update\\$\pi$ (a sparse prior prunes\\MAFs), $\lambda$, $\phi$, $\mu$, $\rho$,\\and the emissions;\\Viterbi $\to$ segments,\\runs of $(z, f)$};
+    \draw[flow] (11.1, -1.15) -- (em.west |- 0, -1.15);
     \node[box, anchor=north west, text width=2.66cm] (contam) at (14.5, 0)
       {contamination $c$, by\\CalculateContamination's\\method on the segments};
-    \draw[flow] (em.east |- 0, -0.7) -- (contam.west |- 0, -0.7);
+    \draw[flow] (em.east |- 0, -1.15) -- (contam.west |- 0, -1.15);
     % alternate: segment, estimate the contamination, segment again with it
-    \draw[flow, rounded corners=3pt] ([xshift=0.6cm]contam.south) -- ([xshift=0.6cm]contam.south |- 0, -3.35)
+    \draw[flow, rounded corners=3pt] ([xshift=0.6cm]contam.south) -- ([xshift=0.6cm]contam.south |- 0, -5.45)
       -- node[below, inner sep=1.5pt] {re-segment with the new $c$ (twice by default), from the previous parameters}
-      (7.15, -3.35) -- (7.15, -3.0);
+      (7.0, -5.45) -- (emission.south);
     % the result
-    \draw[flow] ([xshift=-0.6cm]contam.south) -- ([xshift=-0.6cm]contam.south |- 0, -2.2)
-      node[anchor=north east, align=right, inner sep=1.5pt, xshift=0.25cm] {segments, $c$\\$\to$ \texttt{filter\_variants}};
+    \draw[flow] ([xshift=-0.6cm]contam.south) -- ([xshift=-0.6cm]contam.south |- 0, -2.9)
+      node[anchor=north east, align=right, inner sep=1.5pt, xshift=0.25cm] {segments, runs, $c$\\$\to$ \texttt{filter\_variants}};
   \end{scope}
 \end{tikzpicture}

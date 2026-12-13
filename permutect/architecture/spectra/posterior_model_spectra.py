@@ -169,6 +169,9 @@ class PosteriorModelSpectra(nn.Module):
             indels=indels_b,
             repeat_unit_lengths=repeat_unit_lengths_b,
             repeat_lengths=repeat_lengths_b,
+            # NaN, ie not in a run, for data that filter_variants hasn't annotated
+            tumor_ibd=batch.get(Data.IBD) > 0.5,
+            normal_ibd=batch.get(Data.NORMAL_IBD) > 0.5,
         )
         spectra_log_lks_bc[:, Call.CONTAMINATION] = self.germline_model.tumor.contamination_log_likelihoods(
             alt_counts_b, depths_b, log_afs_b

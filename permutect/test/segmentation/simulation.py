@@ -22,6 +22,8 @@ REFERENCE_BIAS = 1.1
 ERROR_RATE = 0.002
 CONCENTRATION = 200.0
 OUTLIER_RATE = 0.002
+# in runs of homozygosity, the rate of hets relative to Hardy-Weinberg, as in a whole-genome normal's runs
+IBD_HET_RATE = 0.04
 
 
 @dataclass
@@ -38,6 +40,8 @@ class SimulatedSample:
     genotypes_n: np.ndarray
     # sites whose alt counts are uniformly random, as for a mapping artifact, which a matched normal shares
     outliers_n: np.ndarray
+    # sites in runs of homozygosity, where the person's two haplotypes are identical by descent but for a few hets
+    ibd_n: np.ndarray = None
 
 
 def maf_and_copy_ratio(purity: float, cell_fraction: float, minor: int, major: int) -> tuple[float, float]:
@@ -59,12 +63,17 @@ def simulate_sample(
     segments_per_contig: tuple[int, int] = (2, 5),
     sites_per_segment: tuple[int, int] = (1000, 4000),
     min_maf_difference: float = 0.05,
+    ibd_runs_per_contig: int = 0,
+    sites_per_ibd_run: tuple[int, int] = (100, 400),
 ) -> SimulatedSample:
     """
     Each contig has a random number of segments, each with a random number of sites.  Each segment has a random cell
     fraction and allele-specific copy number, redrawn until its MAF either equals that of the previous segment, which
     makes them one segment as far as allele fractions can tell, or differs by at least min_maf_difference, so that the
-    true segments are unambiguous.  Each element of contaminations is the fraction of reads from one contaminant.
+    true segments are unambiguous.  Each element of contaminations is the fraction of reads from one contaminant.  Each
+    contig also has ibd_runs_per_contig runs of homozygosity at random, which may overlap, each with a random number of
+    sites, where the germline genotypes are those of an inbred individual whose two haplotypes differ at a fraction
+    IBD_HET_RATE of sites.
     """
     lengths_c, true_mafs, copy_ratios = [], [], []
     for _ in range(num_contigs):
@@ -91,13 +100,23 @@ def simulate_sample(
     allele_frequencies_n = rng.uniform(0.05, 0.95, num_sites)
     # the number of alt alleles, 0, 1 or 2 with the Hardy-Weinberg probabilities
     genotypes_n = rng.binomial(2, allele_frequencies_n)
+    ibd_n = np.zeros(num_sites, dtype=bool)
+    if ibd_runs_per_contig > 0:
+        for start, length in zip(np.cumsum(lengths_c) - lengths_c, lengths_c):
+            for _ in range(ibd_runs_per_contig):
+                run_length = rng.integers(sites_per_ibd_run[0], sites_per_ibd_run[1] + 1)
+                run_start = start + rng.integers(0, max(length - run_length, 1))
+                ibd_n[run_start : run_start + run_length] = True
+        # in a run, a site where the haplotypes are identical has two copies of one allele
+        identical_n = ibd_n & (rng.random(num_sites) >= IBD_HET_RATE)
+        genotypes_n = np.where(identical_n, 2 * rng.binomial(1, allele_frequencies_n), genotypes_n)
     het_alt_fractions_n = np.where(rng.random(num_sites) < 0.5, true_mafs_n, 1 - true_mafs_n)
     sample_alt_fractions_n = np.where(genotypes_n == 1, het_alt_fractions_n, genotypes_n / 2)
     pileups, other_alt_counts_n, outliers_n = simulate_reads(
         rng, sample_alt_fractions_n, allele_frequencies_n, contaminations, DEPTH * copy_ratios_n
     )
     contigs_c = [f"chr{c + 1}" for c in range(num_contigs)]
-    args = (pileups, other_alt_counts_n, true_mafs_n, genotypes_n, outliers_n)
+    args = (pileups, other_alt_counts_n, true_mafs_n, genotypes_n, outliers_n, ibd_n)
     return SimulatedSample(contigs_c, lengths_c, positions_n, *args)
 
 
@@ -110,7 +129,7 @@ def simulate_matched_normal(
     depths_n = np.full(num_sites, float(DEPTH))
     args = (tumor.genotypes_n / 2, allele_frequencies_n, contaminations, depths_n, tumor.outliers_n)
     pileups, other_alt_counts_n, _ = simulate_reads(rng, *args)
-    args = (pileups, other_alt_counts_n, np.full(num_sites, 0.5), tumor.genotypes_n, tumor.outliers_n)
+    args = (pileups, other_alt_counts_n, np.full(num_sites, 0.5), tumor.genotypes_n, tumor.outliers_n, tumor.ibd_n)
     return SimulatedSample(tumor.contigs_c, tumor.lengths_c, tumor.positions_n, *args)
 
 

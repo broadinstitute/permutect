@@ -3,7 +3,8 @@ A plot of a sample's segmentation by minor allele fraction (MAF), like GATK's Pl
 each site's reads against its genomic position.  Across each segment, a line marks its MAF inside a shaded box of its
 interval, which has most of the MAF's posterior, and the same is mirrored at 1 - MAF.  Contigs are laid end to end in
 their order in the data, each as wide as its last site's position, with a shaded band behind every other one.  The
-color of the sites alternates from one segment to the next.
+color of the sites alternates from one segment to the next.  Segments in runs of homozygosity, where the two haplotypes
+are identical by descent but for a few differences, are shaded in another color.
 """
 
 import math
@@ -24,6 +25,7 @@ BAR_COLOR = "#0b0b0b"
 BOX_ALPHA = 0.25
 SURFACE_COLOR = "#fcfcfb"
 BAND_COLOR = "#f0efec"
+IBD_COLOR = "#e4dcf3"
 AXIS_COLOR = "#c3c2b7"
 LABEL_COLOR = "#52514e"
 # a whole genome can have tens of millions of sites, so plot a random subset of at most this many
@@ -74,6 +76,11 @@ def plot_segmentation(
     for c in range(1, len(contigs_c), 2):
         ax.axvspan(offsets_c[c], offsets_c[c] + widths_c[c], color=BAND_COLOR, linewidth=0, zorder=0)
 
+    # runs of homozygosity behind the sites, as one collection, since a genome has thousands
+    ibd_ranges = [(offsets[s.contig] + s.start, s.end + 1 - s.start) for s in segments if s.ibd]
+    if ibd_ranges:
+        ax.broken_barh(ibd_ranges, (-0.02, 1.04), facecolors=IBD_COLOR, linewidth=0, zorder=0.5)
+
     colors = np.array(SITE_COLORS)[segment_parities_n[plotted_n]]
     ax.scatter(x_n[plotted_n], alt_fractions_n[plotted_n], s=2, c=colors, alpha=0.4, linewidths=0, rasterized=True)
 
@@ -109,8 +116,9 @@ def plot_segmentation(
     site_handle = Line2D([], [], linestyle="", marker="o", markersize=4, color=SITE_COLORS[0])
     bar_handle = Line2D([], [], color=BAR_COLOR, linewidth=2)
     box_handle = Rectangle((0, 0), 1, 1, facecolor=BAR_COLOR, alpha=BOX_ALPHA, linewidth=0)
-    handles = [site_handle, bar_handle, box_handle]
-    labels = ["site, colored by segment", "segment MAF and 1 - MAF", "80% posterior interval"]
-    ax.legend(handles, labels, loc="lower right", bbox_to_anchor=(1, 1), ncol=3, frameon=False)
+    ibd_handle = Rectangle((0, 0), 1, 1, facecolor=IBD_COLOR, linewidth=0)
+    handles = [site_handle, bar_handle, box_handle, ibd_handle]
+    labels = ["site, colored by segment", "segment MAF and 1 - MAF", "80% posterior interval", "run of homozygosity"]
+    ax.legend(handles, labels, loc="lower right", bbox_to_anchor=(1, 1), ncol=4, frameon=False)
     fig.savefig(path, dpi=150, bbox_inches="tight")
     return fig

@@ -636,6 +636,8 @@ def make_annotated_dataset(
         artifact_filters=TRUSTED_ARTIFACT_FILTERS,
         segmentation=germline_model.tumor.maf_intervals(),
         normal_segmentation=germline_model.normal.maf_intervals(),
+        ibd_intervals=germline_model.tumor.ibd_intervals(),
+        normal_ibd_intervals=germline_model.normal.ibd_intervals(),
     )
     annotated_dataset = ReadsDataset(memory_mapped_data=annotated_mmap_data)
     annotation_timer.report("Time to annotate data with AF and MAF:")

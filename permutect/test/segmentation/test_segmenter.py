@@ -23,7 +23,7 @@ CONTAMINATION = 0.02
 
 
 def segment_simulated_sample(
-    sample: SimulatedSample, warm_start: WarmStart = None, contamination: float = CONTAMINATION
+    sample: SimulatedSample, warm_start: WarmStart = None, contamination: float = CONTAMINATION, ibd: bool = True
 ):
     return segment(
         sample.pileups,
@@ -35,6 +35,7 @@ def segment_simulated_sample(
         prior_concentration=0.1,
         max_iterations=30,
         warm_start=warm_start,
+        ibd=ibd,
     )
 
 
@@ -70,6 +71,47 @@ def test_simulated_tumor():
     model = segmentation.emission_model
     assert model.error_rate.item() == pytest.approx(simulation.ERROR_RATE, rel=0.1)
     assert model.reference_bias.item() == pytest.approx(simulation.REFERENCE_BIAS, rel=0.02)
+    # without runs of homozygosity, the IBD state is unused
+    assert not np.any(segmentation.ibd_states_n) and not np.any(segmentation.run_ibd_r)
+    assert segmentation.ibd_prior_z[1] < 0.01
+
+
+@pytest.mark.parametrize("purity", [0.0, 0.7])
+def test_simulated_runs_of_homozygosity(purity):
+    # Runs of homozygosity of 100 to 400 sites, with a few hets.  Without the IBD state they are segments of MAF 0, and a
+    # normal is cut into dozens of segments; with it they are found as runs, and each contig of a normal is one MAF
+    # segment.
+    sample = simulate_sample(
+        np.random.default_rng(2),
+        purity=purity,
+        cell_fractions=[1.0, 0.5],
+        contaminations=[CONTAMINATION],
+        ibd_runs_per_contig=6,
+    )
+    without_ibd = segment_simulated_sample(sample, ibd=False)
+    assert without_ibd.ibd_prior_z is None and not np.any(without_ibd.ibd_states_n)
+    assert np.sum(without_ibd.mafs_k[without_ibd.states_n] < 0.05) > 0.5 * np.sum(sample.ibd_n)
+
+    segmentation = segment_simulated_sample(sample)
+    true_runs, called_runs = runs(sample.true_mafs_n, sample.lengths_c), runs(segmentation.states_n, sample.lengths_c)
+    assert len(called_runs) == len(true_runs)
+    if purity == 0:
+        assert np.all(segmentation.mafs_k[segmentation.states_n] == 0.5)
+    # the sites called in runs of homozygosity, which differ from the true runs only near their ends
+    called_n = segmentation.ibd_states_n == 1
+    assert np.sum(called_n & sample.ibd_n) > 0.9 * np.sum(sample.ibd_n)
+    assert np.sum(called_n & ~sample.ibd_n) < 0.1 * np.sum(sample.ibd_n)
+    assert len(runs(called_n, sample.lengths_c)) <= len(runs(sample.ibd_n, sample.lengths_c)) + 4
+    # about 100 hets in runs, so the IBD het rate is imprecise
+    assert segmentation.emission_model.ibd_het_rate.item() == pytest.approx(simulation.IBD_HET_RATE, rel=0.5)
+    assert segmentation.log_likelihood > without_ibd.log_likelihood
+
+    # segments split at the ends of runs of homozygosity, with the MAFs of their MAF segments
+    run_ends_r = np.append(segmentation.run_starts_r[1:], len(sample.positions_n))
+    assert np.array_equal(segmentation.run_ibd_r, called_n[segmentation.run_starts_r])
+    for start, end, (_, maf, _) in zip(segmentation.run_starts_r, run_ends_r, segmentation.run_mafs_r3):
+        assert np.all(called_n[start:end] == called_n[start])
+        assert maf == pytest.approx(sample.true_mafs_n[(start + end) // 2], abs=0.02)
 
 
 def test_warm_start_from_a_converged_segmentation():
@@ -80,9 +122,9 @@ def test_warm_start_from_a_converged_segmentation():
     )
     cold = segment_simulated_sample(sample)
     cold_parameters = [parameter.detach().clone() for parameter in cold.emission_model.parameters()]
-    warm = segment_simulated_sample(sample, WarmStart(cold.prior_k, cold.jump_rate, cold.emission_model))
+    warm = segment_simulated_sample(sample, cold.warm_start())
     assert warm.num_iterations <= 4 < cold.num_iterations
-    assert np.array_equal(warm.states_n, cold.states_n)
+    assert np.array_equal(warm.states_n, cold.states_n) and np.array_equal(warm.ibd_states_n, cold.ibd_states_n)
     assert warm.log_likelihood >= cold.log_likelihood - 1e-6 * len(sample.positions_n)
     for parameter, before in zip(cold.emission_model.parameters(), cold_parameters):
         assert torch.equal(parameter, before)
@@ -97,7 +139,7 @@ def test_refit_emissions(contamination):
     sample = simulate_sample(rng, purity=0.7, cell_fractions=[1.0, 0.5], contaminations=[contamination])
     cold = segment_simulated_sample(sample, contamination=0.0)
     cold_parameters = [parameter.detach().clone() for parameter in cold.emission_model.parameters()]
-    warm_start = WarmStart(cold.prior_k, cold.jump_rate, cold.emission_model)
+    warm_start = cold.warm_start()
     refit = refit_emissions(sample.pileups, sample.positions_n, sample.lengths_c, warm_start, contamination)
     again = segment_simulated_sample(sample, warm_start, contamination).emission_model
 
@@ -150,6 +192,16 @@ def test_run_mafs():
     assert highs_r[2] - lows_r[2] > 3 * (highs_r[0] - lows_r[0])
 
 
+def test_run_mafs_of_runs_of_homozygosity():
+    # a balanced run of homozygosity: its few hets have MAF 1/2, but evaluated outside runs, its many hom sites look
+    # like hets of MAF 0
+    ibd_n = np.ones(2000, dtype=bool)
+    pileups = simulate_pileups(RUN_MODEL, np.full(2000, 0.5), np.random.default_rng(1), ibd_n)
+    ((_, maf, _),) = run_mafs(RUN_MODEL, pileups, np.array([0]), ibd_n.astype(np.int64))
+    ((_, naive_maf, _),) = run_mafs(RUN_MODEL, pileups, np.array([0]))
+    assert 0.46 <= maf <= 0.5 and naive_maf < 0.05
+
+
 def test_run_mafs_in_chunks(monkeypatch):
     run_starts_r = np.cumsum(RUN_SIZES_R) - RUN_SIZES_R
     expected_r3 = run_mafs(RUN_MODEL, RUN_PILEUPS, run_starts_r)
@@ -182,3 +234,8 @@ def test_make_segments():
     # Gap segments have NaN interval bounds, and since Python 3.13 dataclasses compare field by field, so NaN != NaN
     # makes equal segments unequal.  Numpy's assert_equal treats NaNs in the same place as equal.
     np.testing.assert_equal([dataclasses.astuple(s) for s in segments], [dataclasses.astuple(s) for s in expected])
+
+    # runs of homozygosity, which a gap segment is in if the segment before it is
+    run_ibd_r = np.array([False, True, False, True, True])
+    segments = make_segments(contigs_c, lengths_c, positions_n, run_starts_r, run_mafs_r3, run_ibd_r)
+    assert [segment.ibd for segment in segments] == [False, True, True, False, True, True, True]

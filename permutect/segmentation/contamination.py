@@ -6,8 +6,9 @@ minor allele fraction (MAF) segments of segment_pileups in place of GATK's own.
    frequencies (AF), whose total count, including other alt alleles, is above MIN_COVERAGE, above LOW_COVERAGE_RATIO
    times the median and below HIGH_COVERAGE_RATIO times the mean.
 2. A genotype model of the matched normal's sites if there is one, and otherwise of the sample's.  The genotypes are hom
-   ref, alt minor het, alt major het and hom alt, with Hardy-Weinberg priors and binomial alt counts.  The alt fraction
-   of a het is its segment's MAF, contamination dilutes each genotype's alt fraction toward the population AF, and
+   ref, alt minor het, alt major het and hom alt, with binomial alt counts and Hardy-Weinberg priors, or in segments in
+   runs of homozygosity the inbred priors of segment_pileups' emission model.  The alt fraction of a het is its
+   segment's MAF, contamination dilutes each genotype's alt fraction toward the population AF, and
    sequencing errors give hom sites some reads of the other allele.  The model's contamination maximizes the likelihood
    of the sites outside segments of loss of heterozygosity (LoH).
 3. The sample's contamination comes from its reads at sites that the model genotypes as hom alt: the fraction of reads
@@ -65,18 +66,22 @@ def calculate_contamination(
     normal_segments: list[Segment] = None,
     min_allele_frequency: float = None,
     max_allele_frequency: float = None,
+    ibd_het_rate: float = 1.0,
+    normal_ibd_het_rate: float = 1.0,
 ) -> tuple[float, float]:
     """
     The contamination of a sample and its standard error, given its pileup summaries and segments and, optionally,
     those of a matched normal, which then genotypes the sites.  Sites whose population allele frequency isn't strictly
-    between min_allele_frequency and max_allele_frequency, if given, are left out.
+    between min_allele_frequency and max_allele_frequency, if given, are left out.  The IBD het rates are those of the
+    sample's and the normal's segmentations, the rates of hets in their segments in runs of homozygosity relative to
+    Hardy-Weinberg, by default 1, ie Hardy-Weinberg.
     """
     sites = filter_by_coverage(in_allele_frequency_range(pileups, min_allele_frequency, max_allele_frequency))
     if normal_pileups is None:
-        model = GenotypeModel(sites, segments)
+        model = GenotypeModel(sites, segments, ibd_het_rate)
     else:
         normal_sites = in_allele_frequency_range(normal_pileups, min_allele_frequency, max_allele_frequency)
-        model = GenotypeModel(filter_by_coverage(normal_sites), normal_segments)
+        model = GenotypeModel(filter_by_coverage(normal_sites), normal_segments, normal_ibd_het_rate)
     return model.contamination_of(sites)
 
 
@@ -115,21 +120,26 @@ def sequencing_error_rate(sites: PileupSummaries) -> float:
     return 1.5 * np.sum(sites.other_alt_counts_n) / total_count if total_count > 0 else 0.0
 
 
-def segment_mafs(sites: PileupSummaries, segments: list[Segment]) -> np.ndarray:
-    """the MAF of the segment of each site, or NaN for a site in no segment"""
-    mafs_n = np.full(len(sites), np.nan)
+def segment_mafs(sites: PileupSummaries, segments: list[Segment]) -> tuple[np.ndarray, np.ndarray]:
+    """
+    the MAF of the segment of each site, or NaN for a site in no segment, and whether its segment is in a run of
+    homozygosity
+    """
+    mafs_n, ibd_n = np.full(len(sites), np.nan), np.zeros(len(sites), dtype=bool)
     segments_by_contig = {}
     for segment in segments:
         segments_by_contig.setdefault(segment.contig, []).append(segment)
     for contig, contig_segments in segments_by_contig.items():
-        starts, ends, mafs = (np.array(values) for values in zip(*((s.start, s.end, s.maf) for s in contig_segments)))
+        columns = zip(*((s.start, s.end, s.maf, s.ibd) for s in contig_segments))
+        starts, ends, mafs, ibds = (np.array(values) for values in columns)
         site_indices = np.flatnonzero(sites.contigs_n == contig)
         positions = sites.positions_n[site_indices]
         # the last segment starting at or before each site, which contains it if it doesn't end before it
         segment_indices = np.maximum(np.searchsorted(starts, positions, side="right") - 1, 0)
         in_segment = (starts[segment_indices] <= positions) & (positions <= ends[segment_indices])
         mafs_n[site_indices[in_segment]] = mafs[segment_indices[in_segment]]
-    return mafs_n
+        ibd_n[site_indices[in_segment]] = ibds[segment_indices[in_segment]]
+    return mafs_n, ibd_n
 
 
 def non_loh_threshold(mafs_n: Tensor) -> float:
@@ -170,9 +180,9 @@ class GenotypeModel:
     contamination that best explains them.  Sites in no segment are left out.
     """
 
-    def __init__(self, sites: PileupSummaries, segments: list[Segment]):
+    def __init__(self, sites: PileupSummaries, segments: list[Segment], ibd_het_rate: float = 1.0):
         error_rate = sequencing_error_rate(sites)
-        mafs_n = segment_mafs(sites, segments)
+        mafs_n, ibd_n = segment_mafs(sites, segments)
         in_segment_n = ~np.isnan(mafs_n)
         self.sites = sites.subset(in_segment_n)
         self.mafs_n = torch.from_numpy(mafs_n[in_segment_n])
@@ -180,9 +190,14 @@ class GenotypeModel:
         self.depths_n = torch.from_numpy(self.sites.ref_counts_n + self.sites.alt_counts_n).double()
         self.allele_frequencies_n = torch.from_numpy(self.sites.allele_frequencies_n)
 
-        # Hardy-Weinberg priors of the genotypes, and their alt fractions without contamination
+        # Priors of the genotypes, with het rate r relative to Hardy-Weinberg, the IBD het rate in runs of homozygosity
+        # and 1 elsewhere, ie (1 - f)(1 - rf), rf(1 - f) for each het and f((1 - r) + rf), and the genotypes' alt
+        # fractions without contamination
         f_n, maf_n, error_rates_n = self.allele_frequencies_n, self.mafs_n, torch.full_like(self.mafs_n, error_rate)
-        self.log_priors_ng = torch.log(torch.stack(((1 - f_n) ** 2, f_n * (1 - f_n), f_n * (1 - f_n), f_n**2), dim=1))
+        r_n = torch.where(torch.from_numpy(ibd_n[in_segment_n]), ibd_het_rate, 1.0).double()
+        het_n = r_n * f_n * (1 - f_n)
+        priors_ng = torch.stack(((1 - f_n) * (1 - r_n * f_n), het_n, het_n, f_n * ((1 - r_n) + r_n * f_n)), dim=1)
+        self.log_priors_ng = torch.log(priors_ng)
         self.alt_fractions_ng = torch.stack((error_rates_n / 3, maf_n, 1 - maf_n, 1 - error_rates_n), dim=1)
         self.contamination = self.fit_contamination(self.mafs_n > non_loh_threshold(self.mafs_n))
 

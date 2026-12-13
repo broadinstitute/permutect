@@ -56,6 +56,25 @@ class PositiveNumber(nn.Module):
 
 
 """
+Constrain a parameter to (0, max_val) smoothly: 1 / (exp(-X) + 1 / max_val) is exp(X), as with PositiveNumber, well below
+max_val, and approaches max_val as X grows.  Values must be below max_val to be assigned.
+"""
+
+
+class CappedPositiveNumber(nn.Module):
+    def __init__(self, max_val: float):
+        super().__init__()
+        assert max_val > 0
+        self.max_val = max_val
+
+    def forward(self, X: Tensor):
+        return 1 / (torch.exp(-X) + 1 / self.max_val)
+
+    def right_inverse(self, P: Tensor):
+        return -torch.log(1 / P - 1 / self.max_val)
+
+
+"""
 Constrain a parameter to have values in range (min_val, max_val)
 
 # initialize with bounded values -- these are the actual bounded values, not the underlying unconstrained values
