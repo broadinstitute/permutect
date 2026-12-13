@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from permutect import constants
+from permutect.segmentation.emissions import MAX_CONCENTRATION
 from permutect.segmentation.emissions import EmissionModel
 from permutect.segmentation.emissions import Pileups
 from permutect.segmentation.germline_model import HOMOZYGOUS_NORMAL_MAF
@@ -51,7 +52,7 @@ def germline_model() -> GermlineModel:
     # the tumor's and the normal's emission models have different parameters
     model = GermlineModel(sample_segmentation("tumor"), sample_segmentation("normal"), 0.03, 0.002)
     with torch.no_grad():
-        model.normal.emission_model.parametrizations.het_concentration.original.fill_(math.log(20.0))
+        model.normal.emission_model.het_concentration = torch.tensor(20.0, dtype=torch.float64)
     return model
 
 
@@ -104,6 +105,40 @@ def test_germline_log_likelihoods_are_normalized(ibd):
     one_haplotype_total_n = (1 + w * rho * (1 - q_n)) / (2 - q_n)
     expected_n = torch.where(one_haplotype_n, one_haplotype_total_n, (1 + rho * (1 - q_n)) / (2 - q_n))
     assert torch.allclose(totals_n, expected_n)
+
+
+@pytest.mark.parametrize("tumor_only", [False, True])
+def test_float32_germline_log_likelihoods_are_accurate_at_the_largest_concentrations(tumor_only):
+    # filter_variants evaluates the germline model in float32 on GPUs: without the cap, a het concentration of 5e6 put
+    # the lgammas off by several nats
+    def capped_model(dtype: torch.dtype) -> GermlineModel:
+        model = germline_model()
+        for sample in (model.tumor, model.normal):
+            parametrizations = sample.emission_model.parametrizations
+            with torch.no_grad():
+                parametrizations.het_concentration.original.fill_(20.0)
+                parametrizations.hom_concentration.original.fill_(20.0)
+            assert sample.emission_model.het_concentration.item() <= MAX_CONCENTRATION
+            assert sample.emission_model.hom_concentration.item() <= MAX_CONCENTRATION
+        return model.to(dtype)
+
+    tumor_alt_counts, tumor_depths = all_alt_counts(60, 3)
+    if tumor_only:
+        normal_alt_counts, normal_depths = torch.zeros_like(tumor_alt_counts), torch.zeros_like(tumor_depths)
+    else:
+        normal_alt_counts, normal_depths = torch.div(tumor_alt_counts, 2, rounding_mode="floor"), tumor_depths / 2
+    log_afs = torch.log(torch.tensor([[1e-7], [1e-3], [0.2]], dtype=torch.float64))
+    tumor_mafs = torch.tensor([[0.3], [0.5], [0.1]], dtype=torch.float64)
+    normal_mafs = (
+        torch.full_like(tumor_mafs, 0.5) if tumor_only else torch.tensor([[0.5], [0.45], [0.2]], dtype=torch.float64)
+    )
+    inputs = (tumor_alt_counts, tumor_depths, normal_alt_counts, normal_depths, log_afs, tumor_mafs, normal_mafs)
+    log_lks = {
+        dtype: capped_model(dtype).germline_log_likelihoods(*(x.to(dtype) for x in inputs))
+        for dtype in (torch.float32, torch.float64)
+    }
+    assert log_lks[torch.float32].dtype == torch.float32
+    assert torch.allclose(log_lks[torch.float32].double(), log_lks[torch.float64], atol=0.1)
 
 
 def test_tumor_and_normal_share_the_haplotype_of_a_het():

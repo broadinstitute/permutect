@@ -47,10 +47,17 @@ from torch import nn
 from torch.nn.utils import parametrize
 
 from permutect.architecture.parameterizations import BoundedNumber
+from permutect.architecture.parameterizations import CappedPositiveNumber
 from permutect.architecture.parameterizations import PositiveNumber
 from permutect.segmentation.hmm import Emissions
 from permutect.utils.stats_utils import beta_binomial_log_lk
 from permutect.utils.stats_utils import binomial_log_lk
+
+# The largest concentration of the alt counts' beta-binomials.  At it a beta-binomial is practically a binomial at the
+# depths of sequencing, and above it filter_variants, which evaluates the germline model in float32 on a GPU, loses the
+# precision of the lgammas: at a concentration of 5e6 they were off by several nats, which made thousands of somatic
+# variants germline.
+MAX_CONCENTRATION = 1e4
 
 
 @dataclass
@@ -156,9 +163,9 @@ class EmissionModel(nn.Module):
         self.error_rate = parameter(error_rate)
         parametrize.register_parametrization(self, "error_rate", BoundedNumber(0, 1))
         self.hom_concentration = parameter(hom_concentration)
-        parametrize.register_parametrization(self, "hom_concentration", PositiveNumber())
+        parametrize.register_parametrization(self, "hom_concentration", CappedPositiveNumber(MAX_CONCENTRATION))
         self.het_concentration = parameter(het_concentration)
-        parametrize.register_parametrization(self, "het_concentration", PositiveNumber())
+        parametrize.register_parametrization(self, "het_concentration", CappedPositiveNumber(MAX_CONCENTRATION))
         self.reference_bias = parameter(reference_bias)
         parametrize.register_parametrization(self, "reference_bias", PositiveNumber())
         # without a cap, the outlier weight could grow to absorb systematic misfit

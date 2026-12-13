@@ -1,5 +1,3 @@
-import math
-
 import torch
 
 from permutect.architecture.posterior_model import PosteriorModel
@@ -15,7 +13,7 @@ def test_germline_log_likelihoods_come_from_the_germline_model():
     # one likelihood of the tumor's and the normal's counts jointly, with each sample's own parameters
     germline_model = GermlineModel(sample_segmentation("tumor"), sample_segmentation("normal"), 0.03, 0.002)
     with torch.no_grad():
-        germline_model.normal.emission_model.parametrizations.het_concentration.original.fill_(math.log(20.0))
+        germline_model.normal.emission_model.het_concentration = torch.tensor(20.0, dtype=torch.float64)
     model = PosteriorModel(-10, -10, device="cpu", germline_model=germline_model)
 
     values = {
