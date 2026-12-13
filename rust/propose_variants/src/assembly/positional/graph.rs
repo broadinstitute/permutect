@@ -16,6 +16,10 @@ pub const EPSILON: f64 = 1e-4;
 const AGREEMENT_CAP: usize = 150;
 /// How many read bases [`PositionalGraph::deletion_beats_alternatives`] compares at most against the reference
 const DELETION_AGREEMENT_CAP: usize = 200;
+/// How many read bases beyond a kmer [`PositionalGraph::jump_beats_placements`] compares, besides the kmer's own
+const JUMP_GATE_WINDOW: usize = 30;
+/// How many fewer mismatches a join off the read's own placements must have than each of them
+const JUMP_GATE_MARGIN: usize = 2;
 
 /// Where a walk from a dangling end rejoins the reference: the nodes walked, ending with a reference node
 #[derive(Clone, Debug)]
@@ -183,8 +187,23 @@ impl<'a> PositionalGraph<'a> {
         }
     }
 
-    /// The node, if any, that a read's first placed kmer joins
+    /// The node, if any, that a read's first placed kmer joins.  A reference node off the read's alignment must match
+    /// the read on both sides better than the read's alignment; otherwise the kmer takes its reference copy there, if
+    /// any.
     fn pick_initial(&self, kmer: u64, expected: f64, probe: Probe) -> Option<usize> {
+        let c = self.pick_initial_candidate(kmer, expected, probe)?;
+        if self.reference_offsets[c].is_none() || (self.ranks[c] - expected).abs() < 1.0 {
+            return Some(c);
+        }
+        let (pos, k, w) = (probe.pos as isize, self.k as isize, JUMP_GATE_WINDOW as isize);
+        if self.beats(c, expected, probe, pos - w, pos + k + w) {
+            Some(c)
+        } else {
+            self.reference_node_at(kmer, expected, None, probe)
+        }
+    }
+
+    fn pick_initial_candidate(&self, kmer: u64, expected: f64, probe: Probe) -> Option<usize> {
         let candidates = self.index.get(&kmer).filter(|candidates| !candidates.is_empty())?;
         let reference_node = self.unique_reference_node(kmer);
         if reference_node.is_some() || candidates.len() == 1 {
@@ -268,6 +287,23 @@ impl<'a> PositionalGraph<'a> {
         if self.reference_offsets[c].is_none() {
             return Some(c);
         }
+        let rank = self.ranks[c];
+        if (rank - expected).abs() >= 1.0 && (rank - q).abs() >= 1.0 {
+            // Joining c would imply an indel that neither the read's last anchor nor its alignment has.  A germline
+            // variant, an error or a shifted repeat unit can make a read kmer equal a reference kmer elsewhere in a
+            // repeat, and then the read would jump there and later back, making junk indels (BG-28).  So the read's
+            // next bases must match the reference after c better than where the read is expected and where its
+            // alignment puts the kmer.  Otherwise the kmer takes its reference copy at one of those, or stays novel.
+            let mut placements = vec![expected];
+            if q.fract() == 0.0 && (q - expected).abs() >= 1.0 {
+                placements.push(q);
+            }
+            if !self.jump_beats_placements(c, &placements, probe) {
+                return placements
+                    .iter()
+                    .find_map(|&placement| self.reference_node_at(kmer, placement, Some(neighbor), probe));
+            }
+        }
         let implied_deletion = if probe.forward { self.ranks[c] - expected } else { expected - self.ranks[c] };
         if implied_deletion > 1.0 && !self.is_unique(kmer) {
             // Joining c would make the read skip reference bases.  In a repeat a later copy of the kmer is often
@@ -283,6 +319,47 @@ impl<'a> PositionalGraph<'a> {
             }
         }
         Some(c)
+    }
+
+    /// The kmer's reference node at a window offset, if the reference has the kmer there, after (before, threading
+    /// backwards) the neighbor if any
+    fn reference_node_at(&self, kmer: u64, offset: f64, neighbor: Option<usize>, probe: Probe) -> Option<usize> {
+        let rank = offset.round();
+        self.index.get(&kmer)?.iter().copied().find(|&node| {
+            self.reference_offsets[node].is_some()
+                && self.ranks[node] == rank
+                && neighbor.is_none_or(|neighbor| {
+                    if probe.forward { rank > self.ranks[neighbor] } else { rank < self.ranks[neighbor] }
+                })
+        })
+    }
+
+    /// Does the read match the reference at node `c` better than at each placement, over the probe's kmer and the
+    /// JUMP_GATE_WINDOW read bases after it (before it, threading backwards)?
+    fn jump_beats_placements(&self, c: usize, placements: &[f64], probe: Probe) -> bool {
+        let (pos, k, w) = (probe.pos as isize, self.k as isize, JUMP_GATE_WINDOW as isize);
+        let (lo, hi) = if probe.forward { (pos, pos + k + w) } else { (pos - w, pos + k) };
+        placements.iter().all(|&placement| self.beats(c, placement, probe, lo, hi))
+    }
+
+    /// Do the read bases [lo, hi) mismatch the reference with the probe's kmer at reference node `c` fewer times, by
+    /// JUMP_GATE_MARGIN, than with the kmer at window offset `placement`, over the read bases that both cover?  Yes if
+    /// there are none.
+    fn beats(&self, c: usize, placement: f64, probe: Probe, lo: isize, hi: isize) -> bool {
+        let r = self.reference_offsets[c].expect("a reference node") as isize;
+        let p = placement.round() as isize;
+        let (seq, pos) = (probe.seq, probe.pos as isize);
+        let n = self.reference.len() as isize;
+        // read index i is compared with reference offsets i - pos + r and i - pos + p
+        let i_lo = lo.max(0).max(pos - r).max(pos - p);
+        let i_hi = hi.min(seq.len() as isize).min(n - r + pos).min(n - p + pos);
+        if i_hi <= i_lo {
+            return true;
+        }
+        let mismatches = |start: isize| {
+            (i_lo..i_hi).filter(|&i| seq[i as usize] != self.reference[(i - pos + start) as usize]).count()
+        };
+        mismatches(r) + JUMP_GATE_MARGIN <= mismatches(p)
     }
 
     fn pick_candidate(&self, kmer: u64, neighbor: usize, q: f64, expected: f64, probe: Probe) -> Option<usize> {
@@ -533,5 +610,41 @@ mod tests {
         assert_eq!(walk.reference_node, 81);
         assert_eq!(walk.nodes, path[22..32]);
         assert!(graph.walk(path[21], false, 1).is_some_and(|walk| walk.reference_node == 70));
+    }
+
+    /// A reference whose kmer at 120 differs from its kmer at 100 only by the last base, a pseudorandom imperfect repeat
+    fn imperfect_repeat() -> Vec<u8> {
+        let mut reference = pseudorandom_bases(300, 5);
+        reference.copy_within(100..109, 120);
+        reference[129] = if reference[109] == b'A' { b'C' } else { b'A' };
+        reference
+    }
+
+    #[test]
+    fn a_kmer_that_an_snv_makes_equal_to_a_reference_kmer_elsewhere_stays_on_the_reads_alignment() {
+        let reference = imperfect_repeat();
+        let mut graph = PositionalGraph::new(&reference, 10, 40.0, 300, 10);
+        let size = graph.size();
+        // the SNV at 109 makes the read's kmer at 100 the reference kmer at 120, 20 bases from where the read has it
+        let mut read = reference[60..160].to_vec();
+        read[49] = reference[129];
+        let projection: Vec<f64> = (60..160).map(|offset| offset as f64).collect();
+        let path = graph.thread(&read, &projection, 0, 100);
+        assert_eq!(path[..40], (60..100).collect::<Vec<_>>());
+        // the kmers with the SNV make new nodes instead of jumping to 120, and the read rejoins the reference after it
+        assert_eq!(path[40..50], (size..size + 10).collect::<Vec<_>>());
+        assert_eq!(path[50..], (110..151).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_deletion_that_the_reads_alignment_lacks_joins_when_the_read_follows_the_reference_after_it() {
+        let reference = imperfect_repeat();
+        let mut graph = PositionalGraph::new(&reference, 10, 40.0, 300, 10);
+        // a 20-base deletion from 100 that the read's alignment, without indels, puts as mismatches
+        let read = [&reference[60..100], &reference[120..180]].concat();
+        let projection: Vec<f64> = (60..160).map(|offset| offset as f64).collect();
+        let path = graph.thread(&read, &projection, 0, 100);
+        assert_eq!(path[..31], (60..91).collect::<Vec<_>>());
+        assert_eq!(path[40..], (120..171).collect::<Vec<_>>());
     }
 }
