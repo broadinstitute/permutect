@@ -1,4 +1,5 @@
 import random
+from typing import Callable
 from typing import List
 
 import numpy as np
@@ -290,11 +291,17 @@ class ReadsDataset(IterableDataset):
             print(f"Data come from multiple sources, with counts {totals_by_source_s.cpu().tolist()}.")
         return num_sources
 
-    def make_data_loader(self, batch_size: int, pin_memory=False, num_workers: int = 0):
+    def make_data_loader(
+        self,
+        batch_size: int,
+        pin_memory=False,
+        num_workers: int = 0,
+        collate_fn: Callable[[List[Datum]], Batch] = Batch,
+    ):
         return DataLoader(
             dataset=self,
             batch_size=batch_size,
-            collate_fn=Batch,
+            collate_fn=collate_fn,
             pin_memory=pin_memory,
             num_workers=num_workers,
             prefetch_factor=2 if num_workers > 0 else None,

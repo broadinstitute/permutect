@@ -1,4 +1,5 @@
 import itertools
+import pickle
 
 import pytest
 import torch
@@ -20,6 +21,7 @@ from permutect.test.data.test_batch import make_datum
 from permutect.training.downsampler import FITTING_LEARNING_RATE
 from permutect.training.downsampler import MAX_FITTING_STEPS
 from permutect.training.downsampler import Downsampler
+from permutect.training.downsampler import DownsamplingCollate
 from permutect.utils.enums import Label
 from permutect.utils.enums import Variation
 
@@ -101,3 +103,14 @@ def test_expected_downsampled_counts_keep_the_numbers_of_data():
             weights.normal_()
     expected_slvyz = downsampler.calculate_expected_downsampled_counts(count_totals_slvcd)
     assert torch.allclose(expected_slvyz.sum(dim=(-2, -1)), count_totals_slvcd.sum(dim=(-2, -1)))
+
+
+def test_the_collate_pickles_for_spawned_dataloader_workers():
+    # torch can't pickle the Downsampler, a parametrized module, so the collate keeps its weights as plain tensors
+    torch.manual_seed(0)
+    collate = pickle.loads(pickle.dumps(DownsamplingCollate(Downsampler(num_sources=1), num_draws=2)))
+    batch = collate([make_datum(0, ref_count, alt_count) for ref_count, alt_count in [(5, 3), (0, 1), (20, 7)]])
+    assert len(batch.draws) == 2
+    for downsampled in batch.downsampled_batches():
+        assert (downsampled.get(Data.ALT_COUNT) >= 1).all()
+        assert (downsampled.get(Data.REF_COUNT) <= torch.tensor([5, 0, 20])).all()

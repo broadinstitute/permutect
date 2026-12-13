@@ -6,6 +6,7 @@ from permutect.data.batch import Batch
 from permutect.data.batch import BatchIndexedTensor
 from permutect.data.batch import BatchIndices
 from permutect.data.batch import DownsampledBatch
+from permutect.data.batch import DrawnBatch
 from permutect.data.count_binning import NUM_ALT_COUNT_BINS
 from permutect.data.count_binning import NUM_LOGIT_BINS
 from permutect.data.count_binning import NUM_REF_COUNT_BINS
@@ -198,3 +199,18 @@ def test_batch_indexed_tensor_shapes(include_logits):
     if include_logits:
         accuracy_metrics = AccuracyMetrics.create(3, device=cpu)
         assert isinstance(accuracy_metrics, AccuracyMetrics) and accuracy_metrics.shape == shape
+
+
+def test_a_downsampling_drawn_on_the_cpu_is_the_batch_drawn_directly():
+    # a DataLoader worker draws a DrawnBatch's downsamplings, which give the DownsampledBatch drawn from the same numbers
+    data = [make_datum(variant, ref, alt) for variant, (ref, alt) in enumerate(COUNTS)]
+    halves = lambda batch: (torch.full((batch.size(),), 0.5), torch.full((batch.size(),), 0.5))  # noqa: E731
+    torch.manual_seed(0)
+    drawn = DrawnBatch(data, halves, num_draws=1).copy_to(torch.device("cpu"), torch.float32)
+    (from_draw,) = drawn.downsampled_batches()
+    torch.manual_seed(0)
+    direct = DownsampledBatch(make_batch(), *halves(make_batch()))
+    for field in (Data.REF_COUNT, Data.ALT_COUNT):
+        assert torch.equal(from_draw.get(field), direct.get(field))
+    assert torch.equal(from_draw.get_reads_re(), direct.get_reads_re())
+    assert from_draw.ref_and_alt_totals == direct.ref_and_alt_totals

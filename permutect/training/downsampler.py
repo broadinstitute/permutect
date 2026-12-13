@@ -9,6 +9,7 @@ from torch.nn.utils import parametrize
 from permutect.architecture.parameterizations import LogWeights
 from permutect.data.batch import Batch
 from permutect.data.batch import BatchIndexedTensor
+from permutect.data.batch import DrawnBatch
 from permutect.data.count_binning import MAX_ALT_COUNT
 from permutect.data.count_binning import MAX_REF_COUNT
 from permutect.data.count_binning import MIN_ALT_COUNT
@@ -16,6 +17,7 @@ from permutect.data.count_binning import NUM_ALT_COUNT_BINS
 from permutect.data.count_binning import NUM_REF_COUNT_BINS
 from permutect.data.count_binning import alt_count_bin_index
 from permutect.data.count_binning import ref_count_bin_index
+from permutect.data.datum import Datum
 from permutect.misc_utils import backpropagate
 from permutect.utils.stats_utils import beta_binomial_log_lk
 
@@ -104,27 +106,6 @@ class Downsampler(Module):
             self.parametrizations.log_alt_weights_slvrah.original,
         ]
 
-    # this is used in model training, NOT for fitting the downsampler, so for security we detach the weights
-    def calculate_downsampling_fractions(self, batch: Batch) -> tuple[Tensor, Tensor]:
-        # we will flatten all the batch indices -- slvra, but not k -- to get a 2D tensor indexed by the batch's
-        # flattened indices ('f') and the downsampler's mixture index k
-        ref_weights_fk = torch.exp(self.log_ref_weights_slvrak.detach()).view(-1, len(self.beta_basis))
-        alt_weights_fk = torch.exp(self.log_alt_weights_slvrah.detach()).view(-1, len(self.beta_basis))
-
-        # use the weights for choosing from random samples
-        ref_weights_bk = ref_weights_fk[batch.batch_indices().flattened_idx]
-        alt_weights_bk = alt_weights_fk[batch.batch_indices().flattened_idx]
-
-        refk_b = torch.multinomial(ref_weights_bk, num_samples=1)  # one sample for each batch element
-        altk_b = torch.multinomial(alt_weights_bk, num_samples=1)
-
-        # The '2' indicates that each beta shape has two elements, alpha and beta
-        ref_shapes_b2 = self.beta_basis[refk_b.flatten()]
-        alt_shapes_b2 = self.beta_basis[altk_b.flatten()]
-        ref_fracs_b = Beta(ref_shapes_b2[:, 0], ref_shapes_b2[:, 1]).sample().view(-1)
-        alt_fracs_b = Beta(alt_shapes_b2[:, 0], alt_shapes_b2[:, 1]).sample().view(-1)
-        return ref_fracs_b, alt_fracs_b
-
     def _count_weights(self, log_weights_slvrak: Tensor) -> Tensor:
         # the weights of each ref and alt count (c, d) are those of their bins (r, a)
         return torch.exp(log_weights_slvrak)[:, :, :, self.ref_bins_c][:, :, :, :, self.alt_bins_d]
@@ -177,3 +158,41 @@ class Downsampler(Module):
                 previous_loss = current_loss
             backpropagate(optimizer, loss)
         return MAX_FITTING_STEPS
+
+
+class DownsamplingCollate:
+    """
+    The collate_fn of training's DataLoaders: a DrawnBatch of the data with num_draws downsamplings, drawn by a fitted
+    Downsampler's mixture weights.  It runs in the DataLoader's worker processes, on the CPU, where the numbers of kept
+    reads come without waiting for a GPU.  It keeps plain tensors, not the Downsampler, because torch refuses to pickle
+    a parametrized module, as spawned workers would need.
+    """
+
+    def __init__(self, downsampler: Downsampler, num_draws: int):
+        # the weights are flattened over the batch indices slvra ('f'), with the mixture component 'k' last
+        with torch.no_grad():
+            ref_weights_fk = torch.exp(downsampler.log_ref_weights_slvrak).view(-1, len(downsampler.beta_basis))
+            alt_weights_fk = torch.exp(downsampler.log_alt_weights_slvrah).view(-1, len(downsampler.beta_basis))
+        self.ref_weights_fk = ref_weights_fk.to(device="cpu", dtype=torch.float32)
+        self.alt_weights_fk = alt_weights_fk.to(device="cpu", dtype=torch.float32)
+        self.beta_basis = downsampler.beta_basis.to(device="cpu", dtype=torch.float32)
+        self.num_draws = num_draws
+
+    def __call__(self, data: list[Datum]) -> DrawnBatch:
+        return DrawnBatch(data, self.downsampling_fractions, self.num_draws)
+
+    def downsampling_fractions(self, batch: Batch) -> tuple[Tensor, Tensor]:
+        # use the weights for choosing from random samples
+        ref_weights_bk = self.ref_weights_fk[batch.batch_indices().flattened_idx]
+        alt_weights_bk = self.alt_weights_fk[batch.batch_indices().flattened_idx]
+
+        refk_b = torch.multinomial(ref_weights_bk, num_samples=1)  # one sample for each batch element
+        altk_b = torch.multinomial(alt_weights_bk, num_samples=1)
+
+        # The '2' indicates that each beta shape has two elements, alpha and beta
+        ref_shapes_b2 = self.beta_basis[refk_b.flatten()]
+        alt_shapes_b2 = self.beta_basis[altk_b.flatten()]
+        # the basis's shapes are valid: checking them waits for a GPU, and costs time on the CPU
+        ref_fracs_b = Beta(ref_shapes_b2[:, 0], ref_shapes_b2[:, 1], validate_args=False).sample().view(-1)
+        alt_fracs_b = Beta(alt_shapes_b2[:, 0], alt_shapes_b2[:, 1], validate_args=False).sample().view(-1)
+        return ref_fracs_b, alt_fracs_b
