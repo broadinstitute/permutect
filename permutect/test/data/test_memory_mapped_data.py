@@ -27,6 +27,7 @@ from permutect.data.count_binning import MIN_ALT_COUNT
 from permutect.data.count_binning import alt_count_bin_index
 from permutect.data.count_binning import ref_count_bin_index
 from permutect.data.datum import COMPRESSED_READS_ARRAY_DTYPE
+from permutect.data.datum import DATA_LAYOUT_VERSION
 from permutect.data.datum import NUMBER_OF_BYTES_IN_PACKED_READ
 from permutect.data.datum import Data
 from permutect.data.datum import Datum
@@ -368,19 +369,20 @@ def test_data_saved_in_an_older_layout_fail_to_load(tmp_path):
     MemoryMappedData.from_generator(data, estimated_num_data=3, estimated_num_reads=6).save_to_tarfile(path)
     assert_same_data(MemoryMappedData.load_from_tarfile(path), data)
 
-    # the same data with the metadata of data saved before the layout was recorded, which had five entries
+    # the same data with the metadata of data saved in the previous layout
     old_path = tmp_path / "old.tar"
     with tarfile.open(path) as tar, tarfile.open(old_path, "w") as old_tar:
         for member in tar.getmembers():
             contents = tar.extractfile(member).read()
             if member.name.endswith(SUFFIX_FOR_METADATA):
                 metadata = torch.load(io.BytesIO(contents), weights_only=False)
+                metadata[5] = DATA_LAYOUT_VERSION - 1
                 old_metadata = io.BytesIO()
-                torch.save(metadata[:5], old_metadata)
+                torch.save(metadata, old_metadata)
                 contents = old_metadata.getvalue()
             member.size = len(contents)
             old_tar.addfile(member, io.BytesIO(contents))
-    with pytest.raises(ValueError, match="layout version 1"):
+    with pytest.raises(ValueError, match=f"layout version {DATA_LAYOUT_VERSION - 1}, not {DATA_LAYOUT_VERSION}"):
         MemoryMappedData.load_from_tarfile(old_path)
 
 

@@ -400,16 +400,6 @@ def test_save_and_load_without_slip_rates(tmp_path):
     assert torch.all(torch.isnan(model.cell_means_ul))
 
 
-def test_a_model_saved_without_repeat_settings_has_the_defaults(tmp_path):
-    # as models saved before they recorded them, eg integration-tests/seqc2-wes-chr20.slippage-model.pt
-    path = tmp_path / "slippage-model.pt"
-    learned_model(repeat_settings=RepeatSettings(min_length=10)).save(path)
-    state = torch.load(path, weights_only=True)
-    del state["repeat_settings"]
-    torch.save(state, path)
-    assert SlippageModel.load(path).repeat_settings == RepeatSettings()
-
-
 def test_bulk_length_bins_are_those_of_the_model():
     # the homopolymers of HOMOPOLYMER_10_TO_12 are those of 10 to 12 bases
     assert length_bins(torch.tensor([9, 10, 12, 13])).tolist() == [0, 1, 1, 2]

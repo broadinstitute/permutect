@@ -19,7 +19,6 @@ from permutect.slippage.slip_rates import SLIPS
 from permutect.slippage.slip_rates import SlippageData
 from permutect.slippage.slip_rates import fit_slip_rates
 from permutect.slippage.slip_rates import slip_probabilities
-from permutect.slippage.slippage_counts import RepeatSettings
 from permutect.slippage.slippage_counts import SlippageCounts
 from permutect.slippage.slippage_counts import read_slippage_counts
 from permutect.slippage.slippage_model import SlippageModel
@@ -34,7 +33,7 @@ DEFAULT_MIN_DEPTH = 15
 def parse_arguments(argv=None):
     parser = argparse.ArgumentParser(
         description="Learn a model of polymerase slippage, the PCR and sequencing errors that add or remove repeat units "
-        "of short tandem repeats (STRs), from the STR slippage counts of GATK CollectSTRSlippageCounts.  Slippage "
+        "of short tandem repeats (STRs), from the STR slippage counts of collect_str_slippage_counts.  Slippage "
         "depends on the sequencing technology rather than the sample, so the counts can come from one sample, eg a "
         "normal, sequenced like the tumors to which the model will be applied.  The output is a SlippageModel, for "
         "filter_variants' --slippage_model, with the maximum-likelihood rates of slips by one and two repeat units, by "
@@ -45,9 +44,7 @@ def parse_arguments(argv=None):
     parser.add_argument(
         "--" + constants.INPUT_NAME,
         required=True,
-        help="STR slippage counts table of one sample from collect_str_slippage_counts or GATK "
-        "CollectSTRSlippageCounts, whose table doesn't name its reference, so that easy STR regions can't be checked "
-        "against it, and doesn't record which STRs it counts, which are taken to be those of its default arguments",
+        help="STR slippage counts table of one sample from collect_str_slippage_counts",
     )
     parser.add_argument("--" + constants.OUTPUT_NAME, required=True, help="path to the output SlippageModel")
     parser.add_argument(
@@ -112,7 +109,11 @@ def learn_slippage_model(
         f"Slippage counts of sample {counts.sample}: {counts.num_strs()} STRs spanned by at least {min_depth} fragments, "
         f"{int(counts.depths_s().sum())} fragments in all"
     )
-    repeat_settings = table_repeat_settings(counts)
+    settings = counts.repeat_settings
+    print(
+        f"The STRs of the table have at least {settings.min_length} bases in at least {settings.min_units} whole copies "
+        f"of a repeat unit of at most {settings.max_unit_length} bases"
+    )
     # before the fit, which takes minutes, since easy_strs checks the regions' reference
     easy_s = None if easy_str_regions is None else easy_strs(easy_str_regions, counts)
     if easy_s is not None:
@@ -139,43 +140,18 @@ def learn_slippage_model(
         slip_concentration=fit.concentration,
         bulk_slip_rates=bulk_slip_rates,
         easy_str_regions=easy_str_regions,
-        repeat_settings=repeat_settings,
+        repeat_settings=settings,
     ).save(output_path)
-
-
-def table_repeat_settings(counts: SlippageCounts) -> RepeatSettings:
-    """the settings of which STRs the counts' table counts, or CollectSTRSlippageCounts' defaults if it doesn't say"""
-    settings = counts.repeat_settings
-    if settings is None:
-        settings = RepeatSettings()
-        print(
-            "WARNING: the slippage counts table doesn't record which STRs it counts, as tables of GATK "
-            "CollectSTRSlippageCounts and older ones of collect_str_slippage_counts don't, so they're taken to be those "
-            "of its default arguments.  If the table was collected with others, the model's learned likelihoods are of "
-            "the wrong STRs."
-        )
-    print(
-        f"The STRs of the table have at least {settings.min_length} bases in at least {settings.min_units} whole copies "
-        f"of a repeat unit of at most {settings.max_unit_length} bases"
-    )
-    return settings
 
 
 def easy_strs(easy_str_regions: EasyStrRegions, counts: SlippageCounts) -> Tensor:
     """
     whether each STR of counts lies inside the easy STR regions, after checking that the reference that the counts'
-    table names, if any, is the regions'
+    table names is the regions'
     """
-    if counts.reference_contigs:
-        easy_str_regions.check_reference(
-            counts.reference_contigs, counts.reference_contig_lengths, "the slippage counts table"
-        )
-    else:
-        print(
-            "WARNING: the slippage counts table doesn't name the contigs of its reference, as tables of GATK "
-            "CollectSTRSlippageCounts and of collect_str_slippage_counts before December 2026 don't, so the easy STR "
-            "regions can't be checked against it.  If they're of another reference, the STRs' tiers are wrong."
-        )
+    easy_str_regions.check_reference(
+        counts.reference_contigs, counts.reference_contig_lengths, "the slippage counts table"
+    )
     contigs_s = torch.tensor(easy_str_regions.contig_indices(counts.contigs), dtype=torch.int64)
     starts_s = counts.starts_s - 1  # 0-based
     return easy_str_regions.contains_b(contigs_s, starts_s, starts_s + counts.repeat_lengths_s)

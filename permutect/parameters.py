@@ -41,11 +41,9 @@ class ModelParameters:
     num_artifact_clusters: int
     ref_seq_layer_strings: List[str]
     dropout_p: float
-    batch_normalize: bool = False
-    # the gradient reversal strength of the adversarial alt count prediction.  Models saved before this field existed
-    # unpickle without it and get this class default, the strength they were trained with; new models get the command
-    # line default.
-    alt_count_adversarial_strength: float = 0.01
+    batch_normalize: bool
+    # the gradient reversal strength of the adversarial alt count prediction
+    alt_count_adversarial_strength: float
 
 
 def parse_model_params(args) -> ModelParameters:

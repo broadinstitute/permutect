@@ -20,6 +20,7 @@ from permutect.slippage.slip_rates import reference_slip_rates_and_totals
 from permutect.slippage.slip_rates import slip_probabilities
 from permutect.slippage.slippage_counts import COUNT_COLUMNS
 from permutect.slippage.slippage_counts import NO_CHANGE_BIN
+from permutect.slippage.slippage_counts import RepeatSettings
 from permutect.slippage.slippage_counts import SlippageCounts
 
 EPSILON = OTHER_ERROR_RATE
@@ -50,6 +51,9 @@ def counts_of_one_str(counts_k, alt_change: int, allele_frequency: float, unit_l
         counts_sk=torch.tensor([counts_k]),
         alt_changes_sa=torch.tensor([[alt_change, 0]]),
         alt_allele_frequencies_sa=torch.tensor([[allele_frequency, math.nan]], dtype=torch.float64),
+        reference_contigs=["1"],
+        reference_contig_lengths=[1000000],
+        repeat_settings=RepeatSettings(),
     )
 
 
@@ -224,6 +228,9 @@ def test_fit_recovers_the_slip_rates_and_concentration_of_simulated_strs():
         counts_sk=counts_sk,
         alt_changes_sa=torch.stack((alt_changes_s, torch.zeros_like(alt_changes_s)), dim=-1),
         alt_allele_frequencies_sa=torch.tensor([[q, math.nan]], dtype=torch.float64).expand(num_strs, 2),
+        reference_contigs=["1"],
+        reference_contig_lengths=[1000000],
+        repeat_settings=RepeatSettings(),
     )
 
     fit = fit_slip_rates(SlippageData.of(counts, torch.full((num_strs,), 0.5)), max_iterations=300)

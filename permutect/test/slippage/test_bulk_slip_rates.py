@@ -13,6 +13,7 @@ from permutect.slippage.bulk_slip_rates import bulk_strs
 from permutect.slippage.bulk_slip_rates import fit_beta_binomial
 from permutect.slippage.bulk_slip_rates import length_bins
 from permutect.slippage.slippage_counts import COUNT_COLUMNS
+from permutect.slippage.slippage_counts import RepeatSettings
 from permutect.slippage.slippage_counts import SlippageCounts
 
 
@@ -29,6 +30,9 @@ def counts_of(rows) -> SlippageCounts:
         counts_sk=torch.tensor(counts),
         alt_changes_sa=torch.tensor([[change, 0] for change in alt_changes]),
         alt_allele_frequencies_sa=torch.tensor([[frequency, math.nan] for frequency in alt_frequencies]),
+        reference_contigs=["20"],
+        reference_contig_lengths=[64444167],
+        repeat_settings=RepeatSettings(),
     )
 
 

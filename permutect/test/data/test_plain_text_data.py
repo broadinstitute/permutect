@@ -295,11 +295,11 @@ def test_compressed_datasets_are_read_as_plain_text(tmp_path, monkeypatch):
 
 
 def test_datasets_without_haplotypes_are_rejected(tmp_path):
-    # datasets that propose_variants wrote before it wrote the haplotypes and STR info lines
+    # a record without the haplotypes and STR info lines
     record = next(records_of(SMALL_PLAIN_TEXT_DATA))
     old_format = tmp_path / "old.dataset"
     old_format.write_text("".join(record[:3] + record[5:]))
-    with pytest.raises(ValueError, match="must be made again"):
+    with pytest.raises(ValueError, match="lacks the ref and alt haplotypes"):
         summary_of(old_format)
 
 

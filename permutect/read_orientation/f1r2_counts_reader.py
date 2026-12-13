@@ -238,10 +238,7 @@ def alt_table_context(name: str) -> str:
     """the reference context of an alt table <sample>.<context>.alt_table, given its file name"""
     context = name.removesuffix(ALT_TABLE_EXTENSION).rsplit(".", 1)[-1]
     if context not in CONTEXTS:
-        raise ValueError(
-            f"{name} is not named <sample>.<reference context>{ALT_TABLE_EXTENSION}.  Older versions of GATK made one "
-            "alt table per sample; please regenerate the F1R2 counts with a current Mutect2 or CollectF1R2Counts."
-        )
+        raise ValueError(f"{name} is not named <sample>.<reference context>{ALT_TABLE_EXTENSION}")
     return context
 
 

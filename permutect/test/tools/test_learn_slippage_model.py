@@ -88,20 +88,17 @@ def table_of(strs, contig_lengths: str = "20:64444167", repeat_settings: RepeatS
     """
     a slippage counts table of NA12878 whose STRs on contig 20, each a start, repeat unit, number of units and number of
     fragments with one unit fewer, have 100 fragments each, the others unchanged, whose reference has the given contig
-    lengths, if any, and that records the given repeat settings, if any
+    lengths, and that records the given repeat settings
     """
     rows = [
         f"20\t{start}\t{start + len(unit) * units - 1}\t{unit}\t{units}\t0\t0\t0\t{slips}\t{100 - slips}\t0\t0\t0\t0\t0\t"
         "0\tNaN\t0\tNaN\n"
         for start, unit, units, slips in strs
     ]
-    metadata = "#<METADATA>SAMPLE=NA12878\n"
-    if contig_lengths is not None:
-        metadata += f"#<METADATA>CONTIG_LENGTHS={contig_lengths}\n"
-    if repeat_settings is not None:
-        metadata += f"#<METADATA>MIN_REPEAT_LENGTH={repeat_settings.min_length}\n"
-        metadata += f"#<METADATA>MIN_REPEAT_UNITS={repeat_settings.min_units}\n"
-        metadata += f"#<METADATA>MAX_REPEAT_UNIT_LENGTH={repeat_settings.max_unit_length}\n"
+    metadata = f"#<METADATA>SAMPLE=NA12878\n#<METADATA>CONTIG_LENGTHS={contig_lengths}\n"
+    metadata += f"#<METADATA>MIN_REPEAT_LENGTH={repeat_settings.min_length}\n"
+    metadata += f"#<METADATA>MIN_REPEAT_UNITS={repeat_settings.min_units}\n"
+    metadata += f"#<METADATA>MAX_REPEAT_UNIT_LENGTH={repeat_settings.max_unit_length}\n"
     return metadata + HEADER + "".join(rows)
 
 
@@ -151,30 +148,10 @@ def test_easy_str_regions_of_another_reference_are_an_error(tmp_path, regions, c
         learn(tmp_path, table=table_of(TIERED_STRS, contig_lengths), easy_str_regions=regions)
 
 
-def test_a_table_that_doesnt_name_its_reference_gives_a_warning(tmp_path, capsys):
-    # as tables of GATK CollectSTRSlippageCounts don't
-    warning = "WARNING: the slippage counts table doesn't name the contigs of its reference"
-    learn_from(tmp_path, TIERED_STRS, EASY_REGIONS)
-    assert warning not in capsys.readouterr().out
-    model = learn(tmp_path, table=table_of(TIERED_STRS, contig_lengths=None), easy_str_regions=EASY_REGIONS)
-    assert warning in capsys.readouterr().out
-    assert model.easy_str_regions is not None
-
-
 def test_the_model_records_the_repeat_settings_of_the_table(tmp_path):
     settings = RepeatSettings(min_length=10, min_units=3, max_unit_length=4)
     model = learn(tmp_path, table=table_of(TIERED_STRS, repeat_settings=settings))
     assert model.repeat_settings == settings
-
-
-def test_a_table_that_doesnt_record_its_repeat_settings_gives_a_warning_and_the_defaults(tmp_path, capsys):
-    # as tables of GATK CollectSTRSlippageCounts don't
-    warning = "WARNING: the slippage counts table doesn't record which STRs it counts"
-    learn_from(tmp_path, TIERED_STRS)
-    assert warning not in capsys.readouterr().out
-    model = learn(tmp_path, table=table_of(TIERED_STRS, repeat_settings=None))
-    assert warning in capsys.readouterr().out
-    assert model.repeat_settings == RepeatSettings()
 
 
 def test_arguments():

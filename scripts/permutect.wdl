@@ -140,8 +140,7 @@ workflow Permutect {
         # matched-normal outputs.
         String? tumor_only_cached_proposals
         # likewise for make_training_dataset: the plain_text_dataset output of an earlier run, which is preprocessed
-        # instead of running propose_variants.  Datasets that propose_variants made before it wrote each record's
-        # haplotypes must be made again.
+        # instead of running propose_variants.
         String? cached_plain_text_dataset
 
         String? segment_pileups_extra_args

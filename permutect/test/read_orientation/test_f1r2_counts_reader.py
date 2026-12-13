@@ -203,11 +203,11 @@ def test_histogram_table_without_depth_columns_is_rejected(tmp_path):
         read_f1r2_counts([tmp_path / "counts.tar.gz"])
 
 
-def test_alt_table_of_an_older_gatk_is_rejected(tmp_path):
+def test_alt_table_without_a_reference_context_in_its_name_is_rejected(tmp_path):
     files = f1r2_files("S", [1, 2], [], [], {})
     files["S.alt_table"] = alt_table_text("S", [(10, 5, 5, 4, "T")])
     write_tar_gz(tmp_path / "counts.tar.gz", files)
-    with pytest.raises(ValueError, match="Older versions of GATK"):
+    with pytest.raises(ValueError, match="is not named <sample>.<reference context>"):
         read_f1r2_counts([tmp_path / "counts.tar.gz"])
 
 
