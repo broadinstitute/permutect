@@ -285,8 +285,6 @@ class SlippageModel(nn.Module):
             state["bulk_means"], state["bulk_concentrations"], state["cell_means"], state["cell_concentrations"]
         )
         regions = state["easy_str_regions"]
-        # models saved before they recorded their repeat settings all learned from tables of the defaults
-        repeat_settings = RepeatSettings(**state.get("repeat_settings", {}))
         return cls(
             tuple(state["allele_fraction_pseudocounts"]),
             state["min_str_length"],
@@ -294,6 +292,6 @@ class SlippageModel(nn.Module):
             state["slip_concentration"],
             bulk_slip_rates,
             None if regions is None else EasyStrRegions.from_state(regions),
-            repeat_settings,
+            RepeatSettings(**state["repeat_settings"]),
             decouple_tumor_and_normal_slippage,
         )

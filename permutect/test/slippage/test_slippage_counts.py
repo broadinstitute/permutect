@@ -13,10 +13,19 @@ HEADER = (
     "plus_4_or_more\tnot_whole_units\ttop_alt_change\ttop_alt_af\tsecond_alt_change\tsecond_alt_af\n"
 )
 
+# the metadata that collect_str_slippage_counts writes after the sample: the contigs of its reference and their lengths,
+# and its settings of which STRs it counts, its defaults
+CONTIG_LENGTHS_METADATA = "#<METADATA>CONTIG_LENGTHS=20:64444167\n"
+REPEAT_SETTINGS_METADATA = (
+    "#<METADATA>MIN_REPEAT_LENGTH=7\n#<METADATA>MIN_REPEAT_UNITS=2\n#<METADATA>MAX_REPEAT_UNIT_LENGTH=5\n"
+)
+
 # rows of GATK CollectSTRSlippageCounts on NA12878 with gnomAD: a T x 11 with alleles of 1 and 3 more Ts, and a GATA x 4
 # with 2 more GATAs, an allele gnomAD lacks, and no second allele
 TABLE = (
     "#<METADATA>SAMPLE=NA12878\n"
+    + CONTIG_LENGTHS_METADATA
+    + REPEAT_SETTINGS_METADATA
     + HEADER
     + "20\t10002459\t10002469\tT\t11\t0\t0\t0\t0\t26\t4\t1\t4\t0\t0\t1\t0.013\t3\t0.229\n"
     + "20\t10037126\t10037141\tGATA\t4\t0\t0\t0\t0\t37\t0\t6\t0\t0\t12\t2\tNaN\t0\tNaN\n"
@@ -55,28 +64,34 @@ def test_read_slippage_counts(tmp_path):
     assert counts.alt_changes_sa.tolist() == [[1, 3], [2, 0]]
     assert counts.alt_allele_frequencies_sa[0].tolist() == [0.013, 0.229]
     assert all(math.isnan(af) for af in counts.alt_allele_frequencies_sa[1].tolist())
+    assert counts.reference_contigs == ["20"] and counts.reference_contig_lengths == [64444167]
+    assert counts.repeat_settings == RepeatSettings()
 
 
-def test_the_reference_contigs_are_read_if_the_table_names_them(tmp_path):
+def test_reference_contig_names_can_have_colons(tmp_path):
     path = tmp_path / "slippage-counts.table"
-    path.write_text(TABLE)
-    assert read_slippage_counts(path).reference_contigs == []
-    # collect_str_slippage_counts names them, unlike GATK, and a contig's name can have colons
     contig_lengths = "#<METADATA>CONTIG_LENGTHS=20:64444167,HLA-A*01:01:01:01:3503\n"
-    path.write_text(TABLE.replace("NA12878\n", "NA12878\n" + contig_lengths))
+    path.write_text(TABLE.replace(CONTIG_LENGTHS_METADATA, contig_lengths))
     counts = read_slippage_counts(path)
     assert counts.reference_contigs == ["20", "HLA-A*01:01:01:01"]
     assert counts.reference_contig_lengths == [64444167, 3503]
 
 
-def test_the_repeat_settings_are_read_if_the_table_records_them(tmp_path):
+def test_the_repeat_settings_are_read(tmp_path):
     path = tmp_path / "slippage-counts.table"
-    path.write_text(TABLE)
-    assert read_slippage_counts(path).repeat_settings is None
-    # collect_str_slippage_counts records them, unlike GATK
     settings = "#<METADATA>MIN_REPEAT_LENGTH=10\n#<METADATA>MIN_REPEAT_UNITS=3\n#<METADATA>MAX_REPEAT_UNIT_LENGTH=4\n"
-    path.write_text(TABLE.replace("NA12878\n", "NA12878\n" + settings))
+    path.write_text(TABLE.replace(REPEAT_SETTINGS_METADATA, settings))
     assert read_slippage_counts(path).repeat_settings == RepeatSettings(min_length=10, min_units=3, max_unit_length=4)
+
+
+@pytest.mark.parametrize("key", ["CONTIG_LENGTHS", "MIN_REPEAT_LENGTH", "MIN_REPEAT_UNITS", "MAX_REPEAT_UNIT_LENGTH"])
+def test_table_without_the_metadata_of_collect_str_slippage_counts_is_an_error(tmp_path, key):
+    # eg a table of GATK CollectSTRSlippageCounts
+    path = tmp_path / "slippage-counts.table"
+    lines = TABLE.splitlines(keepends=True)
+    path.write_text("".join(line for line in lines if not line.startswith(f"#<METADATA>{key}=")))
+    with pytest.raises(ValueError, match=f"lacks its {key} metadata"):
+        read_slippage_counts(path)
 
 
 def test_strs_where_the_reference_has_neither_the_most_nor_second_most_fragments_are_dropped(tmp_path):

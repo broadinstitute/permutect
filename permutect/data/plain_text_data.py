@@ -303,7 +303,7 @@ def record_layouts(data: bytes, final: bool, name: str, offset: int = 0) -> tupl
     if outcome == MALFORMED_HAPLOTYPES:
         raise ValueError(
             f"In {name}, the record at byte {offset + error_start} of the text lacks the ref and alt haplotypes after "
-            "its reference context.  Datasets that propose_variants made before it wrote them must be made again."
+            "its reference context."
         )
     if outcome == MALFORMED_COUNTS:
         raise ValueError(f"In {name}, the record at byte {offset + error_start} lacks its four read counts")

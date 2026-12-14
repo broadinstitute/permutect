@@ -18,7 +18,8 @@ ALLELE_CONTEXTS = os.path.join(integration_test_dir, "allele-contexts.tsv")
 HG38_CONTIGS_TABLE = os.path.join(integration_test_dir, "hg38-contigs.table")
 HG38_CHR20_REFERENCE = os.path.join(integration_test_dir, "Homo_sapiens_assembly38_chr20.fasta")
 
-# The Permutect v0.13.1 release's artifact model, permutect-v0.12.2-artifact-model.pt
+# The Permutect v0.13.1 release's artifact model, permutect-v0.12.2-artifact-model.pt, saved again with the strength of
+# its adversarial alt count prediction, 0.01, which it was trained with
 RELEASE_ARTIFACT_MODEL = os.path.join(integration_test_dir, "permutect-v0.12.2-artifact-model.pt")
 
 # chr20 of the Mutect2 outputs of SEQC2's WES_IL_T_1 and WES_IL_N_1 in the Permutect v0.13.1 release's evaluation: the
@@ -30,7 +31,8 @@ SEQC2_WES_NORMAL_PILEUPS = os.path.join(integration_test_dir, "seqc2-wes-chr20-n
 MUTECT2_SEQC2_WES_VCF = os.path.join(integration_test_dir, "mutect2_seqc2_wes_chr20.vcf")
 MUTECT2_SEQC2_WES_VCF_INDEX = MUTECT2_SEQC2_WES_VCF + ".idx"
 MUTECT2_SEQC2_WES_STATS = MUTECT2_SEQC2_WES_VCF + ".stats"
-# The release's slippage model for SEQC2's HiSeq 4000 WES, whose easy STR regions are cut to chr20
+# The release's slippage model for SEQC2's HiSeq 4000 WES, whose easy STR regions are cut to chr20, saved again with the
+# repeat settings of the counts table it learned from, the defaults
 SEQC2_WES_SLIPPAGE_MODEL = os.path.join(integration_test_dir, "seqc2-wes-chr20.slippage-model.pt")
 
 # GATK's CalculateContamination test data: GetPileupSummaries tables of NA12891 reads spiked into NA12892 and of small

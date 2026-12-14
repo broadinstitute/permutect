@@ -1,16 +1,15 @@
 """
-Reading the STR slippage counts of GATK CollectSTRSlippageCounts, the training data of the slippage model: a GATK table
+Reading the STR slippage counts of collect_str_slippage_counts, the training data of the slippage model: a GATK table
 (see permutect.utils.gatk_table) with a row for each short tandem repeat (STR) of the reference that at least one fragment
 spans, giving its location, repeat unit and number of whole units, the number of fragments that change its length by each
-number of units, and the population allele frequencies of the two most common non-zero changes.
-collect_str_slippage_counts also names the contigs of its reference and their lengths, in a line of metadata that GATK
-doesn't write, eg #<METADATA>CONTIG_LENGTHS=chr1:248956422,chr2:242193529, and records its settings of which STRs it
-counts, in lines such as #<METADATA>MIN_REPEAT_LENGTH=7.
+number of units, and the population allele frequencies of the two most common non-zero changes.  Its metadata names the
+contigs of its reference and their lengths, eg #<METADATA>CONTIG_LENGTHS=chr1:248956422,chr2:242193529, and records its
+settings of which STRs it counts, in lines such as #<METADATA>MIN_REPEAT_LENGTH=7.  The table of GATK
+CollectSTRSlippageCounts, which lacks those lines, is an error.
 """
 
 import math
 from dataclasses import dataclass
-from dataclasses import field
 
 import torch
 from torch import Tensor
@@ -71,13 +70,6 @@ class RepeatSettings:
 REPEAT_SETTINGS_KEYS = ("MIN_REPEAT_LENGTH", "MIN_REPEAT_UNITS", "MAX_REPEAT_UNIT_LENGTH")
 
 
-def recorded_repeat_settings(metadata: dict[str, str]) -> RepeatSettings | None:
-    """the repeat settings that a table's metadata records, or none if it doesn't record them all"""
-    if not all(key in metadata for key in REPEAT_SETTINGS_KEYS):
-        return None
-    return RepeatSettings(*(int(metadata[key]) for key in REPEAT_SETTINGS_KEYS))
-
-
 @dataclass
 class SlippageCounts:
     """
@@ -93,11 +85,11 @@ class SlippageCounts:
     counts_sk: Tensor
     alt_changes_sa: Tensor
     alt_allele_frequencies_sa: Tensor
-    # the contigs of the counts' reference and their lengths, or none if the table doesn't name them
-    reference_contigs: list[str] = field(default_factory=list)
-    reference_contig_lengths: list[int] = field(default_factory=list)
-    # the settings of which STRs the table counts, or none if it doesn't record them
-    repeat_settings: RepeatSettings | None = None
+    # the contigs of the counts' reference and their lengths
+    reference_contigs: list[str]
+    reference_contig_lengths: list[int]
+    # the settings of which STRs the table counts
+    repeat_settings: RepeatSettings
 
     def num_strs(self) -> int:
         return len(self.contigs)
@@ -117,6 +109,11 @@ def read_slippage_counts(path, min_depth: int = 0) -> SlippageCounts:
         table = read_gatk_table(file, usecols=columns, dtype={"contig": str, "unit": str})
     if table.sample is None:
         raise ValueError(f"The slippage counts table {path} doesn't name its sample")
+    if missing := [key for key in (CONTIG_LENGTHS_KEY, *REPEAT_SETTINGS_KEYS) if key not in table.metadata]:
+        raise ValueError(
+            f"The slippage counts table {path} lacks its {', '.join(missing)} metadata.  Count the slippage again with "
+            "collect_str_slippage_counts."
+        )
     # drop the STRs where two count bins, including not_whole_units, have more fragments than the reference; a tie keeps
     # the STR.  This also drops hom alts with more fragments of another length, eg their own slippage away from the
     # reference, than of the reference's.
@@ -125,7 +122,7 @@ def read_slippage_counts(path, min_depth: int = 0) -> SlippageCounts:
     rows = table.rows[reference_in_top_two & (counts.sum(axis=1) >= min_depth)]
     unit_lengths_s = torch.tensor(rows["unit"].str.len().to_numpy())
     # a contig's name can have colons, but not its length
-    contig_lengths = [entry.rpartition(":") for entry in table.metadata.get(CONTIG_LENGTHS_KEY, "").split(",") if entry]
+    contig_lengths = [entry.rpartition(":") for entry in table.metadata[CONTIG_LENGTHS_KEY].split(",")]
     units_s = torch.tensor(rows["units"].to_numpy())
     return SlippageCounts(
         sample=table.sample,
@@ -139,5 +136,5 @@ def read_slippage_counts(path, min_depth: int = 0) -> SlippageCounts:
         alt_allele_frequencies_sa=torch.tensor(rows[list(ALT_ALLELE_FREQUENCY_COLUMNS)].astype(float).to_numpy()),
         reference_contigs=[name for name, _, _ in contig_lengths],
         reference_contig_lengths=[int(length) for _, _, length in contig_lengths],
-        repeat_settings=recorded_repeat_settings(table.metadata),
+        repeat_settings=RepeatSettings(*(int(table.metadata[key]) for key in REPEAT_SETTINGS_KEYS)),
     )

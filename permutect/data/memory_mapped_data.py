@@ -551,16 +551,13 @@ class MemoryMappedData:
             loaded_metadata = torch.load(files[SUFFIX_FOR_METADATA], weights_only=False)
             open_array = lambda suffix: np.lib.format.open_memmap(files[suffix], mode="r")
 
-        num_data, int_array_dim, float_array_dim, num_reads, reads_dim = loaded_metadata[:5]
-        # data saved before the layout was recorded have the first layout
-        layout_version = int(loaded_metadata[5]) if len(loaded_metadata) > 5 else 1
+        num_data, int_array_dim, float_array_dim, num_reads, reads_dim, layout_version = loaded_metadata
         if layout_version != DATA_LAYOUT_VERSION:
             raise ValueError(
                 f"{data_tarfile} has data in layout version {layout_version}, not {DATA_LAYOUT_VERSION}, and would be "
                 "misread.  Regenerate it from the plain text data with preprocess_dataset."
             )
         assert (SUFFIX_FOR_READS_MMAP in files) == (num_reads != 0)
-        # files saved before only the data were saved may have unused capacity after the data, which __init__ leaves out
         int_mmap = open_array(SUFFIX_FOR_INT_MMAP)
         float_mmap = open_array(SUFFIX_FOR_FLOAT_MMAP)
         reads_mmap = None if num_reads == 0 else open_array(SUFFIX_FOR_READS_MMAP)
