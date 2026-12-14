@@ -102,8 +102,8 @@ RUN python -c "import torch; print(torch.__version__, torch.version.cuda, torch.
 #     git ls-tree <commit> rust/propose_variants/{Cargo.lock,Cargo.toml,build.rs,src} | git hash-object --stdin
 # The Mutect2 port's workflow (.github/workflows/propose_variants.yml) fails unless that is the source it tests, so a
 # change to the crate must come with binaries built from it.
-ARG RUST_BUILD=55c6a13
-# rust/propose_variants source of RUST_BUILD: 5e912c12ad7fac26e517731abd16ca176dcd341d
+ARG RUST_BUILD=92c3b4b
+# rust/propose_variants source of RUST_BUILD: df152cc639634d571e1c0f8b887dccccac7c27d7
 ADD --chmod=755 https://storage.googleapis.com/permutect/propose-variants-builds/propose_variants-${RUST_BUILD} /usr/local/bin/propose_variants
 ADD --chmod=755 https://storage.googleapis.com/permutect/propose-variants-builds/concordance-${RUST_BUILD} /usr/local/bin/concordance
 ADD --chmod=755 https://storage.googleapis.com/permutect/propose-variants-builds/collect_str_slippage_counts-${RUST_BUILD} /usr/local/bin/collect_str_slippage_counts
