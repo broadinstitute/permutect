@@ -1,4 +1,5 @@
 import dataclasses
+import re
 
 import numpy as np
 import pytest
@@ -151,6 +152,19 @@ def test_refit_emissions(contamination):
         assert getattr(refit, name).item() == pytest.approx(getattr(again, name).item(), rel=0.02)
     for parameter, before in zip(cold.emission_model.parameters(), cold_parameters):
         assert torch.equal(parameter, before)
+
+
+def test_em_stops_only_after_a_plain_step(capsys):
+    # after an over-relaxed step, a flat or falling log likelihood can be an overshoot, short of the optimum
+    sample = simulate_sample(
+        np.random.default_rng(0), purity=0.7, cell_fractions=[1.0, 0.5], contaminations=[CONTAMINATION]
+    )
+    segment_simulated_sample(sample, contamination=0.0)
+    stages = capsys.readouterr().out.split("adding the IBD state")
+    assert len(stages) == 2
+    for stage in stages:
+        step_sizes = [float(size) for size in re.findall(r"EM iteration \d+: .*, step size ([\d.]+)", stage)]
+        assert max(step_sizes) > 1 and step_sizes[-1] == 1 and len(step_sizes) < 30
 
 
 def test_normal_has_one_segment_per_contig():

@@ -23,7 +23,9 @@ iterations to 21, with the same segments.
 Near convergence the over-relaxed steps can make the log likelihood oscillate, by far more than the change per
 iteration that counts as convergence, while pruning continues a state or two at a time.  So EM also stops once the best
 log likelihood so far has stopped rising.  Replayed on the log of a whole genome's segmentation, this would have stopped
-EM after about half as many iterations, within 1e-4 per site of its final log likelihood.
+EM after about half as many iterations, within 1e-4 per site of its final log likelihood.  Either way, EM stops only
+after a plain step: after an over-relaxed one, a flat or falling log likelihood can be an overshoot, short of the
+optimum, so the next step is a plain one, and EM stops after it if it still should.
 """
 
 import copy
@@ -335,11 +337,13 @@ def _expectation_maximization(
         )
         if iteration > NUM_ITERATIONS_BEFORE_PRUNING:
             best_log_likelihoods.append(max(best_log_likelihoods[-1:] + [posteriors.log_likelihood]))
-        if converged or plateaued(best_log_likelihoods, num_sites) or iteration == last_iteration:
+        # step_size is that of the M-step that gave this iteration's parameters, and EM stops only after a plain one
+        stopping = converged or plateaued(best_log_likelihoods, num_sites)
+        if (stopping and step_size == 1.0) or iteration == last_iteration:
             return step, iteration - first_iteration + 1
         if iteration > NUM_ITERATIONS_BEFORE_PRUNING:
             improved = posteriors.log_likelihood >= previous_log_likelihood
-            step_size = min(STEP_SIZE_GROWTH * step_size, MAX_STEP_SIZE) if improved else 1.0
+            step_size = min(STEP_SIZE_GROWTH * step_size, MAX_STEP_SIZE) if improved and not stopping else 1.0
         previous_log_likelihood, previous_num_states = posteriors.log_likelihood, len(active_k)
 
         # M-step
