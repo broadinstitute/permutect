@@ -191,13 +191,46 @@ impl ReadsInputs {
     }
 }
 
-/// An indexed BAM or CRAM, whose CRAM records are decoded with the reference
+/// An indexed BAM or CRAM, whose CRAM records are decoded with the reference, and which, if it's a remote CRAM, has made
+/// its first seek ([`seek_remote_cram_now`])
 fn open_input(path: &Path, index: Option<&Path>, reference: &Path) -> Result<bam::IndexedReader> {
     let mut reader = open_indexed_reads(path, index)?;
     if path.extension().is_some_and(|extension| extension == "cram") {
         reader.set_reference(reference)?;
     }
+    if is_url(path) {
+        seek_remote_cram_now(&mut reader)?;
+    }
     Ok(reader)
+}
+
+/// Make the first seek of htslib's reader of a remote CRAM, and fail if it fails, so that the file is reopened.
+/// htslib's reader of a URL seeks with a new request, which it makes at once for its first seek but puts off to the
+/// next read for later ones, where a failed request is a failed read.  A failed first seek, though, fails only the seek
+/// and leaves the reader unable to seek again; htslib's CRAM reader, unable to seek to the container where a query
+/// starts, reads forward to it instead, as far as the container is from the first container.  That's right only for
+/// the first query of a newly opened file: a later query reads from the wrong place, where it finds garbage, as a
+/// container header claiming gigabytes of offsets, or a container whose reads lie outside the query, which then ends
+/// with none of its reads and no error.  The seek here is to the file's last byte, which isn't buffered since the CRAM
+/// ends with an EOF container, and then back.
+fn seek_remote_cram_now(reader: &mut bam::IndexedReader) -> Result<()> {
+    let file = reader.htsfile();
+    // SAFETY: the reader's htsFile is open for its lifetime, and its fp is a cram_fd, whose hFILE is open, when its
+    // format is CRAM
+    unsafe {
+        if (*file).format.format != htslib::htsExactFormat_cram {
+            return Ok(());
+        }
+        let hfile = htslib::cram_fd_get_fp((*file).fp.cram);
+        // htell, which is inline in hfile.h
+        let here = (*hfile).offset + (*hfile).begin.offset_from((*hfile).buffer) as htslib::off_t;
+        if htslib::hseek(hfile, -1, htslib::SEEK_END as i32) < 0
+            || htslib::hseek(hfile, here, htslib::SEEK_SET as i32) < 0
+        {
+            bail!("can't seek: {}", std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// The next record of a query, like `reader.read`, but an error when htslib leaves the record empty.  htslib returns
@@ -1033,5 +1066,79 @@ mod tests {
         assert!(check_cached_index_names(&same_name, &paths(&["gs://a/x.bai", "gs://b/x.bai"])).is_err());
         assert!(check_cached_index_names(&paths(&["a/sample.bam", "b/sample.bam"]), &[]).is_ok());
         assert!(check_cached_index_names(&paths(&["gs://a/tumor.bam", "gs://a/normal.bam"]), &[]).is_ok());
+    }
+
+    /// The URL of a local HTTP server of `body` that answers requests for it from an offset, as htslib's reader seeks,
+    /// except the `failing`th, counting from 0, which it answers with 503, as Cloud Storage now and then answers one
+    fn serve_failing_once(body: Vec<u8>, failing: usize) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/reads.cram", listener.local_addr().unwrap());
+        let body = std::sync::Arc::new(body);
+        std::thread::spawn(move || {
+            for (n, stream) in listener.incoming().enumerate() {
+                let mut stream = stream.unwrap();
+                let body = body.clone();
+                // a thread for each request, since htslib holds a transfer that it has paused while it makes the next
+                std::thread::spawn(move || {
+                    let mut request = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    let mut from = 0;
+                    while request.read_line(&mut line).unwrap() > 2 {
+                        if let Some(range) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                            from = range.trim().trim_end_matches('-').parse().unwrap();
+                        }
+                        line.clear();
+                    }
+                    let (status, range) = match from {
+                        _ if n == failing => {
+                            let _ = write!(stream, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+                            return;
+                        }
+                        0 => ("200 OK", String::new()),
+                        _ => (
+                            "206 Partial Content",
+                            format!("Content-Range: bytes {from}-{}/{}\r\n", body.len() - 1, body.len()),
+                        ),
+                    };
+                    // the client may close the connection before the end of the body
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\n{range}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len() - from
+                    )
+                    .and_then(|()| stream.write_all(&body[from..]));
+                });
+            }
+        });
+        url
+    }
+
+    /// The names of the reads of a query of one interval
+    fn names_of(inputs: &mut ReadsInputs, interval: Interval) -> Vec<String> {
+        inputs.query(&[interval]).unwrap().map(|read| read.unwrap().name).collect()
+    }
+
+    #[test]
+    fn a_remote_cram_whose_first_seek_fails_is_reopened() {
+        // the first container's reads after the last container's, which htslib, if it couldn't seek, would read from
+        // past the last container, ending the query without reads or error
+        let dir = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (0..25_000).map(|n| format!("read{n:05}")).collect();
+        let reads: Vec<(&str, i64, u32)> =
+            names.iter().enumerate().map(|(n, name)| (name.as_str(), 1_000 + 4 * n as i64, 50)).collect();
+        let (path, reference) = write_cram(dir.path(), &reads);
+        let queries =
+            [Interval::new(0, 41_500, 42_000), Interval::new(0, 90_000, 90_500), Interval::new(0, 1_500, 2_000)];
+        let mut local = ReadsInputs::open(std::slice::from_ref(&path), &[], &reference).unwrap();
+        let expected: Vec<Vec<String>> = queries.iter().map(|&interval| names_of(&mut local, interval)).collect();
+        assert!(expected.iter().all(|names| names.len() > 100));
+        // the request after the one that opens the file is its first seek
+        let url = serve_failing_once(std::fs::read(&path).unwrap(), 1);
+        let index = dir.path().join("reads.cram.crai");
+        let mut remote = ReadsInputs::open(&[PathBuf::from(url)], &[index], &reference).unwrap();
+        for (&interval, expected) in queries.iter().zip(&expected) {
+            assert_eq!(&names_of(&mut remote, interval), expected);
+        }
     }
 }

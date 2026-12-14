@@ -69,7 +69,9 @@ names one, propose_variants points it at the system's certificate bundle.
 A read of a remote file that fails is tried again, from the file reopened, for about two minutes.  htslib sets no
 timeout on its transfers, so on Linux propose_variants gives each a low speed limit: a transfer that receives less than
 a byte per second for a minute fails and is tried again, where htslib alone would wait for it forever.  macOS's linker
-can't make this change, so there a stalled read still hangs.
+can't make this change, so there a stalled read still hangs.  A remote CRAM makes its first seek as it opens, and is
+reopened if the seek fails: htslib makes a remote file's first seek at once, not at the next read as it makes later
+ones, and its CRAM reader, left unable to seek, would read later queries from the wrong place.
 
 ### Workflow
 
