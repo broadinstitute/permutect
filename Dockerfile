@@ -97,9 +97,16 @@ RUN python -c "import torch; print(torch.__version__, torch.version.cuda, torch.
 # The binaries of the Rust crate in rust/propose_variants, built for Linux on x86-64 as its README says: propose_variants,
 # the port of GATK Mutect2, concordance, the port of GATK Concordance, and collect_str_slippage_counts, the port of GATK
 # CollectSTRSlippageCounts, which the WDLs run.  An ADD of a URL is checked on every build, unlike a cached RUN wget.
-ADD --chmod=755 https://storage.googleapis.com/permutect/propose-variants-builds/propose_variants-027bb03 /usr/local/bin/propose_variants
-ADD --chmod=755 https://storage.googleapis.com/permutect/propose-variants-builds/concordance-027bb03 /usr/local/bin/concordance
-ADD --chmod=755 https://storage.googleapis.com/permutect/propose-variants-builds/collect_str_slippage_counts-027bb03 /usr/local/bin/collect_str_slippage_counts
+# RUST_BUILD is the commit they were built from, published as gs://permutect/propose-variants-builds/<binary>-<commit>,
+# and the line after it records the crate's source at that commit:
+#     git ls-tree <commit> rust/propose_variants/{Cargo.lock,Cargo.toml,build.rs,src} | git hash-object --stdin
+# The Mutect2 port's workflow (.github/workflows/propose_variants.yml) fails unless that is the source it tests, so a
+# change to the crate must come with binaries built from it.
+ARG RUST_BUILD=55c6a13
+# rust/propose_variants source of RUST_BUILD: 5e912c12ad7fac26e517731abd16ca176dcd341d
+ADD --chmod=755 https://storage.googleapis.com/permutect/propose-variants-builds/propose_variants-${RUST_BUILD} /usr/local/bin/propose_variants
+ADD --chmod=755 https://storage.googleapis.com/permutect/propose-variants-builds/concordance-${RUST_BUILD} /usr/local/bin/concordance
+ADD --chmod=755 https://storage.googleapis.com/permutect/propose-variants-builds/collect_str_slippage_counts-${RUST_BUILD} /usr/local/bin/collect_str_slippage_counts
 # fail the build, not a WDL task, if a binary can't run here
 RUN propose_variants --version && concordance --version && collect_str_slippage_counts --version
 
