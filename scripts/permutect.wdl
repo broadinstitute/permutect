@@ -673,7 +673,8 @@ task SegmentPileups {
     # more than 4.  2 cost about 20% less, a fraction of a cent, but a 2-vCPU N2 VM has at most 16 GB.  Those times
     # predate the hidden state for runs of homozygosity, whose factorial EM made segment_pileups 2 to 5 times slower on
     # genomes: in December 2026 the task took 12 to 40 minutes on genomes with 4 vCPUs, rather than 6 to 17, and 4 to 8
-    # on exomes, rather than 3 to 5.
+    # on exomes, rather than 3 to 5.  Fitting the jump rates by Newton's method rather than bisection then brought
+    # genomes to 8 to 28 minutes.
     Int num_cpus = select_first([cpu, 4])
 
     # Without mem, an estimate of the peak memory, plus 1.5 GB of margin.  In December 2026 the peak was about 1.1 GB plus

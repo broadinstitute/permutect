@@ -1,5 +1,6 @@
 import itertools
 
+import numba
 import numpy as np
 import pytest
 
@@ -298,6 +299,32 @@ def test_fit_jump_rate():
     # without any jumps except at chain starts, the rate is the minimum
     no_jumps_n = np.where(np.isfinite(distances_n), 0.0, 1.0)
     assert fit_jump_rate(no_jumps_n, distances_n, max_jump_rate=1e-3) == MIN_JUMP_RATE
+
+
+@pytest.mark.parametrize("seed", range(4))
+@pytest.mark.parametrize("mean_jump_posterior", [1e-6, 1e-4, 1e-2])
+def test_fit_jump_rate_finds_the_maximum(seed, mean_jump_posterior):
+    rng = np.random.default_rng(seed)
+    distances_n = site_distances(np.cumsum(rng.integers(1, 2000, 10000)), np.array([4000, 6000]))
+    jump_posteriors_n = np.where(
+        np.isfinite(distances_n), np.minimum(rng.exponential(mean_jump_posterior, 10000), 1), 1
+    )
+    within_n = np.isfinite(distances_n)
+
+    def objective(rate):
+        jumps_n, d_n = jump_posteriors_n[within_n], distances_n[within_n]
+        return np.sum(jumps_n * np.log(-np.expm1(-rate * d_n)) - (1 - jumps_n) * rate * d_n)
+
+    rate = fit_jump_rate(jump_posteriors_n, distances_n, max_jump_rate=1e-3)
+    assert MIN_JUMP_RATE < rate < 1e-3
+    assert objective(rate) >= max(objective(rate * (1 - 1e-6)), objective(rate * (1 + 1e-6)))
+    # the sums are over fixed blocks of sites, so one thread gives exactly the same rate
+    num_threads = numba.get_num_threads()
+    numba.set_num_threads(1)
+    try:
+        assert fit_jump_rate(jump_posteriors_n, distances_n, max_jump_rate=1e-3) == rate
+    finally:
+        numba.set_num_threads(num_threads)
 
 
 def test_fit_prior():

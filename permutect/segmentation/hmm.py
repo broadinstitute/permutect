@@ -34,6 +34,11 @@ from numba import prange
 
 # lower bound of the fitted jump rate, in jumps per base, so that jumps never become impossible
 MIN_JUMP_RATE = 1e-12
+# fit_jump_rate's Newton steps stop when one changes the log rate by less than this, and after at most this many
+JUMP_RATE_TOLERANCE = 1e-12
+MAX_JUMP_RATE_ITERATIONS = 100
+# the number of blocks of sites summed in parallel, a constant so that the sums don't depend on the number of threads
+NUM_SUM_BLOCKS = 256
 
 
 @dataclass
@@ -538,30 +543,95 @@ def fit_jump_rate(jump_posteriors_n: np.ndarray, distances_n: np.ndarray, max_ju
     """
     The M-step for the jump rate lambda: maximize the expected log likelihood of the jumps,
     sum_n J_n log(1 - exp(-lambda d_n)) - (1 - J_n) lambda d_n, over the sites that aren't the first of their chain,
-    for lambda between MIN_JUMP_RATE and max_jump_rate.  The objective is concave, so bisection on the sign of its
-    derivative finds the maximum, and if that's outside the bounds the nearer bound is the constrained maximum.
+    for lambda between MIN_JUMP_RATE and max_jump_rate.  The objective is concave, so if its derivative is positive at
+    max_jump_rate or negative at MIN_JUMP_RATE the nearer bound is the constrained maximum.  Otherwise Newton's method
+    finds the maximum within a bracket of log rates that always holds it, with a positive derivative at its low end and a
+    negative one at its high end; a Newton step that would leave the bracket is replaced by bisection.
+
+    Each Newton step takes one pass over the sites for the first two derivatives, and it takes about ten steps where
+    bisection to the same precision took 60.  This matters for the IBD chain, whose rate is fitted every M-step over a
+    whole genome's millions of sites.
     """
-    within_n = np.isfinite(distances_n)
-    jumps_n, distances_n = jump_posteriors_n[within_n], distances_n[within_n]
-    stay_term = np.sum((1 - jumps_n) * distances_n)
-
-    def derivative(rate: float) -> float:
-        # d / (exp(rd) - 1) = d exp(-rd) / (1 - exp(-rd)), which underflows to 0 at long distances rather than overflowing
-        rd_n = rate * distances_n
-        return np.sum(jumps_n * distances_n * np.exp(-rd_n) / -np.expm1(-rd_n)) - stay_term
-
-    if derivative(max_jump_rate) >= 0:
+    jumps_n = np.ascontiguousarray(jump_posteriors_n, dtype=np.float64)
+    distances_n = np.ascontiguousarray(distances_n, dtype=np.float64)
+    stay_term = _stay_term(jumps_n, distances_n)
+    if _jump_rate_derivatives(max_jump_rate, jumps_n, distances_n)[0] >= stay_term:
         return max_jump_rate
-    if derivative(MIN_JUMP_RATE) <= 0:
+    if _jump_rate_derivatives(MIN_JUMP_RATE, jumps_n, distances_n)[0] <= stay_term:
         return MIN_JUMP_RATE
+    # Newton's method for the root of the derivative times the rate, as a function of the log rate u, where it's nearly
+    # linear, sum_n J_n - lambda * stay term at short distances, whereas in the rate it goes as 1 / lambda
     low, high = math.log(MIN_JUMP_RATE), math.log(max_jump_rate)
-    for _ in range(60):
-        middle = (low + high) / 2
-        if derivative(math.exp(middle)) > 0:
-            low = middle
+    u = (low + high) / 2
+    for _ in range(MAX_JUMP_RATE_ITERATIONS):
+        rate = math.exp(u)
+        jump_term, second_derivative = _jump_rate_derivatives(rate, jumps_n, distances_n)
+        derivative = jump_term - stay_term
+        if derivative > 0:
+            low = u
         else:
-            high = middle
-    return math.exp((low + high) / 2)
+            high = u
+        # d/du of rate * derivative
+        slope = rate * derivative + rate * rate * second_derivative
+        newton = u - rate * derivative / slope if slope < 0 else math.nan
+        # at the maximum the bracket closes on u, so a converged Newton step needn't be strictly inside it
+        if abs(newton - u) <= JUMP_RATE_TOLERANCE:
+            return math.exp(newton)
+        u = newton if low < newton < high else (low + high) / 2
+    return math.exp(u)
+
+
+@njit(parallel=True)
+def _stay_term(jumps_n, distances_n):
+    """sum_n (1 - J_n) d_n over the sites with finite distances, summed in fixed blocks so that it is reproducible"""
+    partial_b = np.zeros(NUM_SUM_BLOCKS)
+    num_sites = len(jumps_n)
+    block_size = (num_sites + NUM_SUM_BLOCKS - 1) // NUM_SUM_BLOCKS
+    for b in prange(NUM_SUM_BLOCKS):
+        total = 0.0
+        for n in range(b * block_size, min((b + 1) * block_size, num_sites)):
+            if np.isfinite(distances_n[n]):
+                total += (1 - jumps_n[n]) * distances_n[n]
+        partial_b[b] = total
+    return _serial_sum(partial_b)
+
+
+@njit(parallel=True)
+def _jump_rate_derivatives(rate, jumps_n, distances_n):
+    """
+    At a jump rate r, sum_n J_n d_n / (exp(r d_n) - 1), the jump term of the objective's derivative, whose stay term is
+    _stay_term, and the second derivative, -sum_n J_n d_n^2 exp(r d_n) / (exp(r d_n) - 1)^2, over the sites with finite
+    distances.  d / (exp(rd) - 1) is computed as d exp(-rd) / (1 - exp(-rd)), which underflows to 0 at long distances
+    rather than overflowing.  The sums are over fixed blocks of sites, which makes them reproducible whatever the number
+    of threads, since EM's over-relaxation can magnify differences in the last bits.
+    """
+    first_b = np.zeros(NUM_SUM_BLOCKS)
+    second_b = np.zeros(NUM_SUM_BLOCKS)
+    num_sites = len(jumps_n)
+    block_size = (num_sites + NUM_SUM_BLOCKS - 1) // NUM_SUM_BLOCKS
+    for b in prange(NUM_SUM_BLOCKS):
+        first = 0.0
+        second = 0.0
+        for n in range(b * block_size, min((b + 1) * block_size, num_sites)):
+            d = distances_n[n]
+            if np.isfinite(d) and jumps_n[n] > 0:
+                stay = math.exp(-rate * d)
+                jump = -math.expm1(-rate * d)
+                ratio = stay / jump
+                first += jumps_n[n] * d * ratio
+                second -= jumps_n[n] * d * d * ratio / jump
+        first_b[b] = first
+        second_b[b] = second
+    return _serial_sum(first_b), _serial_sum(second_b)
+
+
+@njit(inline="always")
+def _serial_sum(values):
+    """the sum of an array in order, in one thread, since in a parallel function numba would split np.sum among threads"""
+    total = 0.0
+    for value in values:
+        total += value
+    return total
 
 
 def fit_prior(expected_draws_k: np.ndarray, concentration: float) -> np.ndarray:
