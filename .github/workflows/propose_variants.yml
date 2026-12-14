@@ -1,14 +1,16 @@
 name: Mutect2 port
 
 # Lints, builds and tests propose_variants, the Rust port of GATK Mutect2 in rust/propose_variants, when a push or a pull
-# request changes it or its pixi toolchain, except that pushes to a branch with an open pull request do nothing, because
-# the pull_request run covers the same commit (as in ci.yml).  The other workflows ignore changes only to it.
+# request changes it, its pixi toolchain or the Dockerfile, which downloads binaries built from it, except that pushes to
+# a branch with an open pull request do nothing, because the pull_request run covers the same commit (as in ci.yml).
+# The other workflows ignore changes only to it.
 on:
   push:
     paths:
       - "rust/**"
       - "pixi.toml"
       - "pixi.lock"
+      - "Dockerfile"
       - ".github/workflows/propose_variants.yml"
       # the files whose haplotypes and STR info the Rust tests check
       - "integration-tests/allele-contexts.tsv"
@@ -18,6 +20,7 @@ on:
       - "rust/**"
       - "pixi.toml"
       - "pixi.lock"
+      - "Dockerfile"
       - ".github/workflows/propose_variants.yml"
       - "integration-tests/allele-contexts.tsv"
       - "integration-tests/*-plain-text.dataset"
@@ -69,3 +72,20 @@ jobs:
 
       - name: Tests
         run: pixi run -e rust propose-variants-test
+
+  # The Dockerfile downloads binaries built from the crate and records the source they were built from (see its
+  # comments): fail unless that is this commit's source, so that no image has the binaries of other code
+  dockerfile-binaries:
+    needs: open-pr
+    if: needs.open-pr.outputs.open_pr != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+      - name: The Dockerfile's Rust binaries are built from this source
+        run: |
+          source=$(git ls-tree HEAD rust/propose_variants/{Cargo.lock,Cargo.toml,build.rs,src} | git hash-object --stdin)
+          if ! grep -qx "# rust/propose_variants source of RUST_BUILD: $source" Dockerfile; then
+            echo "::error file=Dockerfile::The Dockerfile's Rust binaries aren't built from this commit's rust/propose_variants (source $source).  Build them for Linux, publish them as gs://permutect/propose-variants-builds/<binary>-<commit>, and update RUST_BUILD and the source line after it."
+            exit 1
+          fi
