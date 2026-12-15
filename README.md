@@ -38,7 +38,7 @@ Or, to install into an existing environment:
 conda install -c conda-forge -c bioconda permutect
 ```
 
-This installs the Python command line tools along with all dependencies and, from version 1.0.0, the Rust tools.
+This installs the command line tools (`pre_permutect_filtering`, `filter_variants`, `train_artifact_model`, `preprocess_dataset`, `edit_dataset`, `segment_pileups`, `learn_read_orientation_model`, `learn_slippage_model`) along with all dependencies and, from version 1.0.0, the Rust tools.
 
 To install from this repository instead, run `pip install .` from its root, which installs the Python tools and their dependencies (Python 3.10 or later), and build the Rust tools as rust/propose_variants/README.md describes.  The pixi environments of pixi.toml (below) provide both.
 
@@ -85,15 +85,19 @@ The public bucket gs://permutect has resources for these workflows:
 
 # Development
 
-## Building and testing
-pyproject.toml lists Permutect's Python dependencies and its command line tools: for example, the main() method of permutect.tools.train_artifact_model becomes the command line program train_artifact_model.  pixi.toml defines [pixi](https://pixi.sh) environments with locked dependencies and tasks:
+## pyproject.toml
+This lists Permutect's Python dependencies and its command line tools: for example, the main() method of permutect.tools.train_artifact_model becomes the command line program train_artifact_model.
+
+## pixi.toml
+This defines [pixi](https://pixi.sh) environments with locked dependencies and tasks:
 - "pixi run test-unit" runs the Python tests.
 - "pixi run -e rust propose-variants-build", "propose-variants-test" and "propose-variants-lint" build, test and lint the Rust tools, as rust/propose_variants/README.md describes.
 - "pixi run -e wdl test-wdl" runs the WDL integration tests with Cromwell, on the Docker image that "pixi run -e wdl build-test-docker" builds.
 
 CI (.github/workflows) runs ruff and these tests, and checks that the Dockerfile's Rust binaries were built from the crate's current source.
 
-## The Docker image
-The Dockerfile builds bcftools, installs Python and PyTorch for CUDA 13.0, adds the Linux builds of the Rust tools, and then uses pyproject.toml to install Permutect.  Rather than compiling the Rust tools, which rustc can't do reliably under the x86-64 emulation that building the image on Apple silicon needs, it downloads binaries from gs://permutect/propose-variants-builds, built from the commit that RUST_BUILD names.  So a change to rust/propose_variants needs new binaries: build the crate on Linux as its README says, upload the binaries there with the new commit in their names, and set RUST_BUILD and the line after it, the hash of the crate's source at that commit, which CI checks.
+## Dockerfile
+This builds bcftools, installs Python and PyTorch for CUDA 13.0, adds the Linux builds of the Rust tools, and then uses pyproject.toml to install Permutect.  Rather than compiling the Rust tools, which rustc can't do reliably under the x86-64 emulation that building the image on Apple silicon needs, it downloads binaries from gs://permutect/propose-variants-builds, built from the commit that RUST_BUILD names.  So a change to rust/propose_variants needs new binaries: build the crate on Linux as its README says, upload the binaries there with the new commit in their names, and set RUST_BUILD and the line after it, the hash of the crate's source at that commit, which CI checks.
 
-docker_command.sh builds the image and pushes it to us.gcr.io/broad-dsde-methods/davidben/permutect.  Pre-built public Docker images are listed under each Permutect release.
+## docker_command.sh
+This builds the Docker image and pushes it to us.gcr.io/broad-dsde-methods/davidben/permutect.  Pre-built public Docker images are listed under each Permutect release.
