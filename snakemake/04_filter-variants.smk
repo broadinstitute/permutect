@@ -125,12 +125,14 @@ rule filter_variants_permutect:
     params:
         contigs=lambda wcs: os.path.join(config['pipeline_params']['output_directory'],
                                          '{}'.format(wcs.unique_sample), 'uvcf', 'contigs.table'),
+        # Permutect v1.0.0's artifact model, gs://permutect/permutect-models/permutect-v1.0.0-artifact-model.pt
         model=config['permutect']['filter_variants']['permutect_model'],
         batch=config['permutect']['filter_variants']['batch_size'],
         chunk=config['permutect']['filter_variants']['chunk_size'],
         workers=config['permutect']['filter_variants']['num_workers'],
         read_orientation=lambda wc: ('--read_orientation_model ' + read_orientation_model(wc)) if is_ffpe(wc) else '',
-        # the slippage model of the samples' sequencing technology, from gs://permutect/slippage-models
+        # the slippage model of the samples' sequencing technology, from gs://permutect/slippage-models/v1.0.0, whose
+        # easy STR regions are of the reference that its name gives
         slippage=('--slippage_model ' + config['permutect']['slippage_model'])
                  if config['permutect'].get('slippage_model', '') != '' else '',
         optargs=config['permutect']['filter_variants']['optargs'],
