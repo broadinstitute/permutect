@@ -1,11 +1,13 @@
+# Split multiallelic records into biallelic ones, which keep the position and the (padded) alleles that propose_variants
+# wrote.  filter_variants finds each record's datum by these, and the datum has propose_variants' representation, so
+# left-aligning or trimming alleles here would leave any variant that propose_variants doesn't write in normal form
+# without a posterior.  zip_vcf normalizes the filtered calls instead.
 rule split_multiallelics:
     input:
         uvcf=rules.gather_metrics_mutect2.output.uvcf
     output:
         uvcf=temp(os.path.join(config['pipeline_params']['output_directory'], '{unique_sample}', 'uvcf',
                               '{unique_sample}.split.unfiltered.vcf'))
-    params:
-        ref=config['ref']['reference_filepath']
     resources:
         mem_mb=config['gatk']['split_multiallelics']['resources']['mem_mb']
     threads:
@@ -14,7 +16,7 @@ rule split_multiallelics:
         config['permutect']['singularity']
     shell:
         """
-        bcftools norm --no-version -m -any -f {params.ref} {input.uvcf} > {output.uvcf}
+        bcftools norm --no-version -m -any {input.uvcf} > {output.uvcf}
         """
 
 
@@ -186,6 +188,8 @@ rule zip_vcf:
                            '{unique_sample}.filtered.vcf.gz'),
         tbi=os.path.join(config['pipeline_params']['output_directory'], '{unique_sample}', 'vcf',
                            '{unique_sample}.filtered.vcf.gz.tbi')
+    params:
+        ref=config['ref']['reference_filepath']
     resources:
         mem_mb=8000
     threads: 1
@@ -195,6 +199,7 @@ rule zip_vcf:
         """
         mkdir -p "$(dirname {output.vcfgz})"
 
-        bcftools view {input.vcf} -Oz -o {output.vcfgz} && \
+        # left-align and trim the alleles, which split_multiallelics leaves as propose_variants wrote them, and compress
+        bcftools norm --no-version -f {params.ref} {input.vcf} -Oz -o {output.vcfgz} && \
         bcftools index -t {output.vcfgz}
         """
