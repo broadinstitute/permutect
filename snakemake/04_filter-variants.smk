@@ -94,8 +94,8 @@ rule learn_read_orientation_model:
         model=os.path.join(config['pipeline_params']['output_directory'], '{unique_sample}', 'vcf',
                            '{unique_sample}.read-orientation-model.pt')
     resources:
-        # the WDL's estimate of the peak: 1.35 GB plus 81 GB per GB of F1R2 counts (with a germline model), plus 1.5 GB
-        mem_mb=lambda wc, input: int(1000 * (2.85 + 81e-9 * sum(os.path.getsize(f) for f in input.f1r2)))
+        # the WDL's estimate of the peak: 1.35 GB plus 38 GB per GB of F1R2 counts (with a germline model), plus 1.5 GB
+        mem_mb=lambda wc, input: int(1000 * (2.85 + 38e-9 * sum(os.path.getsize(f) for f in input.f1r2)))
     threads: 4
     singularity:
         config['permutect']['singularity']
