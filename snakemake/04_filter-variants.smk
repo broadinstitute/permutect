@@ -5,30 +5,16 @@ rule split_multiallelics:
         uvcf=temp(os.path.join(config['pipeline_params']['output_directory'], '{unique_sample}', 'uvcf',
                               '{unique_sample}.split.unfiltered.vcf'))
     params:
-        jar=config['gatk']['jar'],
         ref=config['ref']['reference_filepath']
     resources:
         mem_mb=config['gatk']['split_multiallelics']['resources']['mem_mb']
     threads:
         config['gatk']['split_multiallelics']['resources']['threads']
     singularity:
-        config['gatk']['singularity']
+        config['permutect']['singularity']
     shell:
         """
-        command_mem=$(({resources.mem_mb}-500))
-        temp_split="{output.uvcf}.tmp.vcf"
-
-        bcftools norm -m -any -f {params.ref} {input.uvcf} > $temp_split
-
-        # keeps F1R2 and F2R1, which filter_variants reads
-        java "-Xmx${{command_mem}}m" -jar {params.jar} IndexFeatureFile -I $temp_split
-        java "-Xmx${{command_mem}}m" -jar {params.jar} SelectVariants -V $temp_split \
-             -O {output.uvcf} --lenient -DGA DP -DGA AF -DGA FAD -DGA SB \
-             -DA AS_FilterStatus -DA AS_SB_TABLE -DA ECNT -DA GERMQ -DA MBQ -DA MFRL -DA MMQ \
-             -DA MPOS
-
-        rm $temp_split
-        rm -f ${{temp_split}}.idx
+        bcftools norm --no-version -m -any -f {params.ref} {input.uvcf} > {output.uvcf}
         """
 
 
@@ -196,7 +182,7 @@ rule zip_vcf:
         mem_mb=8000
     threads: 1
     singularity:
-        config['gatk']['singularity']
+        config['permutect']['singularity']
     shell:
         """
         mkdir -p "$(dirname {output.vcfgz})"
