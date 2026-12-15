@@ -1,3 +1,14 @@
+# Per-sample settings of the Permutect v0.13.1 release's Terra configuration, which takes them from each sample's
+# library: an FFPE sample gets a read orientation model, and a PCR-amplified library gets pre_permutect_filtering's
+# hairpin filter.
+def is_ffpe(wildcards):
+    return wildcards.unique_sample in config['permutect'].get('ffpe_samples', [])
+
+
+def is_pcr(wildcards):
+    return wildcards.unique_sample in config['permutect'].get('pcr_samples', [])
+
+
 rule scatter_mutect2:
     input:
         intervals=config['gatk']['intervals']
@@ -59,10 +70,14 @@ rule call_variants_mutect2:
     params:
         jar=config['gatk']['jar'],
         common_biallelic=config['gatk']['common_biallelic_vcf'],
-        dragstr=config['gatk']['dragstr'] if config['gatk']['dragstr'] != '' else '',
+        # the option only with a model, since alone it would take the next option as its value
+        dragstr=('--dragstr-params-path ' + config['gatk']['dragstr']) if config['gatk']['dragstr'] != '' else '',
         gnomad=config['gatk']['germline_resource'],
         mask=lambda wc: ('-XL '+ mask_map[wc.unique_sample]) if (mask_map is not None) else '',
-        pon=config['gatk']['pon'],
+        # Permutect ignores the panel of normals, and the release runs Mutect2 without one
+        pon=('--panel-of-normals ' + config['gatk']['pon']) if config['gatk']['pon'] != '' else '',
+        # F1R2 counts for learn_read_orientation_model, which only FFPE samples get
+        f1r2=lambda wc, output: ('--f1r2-tar-gz ' + output.f1r2) if is_ffpe(wc) else '',
         ref=config['ref']['reference_filepath'],
         optargs=config['gatk']['mutect2']['optargs']
     benchmark:
@@ -85,36 +100,40 @@ rule call_variants_mutect2:
         input_string=$(printf -- '-I %s ' "${{bams[@]}}")
         normal_pileup=""
         if [ ${{#bams[@]}} -gt 1 ]; then
-            normal_id=$(java -Xmx1G -jar {params.jar} GetSampleName -I "${{bams[1]}}" -O /dev/stdout 2>/dev/null)
+            # -encode for sample names with spaces, which Mutect2 decodes, and -R for CRAMs
+            normal_id=$(java -Xmx1G -jar {params.jar} GetSampleName -R {params.ref} -I "${{bams[1]}}" -O /dev/stdout -encode 2>/dev/null)
             input_string+=" -normal $normal_id"
-            normal_pileup+=" -normal-pileup-summaries {output.normal_pileup}"
+            normal_pileup+=" --normal-pileup-summaries {output.normal_pileup}"
         else
             touch {output.normal_pileup}
         fi
+        # without --f1r2-tar-gz, an empty placeholder for the declared output
+        if [ -z "{params.f1r2}" ]; then touch {output.f1r2}; fi
 
+        # $normal_pileup unquoted: two words, or none in tumor-only mode
         java "-Xmx${{command_mem}}m" -jar {params.jar} Mutect2 \
             -R {params.ref} \
             $input_string \
-            --tumor-pileup-summaries {output.tumor_pileup} "$normal_pileup" \
+            --tumor-pileup-summaries {output.tumor_pileup} $normal_pileup \
             --downsampling-stride 20 \
             --common-variants-for-pileup-summaries {params.common_biallelic} \
-            --dragstr-params-path {params.dragstr} \
+            {params.dragstr} \
             --intervals {input.intervals} {params.mask} \
             --germline-resource {params.gnomad} \
-            --panel-of-normals {params.pon} \
+            {params.pon} \
             --genotype-pon-sites \
             --genotype-germline-sites \
-            --genotype-germline-sites-fraction 0.02 \
+            --genotype-germline-sites-fraction 0.01 \
             --linked-de-bruijn-graph \
-            --max-mnp-distance 0 \
             --max-reads-per-alignment-start 6 \
             --max-suspicious-reads-per-alignment-start 6 \
+            --initial-tumor-lod 4.0 \
             --permutect-non-artifact-ratio 5 \
             --pileup-summaries-min-population-af 0.01 \
             --pileup-summaries-max-population-af 0.99 \
             --read-filter PairedReadFilter \
             -O {output.uvcf} \
-            --f1r2-tar-gz {output.f1r2} \
+            {params.f1r2} \
             --permutect-test-dataset {output.dataset} {params.optargs}
         """
 
@@ -186,39 +205,15 @@ rule gather_metrics_mutect2:
          java "-Xmx${{command_mem}}m" -jar {params.jar} GatherPileupSummaries \
             $tpups_input \
             --sequence-dictionary {params.ref} \
-            -O {output.tpup} && \
-         java "-Xmx${{command_mem}}m" -jar {params.jar} GatherPileupSummaries \
-            $npups_input \
-            --sequence-dictionary {params.ref} \
-            -O {output.npup}
-        """
+            -O {output.tpup}
 
-
-rule learn_read_orientation_model:
-    input:
-        f1r2=expand(
-            os.path.join(config['pipeline_params']['output_directory'], '{{unique_sample}}',
-                         'uvcf', '{{unique_sample}}.{scatter_num}.f1r2.tar.gz'), 
-            scatter_num=scatter_nums)
-    output:
-        artifact_priors=temp(os.path.join(config['pipeline_params']['output_directory'], 
-                                          '{unique_sample}', 'uvcf', 
-                                          '{unique_sample}.artifact-priors.tar.gz'))
-    params:
-        optargs=config['gatk']['learn_read_orientation_bias']['optargs'],
-        jar=config['gatk']['jar']
-    resources:
-        mem_mb=config['gatk']['learn_read_orientation_bias']['resources']['mem_mb'] 
-    threads: config['gatk']['learn_read_orientation_bias']['resources']['threads'] 
-    singularity:
-        config['gatk']['singularity']
-    shell:
-        """
-        command_mem=$(({resources.mem_mb}-1000))
-        f1r2_inputs=({input.f1r2})
-
-        input_string="$(printf -- '-I %s ' "${{f1r2_inputs[@]}}")"
-        java "-Xmx${{command_mem}}m" -jar {params.jar} LearnReadOrientationModel \
-            $input_string \
-            -O {output.artifact_priors} {params.optargs}
+        # A tumor-only run's normal pileups are empty placeholders, which GatherPileupSummaries rejects
+        if [ -s "${{npups[0]}}" ]; then
+            java "-Xmx${{command_mem}}m" -jar {params.jar} GatherPileupSummaries \
+                $npups_input \
+                --sequence-dictionary {params.ref} \
+                -O {output.npup}
+        else
+            touch {output.npup}
+        fi
         """
