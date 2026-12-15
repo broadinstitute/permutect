@@ -4608,8 +4608,8 @@ packages:
   timestamp: 1787294571916
 - pypi: ./
   name: permutect
-  version: 0.1.0
-  sha256: f49ffe195c47511ce45c11a991a32cb19b47195dc0a68260125d7c1c66a5b4b6
+  version: 1.0.0
+  sha256: 5091d74a124aa5f9563b9e84c3b8144f2f85de2591f7467b7543d11d9f11e1a9
   requires_dist:
   - torch>=2.10.0,<2.11
   - tensorboard>=2.8.0

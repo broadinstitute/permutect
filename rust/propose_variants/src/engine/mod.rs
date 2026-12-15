@@ -121,7 +121,7 @@ impl<'a> RegionCaller<'a> {
         })
     }
 
-    /// Call the somatic variants of an active region.  When training data's non-artifacts are reverted germline
+    /// Call the somatic variants of an active region.  For training data, whose non-artifacts are reverted germline
     /// variants, the region is called again after reverting one of its germline variants, whose datum comes from that
     /// second calling, while everything else comes from the first.
     pub fn call(&mut self, job: RegionJob) -> Result<RegionResult> {
@@ -130,7 +130,7 @@ impl<'a> RegionCaller<'a> {
             return Ok(RegionResult::default());
         }
         if !self.featurizer.as_ref().is_some_and(PermutectFeaturizer::reverts_germline) {
-            return self.call_reads(region, &resources, NonArtifacts::AsTheyAre);
+            return self.call_reads(region, &resources, NonArtifacts::LeftOut);
         }
         let original = region.clone();
         let mut result = self.call_reads(region, &resources, NonArtifacts::LeftOut)?;

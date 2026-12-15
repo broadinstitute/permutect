@@ -20,11 +20,6 @@ const TLOD_THRESHOLD: f64 = 6.0;
 const UNMATCHED_CAPACITY: usize = 100_000;
 /// Artifacts are left out while more than this fraction of the capacity await non-artifacts
 const UNMATCHED_FRACTION_LIMIT: f64 = 0.9;
-/// Non-artifacts keep a uniformly random number of alt reads from this range, so that the model learns calibration
-/// across alt counts
-const NON_ARTIFACT_ALT_COUNTS: std::ops::Range<i32> = 5..20;
-/// The most alt reads a non-artifact keeps
-pub const MAX_NON_ARTIFACT_ALT_COUNT: usize = NON_ARTIFACT_ALT_COUNTS.end as usize - 1;
 
 /// The kinds of variants, each of whose artifacts and non-artifacts are balanced separately
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,44 +131,33 @@ pub fn test_label(in_truth: Option<bool>) -> Label {
 pub struct TrainingBalance {
     non_artifacts_per_artifact: usize,
     unmatched_artifacts: [usize; 3],
-    /// whether non-artifacts keep a random number of their alt reads, which reverted germline variants don't need
-    downsample_non_artifacts: bool,
-    random: fastrand::Rng,
 }
 
 impl TrainingBalance {
-    pub fn new(non_artifacts_per_artifact: usize, downsample_non_artifacts: bool) -> Self {
-        Self {
-            non_artifacts_per_artifact,
-            unmatched_artifacts: [0; 3],
-            downsample_non_artifacts,
-            random: fastrand::Rng::with_seed(0),
-        }
+    pub fn new(non_artifacts_per_artifact: usize) -> Self {
+        Self { non_artifacts_per_artifact, unmatched_artifacts: [0; 3] }
     }
 
-    /// Settle the label of the next alt allele of training data, which is left out if `None`, and, for a non-artifact
-    /// whose alt reads are downsampled, the number of its alt reads to keep
-    pub fn settle(&mut self, label: PendingLabel, variant_type: VariantType) -> (Option<Label>, Option<usize>) {
+    /// Settle the label of the next alt allele of training data, which is left out if `None`
+    pub fn settle(&mut self, label: PendingLabel, variant_type: VariantType) -> Option<Label> {
         let unmatched = &mut self.unmatched_artifacts[variant_type as usize];
         match label {
-            PendingLabel::Settled(label) => (label, None),
+            PendingLabel::Settled(label) => label,
             PendingLabel::ProbableArtifact { .. }
                 if *unmatched as f64 > UNMATCHED_FRACTION_LIMIT * UNMATCHED_CAPACITY as f64 =>
             {
-                (None, None)
+                None
             }
             PendingLabel::ProbableArtifact { low_allele_fraction: true } => {
                 *unmatched = (*unmatched + self.non_artifacts_per_artifact).min(UNMATCHED_CAPACITY);
-                (Some(Label::Artifact), None)
+                Some(Label::Artifact)
             }
-            PendingLabel::ProbableArtifact { low_allele_fraction: false } => (Some(Label::Unlabeled), None),
+            PendingLabel::ProbableArtifact { low_allele_fraction: false } => Some(Label::Unlabeled),
             PendingLabel::NonArtifact { .. } if *unmatched > 0 => {
                 *unmatched -= 1;
-                let alt_count =
-                    self.downsample_non_artifacts.then(|| self.random.i32(NON_ARTIFACT_ALT_COUNTS) as usize);
-                (Some(Label::Variant), alt_count)
+                Some(Label::Variant)
             }
-            PendingLabel::NonArtifact { otherwise } => (otherwise, None),
+            PendingLabel::NonArtifact { otherwise } => otherwise,
         }
     }
 }
@@ -326,34 +310,28 @@ mod tests {
 
     #[test]
     fn balancing_non_artifacts_against_artifacts() {
-        let mut balance = TrainingBalance::new(2, true);
+        let mut balance = TrainingBalance::new(2);
         let artifact = PendingLabel::ProbableArtifact { low_allele_fraction: true };
         let non_artifact = PendingLabel::NonArtifact { otherwise: Some(Label::Unlabeled) };
         // without an artifact awaiting it, a non-artifact gets its other label
-        assert_eq!(balance.settle(non_artifact, VariantType::Snv), (Some(Label::Unlabeled), None));
-        assert_eq!(balance.settle(artifact, VariantType::Snv).0, Some(Label::Artifact));
+        assert_eq!(balance.settle(non_artifact, VariantType::Snv), Some(Label::Unlabeled));
+        assert_eq!(balance.settle(artifact, VariantType::Snv), Some(Label::Artifact));
         // an SNV artifact allows two SNV non-artifacts, but no insertions
-        assert_eq!(balance.settle(non_artifact, VariantType::Insertion).0, Some(Label::Unlabeled));
+        assert_eq!(balance.settle(non_artifact, VariantType::Insertion), Some(Label::Unlabeled));
         for _ in 0..2 {
-            let (label, alt_count) = balance.settle(non_artifact, VariantType::Snv);
-            assert_eq!(label, Some(Label::Variant));
-            assert!((5..20).contains(&alt_count.unwrap()));
+            assert_eq!(balance.settle(non_artifact, VariantType::Snv), Some(Label::Variant));
         }
-        assert_eq!(balance.settle(non_artifact, VariantType::Snv).0, Some(Label::Unlabeled));
+        assert_eq!(balance.settle(non_artifact, VariantType::Snv), Some(Label::Unlabeled));
         // high allele fraction artifacts are unlabeled, and allow no non-artifacts
         let high_af = PendingLabel::ProbableArtifact { low_allele_fraction: false };
-        assert_eq!(balance.settle(high_af, VariantType::Deletion), (Some(Label::Unlabeled), None));
-        assert_eq!(balance.settle(non_artifact, VariantType::Deletion).0, Some(Label::Unlabeled));
+        assert_eq!(balance.settle(high_af, VariantType::Deletion), Some(Label::Unlabeled));
+        assert_eq!(balance.settle(non_artifact, VariantType::Deletion), Some(Label::Unlabeled));
     }
 
     #[test]
     fn reverted_germline_variants() {
-        // their non-artifacts keep all their alt reads
-        let mut balance = TrainingBalance::new(1, false);
         let artifact = PendingLabel::ProbableArtifact { low_allele_fraction: true };
         let non_artifact = PendingLabel::NonArtifact { otherwise: None };
-        balance.settle(artifact, VariantType::Snv);
-        assert_eq!(balance.settle(non_artifact, VariantType::Snv), (Some(Label::Variant), None));
         // germline variants at their own allele fractions aren't non-artifacts
         assert_eq!(without_non_artifact(non_artifact), PendingLabel::Settled(None));
         let in_pon = PendingLabel::NonArtifact { otherwise: Some(Label::Artifact) };
@@ -366,12 +344,12 @@ mod tests {
 
     #[test]
     fn artifacts_are_left_out_when_too_many_await_non_artifacts() {
-        let mut balance = TrainingBalance::new(UNMATCHED_CAPACITY / 2, true);
+        let mut balance = TrainingBalance::new(UNMATCHED_CAPACITY / 2);
         let artifact = PendingLabel::ProbableArtifact { low_allele_fraction: true };
-        assert_eq!(balance.settle(artifact, VariantType::Snv).0, Some(Label::Artifact));
-        assert_eq!(balance.settle(artifact, VariantType::Snv).0, Some(Label::Artifact));
-        assert_eq!(balance.settle(artifact, VariantType::Snv).0, None);
-        assert_eq!(balance.settle(artifact, VariantType::Insertion).0, Some(Label::Artifact));
+        assert_eq!(balance.settle(artifact, VariantType::Snv), Some(Label::Artifact));
+        assert_eq!(balance.settle(artifact, VariantType::Snv), Some(Label::Artifact));
+        assert_eq!(balance.settle(artifact, VariantType::Snv), None);
+        assert_eq!(balance.settle(artifact, VariantType::Insertion), Some(Label::Artifact));
     }
 
     #[test]
