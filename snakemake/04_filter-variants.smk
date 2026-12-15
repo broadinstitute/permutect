@@ -135,6 +135,11 @@ rule filter_variants_permutect:
         # easy STR regions are of the reference that its name gives
         slippage=('--slippage_model ' + config['permutect']['slippage_model'])
                  if config['permutect'].get('slippage_model', '') != '' else '',
+        # the replication timing track of the reference, a bedGraph of the lateness of 10-kb bins from
+        # gs://permutect/replication-timing, with which the somatic prior of SNVs rises with lateness as much as the
+        # sample's SNVs say.  Without it, the somatic prior doesn't depend on position.
+        replication_timing=('--replication_timing ' + config['permutect']['replication_timing'])
+                           if config['permutect'].get('replication_timing', '') != '' else '',
         optargs=config['permutect']['filter_variants']['optargs'],
         ref=config['ref']['reference_filepath']
     benchmark:
@@ -166,7 +171,7 @@ rule filter_variants_permutect:
             --batch_size {params.batch} --num_workers {params.workers} --num_processes {threads} \
             --genomic_span $genomic_span \
             --proposal_stats {input.stats} \
-            {params.read_orientation} {params.slippage} \
+            {params.read_orientation} {params.slippage} {params.replication_timing} \
             {params.optargs}
 
         tar -cvf {output.tb} $tensorboard_dir && rm -r $tensorboard_dir
