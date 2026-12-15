@@ -1,0 +1,215 @@
+% The snakemake rules' configuration in Permutect v1.0.0, against v0.13.1, color-coded by what changed.
+% Build outside the repo, so that LaTeX's auxiliary files stay out of git, eg from the repo's root:
+%   pdflatex -output-directory "$TMPDIR" snakemake/docs/configuration.tex && cp "$TMPDIR/configuration.pdf" snakemake/docs/
+\documentclass[10pt]{article}
+\usepackage[letterpaper,landscape,hmargin=0.55in,vmargin=0.45in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[scaled=0.92]{helvet}
+\usepackage[scaled=0.95,noupquote]{inconsolata}
+\renewcommand{\familydefault}{\sfdefault}
+\usepackage{xcolor}
+\usepackage{array}
+\usepackage{longtable}
+\usepackage{booktabs}
+\usepackage[hidelinks]{hyperref}
+
+% Okabe-Ito colors, distinguishable with the common kinds of color blindness, and each status also has its own word
+\definecolor{new}{HTML}{0072B2}
+\definecolor{changed}{HTML}{D55E00}
+\definecolor{gone}{HTML}{8C8C8C}
+
+\setlength{\parindent}{0pt}
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.12}
+% Paragraph columns that start their paragraph at once, so that a \color at the start of a cell doesn't add a line
+% above it
+\newcolumntype{P}[1]{>{\raggedright\leavevmode}p{#1}}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash\leavevmode}p{#1}}
+
+% a config key or other literal text
+\newcommand{\cfg}[1]{\texttt{#1}}
+% struck through, for what is gone
+\newcommand{\strike}[1]{\leavevmode\begingroup\setbox0\hbox{#1}\rlap{\raisebox{0.5ex}{\rule{\wd0}{0.55pt}}}\box0\endgroup}
+
+% A row of the tables of config keys: key, what changed and what to do, in the color of its status.  A gone key is
+% struck through.
+\newcommand{\same}[3]{\cfg{#1} & same & #2 & #3 \\}
+\newcommand{\new}[3]{\color{new}\cfg{#1} & \color{new}\textbf{new} & \color{new}#2 & \color{new}#3 \\}
+\newcommand{\changed}[3]{\color{changed}\cfg{#1} & \color{changed}\textbf{changed} & \color{changed}#2 &
+    \color{changed}#3 \\}
+\newcommand{\moved}[3]{\color{changed}\cfg{#1} & \color{changed}\textbf{moved} & \color{changed}#2 &
+    \color{changed}#3 \\}
+\newcommand{\gone}[3]{\color{gone}\strike{\cfg{#1}} & \color{gone}\textbf{gone} & \color{gone}#2 & \color{gone}#3 \\}
+\newcommand{\group}[1]{\multicolumn{4}{@{}l}{\rule{0pt}{13pt}\textbf{#1}} \\}
+
+% a section heading, more compact than \section*'s
+\newcommand{\heading}[1]{\par\bigskip{\Large\bfseries #1}\par\smallskip}
+
+\newcommand{\keytable}{%
+    \begin{longtable}{@{}P{6.4cm} P{1.35cm} P{7.85cm} L{8.6cm}@{}}
+}
+
+\begin{document}
+
+{\LARGE\textbf{Permutect snakemake rules: the configuration in v1.0.0}}\par
+{\large Changes from v0.13.1, by config key \quad\textperiodcentered\quad branch \cfg{db\_snakemake},
+\cfg{snakemake/03\_call-variants.smk} and \cfg{snakemake/04\_filter-variants.smk} \quad\textperiodcentered\quad
+December 15, 2026}
+
+\medskip
+Permutect v1.0.0 has no GATK. \cfg{propose\_variants}, its Rust port of Mutect2, proposes the variants, bcftools and
+awk merge its scatters, and every rule runs in the Permutect v1.0.0 image. The rules keep their names and config keys,
+so a v0.13.1 \cfg{config.yaml} needs only the changes in color below. The pipeline diagram, \cfg{pipeline.pdf} beside
+this file, shows the same changes rule by rule.
+
+\medskip
+\fbox{\begin{tabular}{@{}l@{\hspace{5mm}}l@{\hspace{5mm}}l@{\hspace{5mm}}l@{\hspace{5mm}}l@{}}
+    \textbf{Key:} & \textbf{same}: keep the value & \color{new}\textbf{new}: v0.13.1 doesn't have it &
+    \color{changed}\textbf{changed}: the value must change, & \color{gone}\strike{\textbf{gone}}: no rule reads it; \\
+    & as it is & & \color{changed}or it means something else; & \color{gone}delete it \\
+    & & & \color{changed}\textbf{moved}: the same value, read & \\
+    & & & \color{changed}by another rule or tool &
+\end{tabular}}
+
+\heading{1\quad Config keys}
+
+\keytable
+\toprule
+\textbf{Key} & \textbf{Status} & \textbf{v0.13.1 $\rightarrow$ v1.0.0} & \textbf{What to do} \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+
+\group{Images and models}
+\changed{permutect.singularity}{The image of 4 rules (preprocessing, segmentation, the read orientation model and
+    filtering) $\rightarrow$ of every rule: the v1.0.0 image has \cfg{propose\_variants} and bcftools.}{Set to the
+    v1.0.0 image, \cfg{us.gcr.io/broad-dsde-methods/\allowbreak davidben/permutect:v1.0.0}.}
+\gone{gatk.singularity}{The GATK image of calling, merging, splitting and compressing $\rightarrow$ none.}{Delete.}
+\gone{gatk.jar}{GATK $\rightarrow$ none.}{Delete.}
+\changed{permutect.filter\_variants.\allowbreak permutect\_model}{The v0.12.2 artifact model $\rightarrow$ the
+    v1.0.0 model. v1.0.0 can't read older models.}{Set to \cfg{gs://permutect/permutect-models/\allowbreak
+    permutect-v1.0.0-artifact-model.pt}.}
+\changed{permutect.slippage\_model}{A model in \cfg{gs://permutect/\allowbreak slippage-models/} $\rightarrow$ a
+    re-learned model in \cfg{gs://permutect/\allowbreak slippage-models/v1.0.0/}.}{Set to the v1.0.0 model of the
+    samples' sequencing technology. Its name gives its reference, which must be the samples'; the only b37 model is
+    DREAM's.}
+\new{permutect.replication\_timing}{Optional: a replication timing track of the reference, with which the somatic
+    prior of SNVs rises with lateness as much as the sample's SNVs say. Without it, the prior doesn't depend on
+    position.}{Add, as the release does: \cfg{replication\_timing\_hg38\_10kb.bedgraph.gz} or
+    \cfg{replication\_timing\_b37\_10kb.bedgraph.gz} (table 3).}
+
+\group{Reference, intervals and scatters}
+\same{ref.reference\_filepath}{}{Keep. Its \cfg{.fai} index must be beside it.}
+\gone{ref.dict\_filepath}{The sequence dictionary of GATK's GatherPileupSummaries $\rightarrow$ none.}{Delete.}
+\moved{gatk.intervals}{Read by \cfg{scatter\_mutect2} (SplitIntervals) $\rightarrow$ by
+    \cfg{call\_variants\_mutect2}, as \cfg{propose\_variants}' \cfg{-L}.}{Keep: a Picard interval list or a BED file.}
+\moved{pipeline\_params.num\_scatters}{SplitIntervals' \cfg{-{}-scatter-count} $\rightarrow$ \cfg{propose\_variants}'
+    \cfg{-{}-scatter-count}: it divides the intervals itself, into scatters of nearly equal numbers of bases.}{Keep.
+    The WDL uses 5 for exomes and 20 for genomes.}
+\same{pipeline\_params.output\_directory}{}{Keep.}
+\gone{gatk.scatter}{The \cfg{optargs} and \cfg{resources} of \cfg{scatter\_mutect2}, which is gone.}{Delete.}
+
+\group{Calling: \cfg{call\_variants\_mutect2}, now \cfg{propose\_variants}}
+\same{gatk.germline\_resource}{}{Keep: the release's are unchanged (table 3).}
+\same{gatk.common\_biallelic\_vcf}{}{Keep: the release's are unchanged (table 3).}
+\same{gatk.dragstr}{}{Keep: optional.}
+\same{gatk.pon}{}{Keep: optional; the release runs without one.}
+\same{mask\_map (Snakefile)}{}{Keep: an optional mask per sample, for \cfg{-XL}.}
+\changed{gatk.mutect2.optargs}{GATK Mutect2's arguments $\rightarrow$ \cfg{propose\_variants}'.}{Keep only options of
+    \cfg{propose\_variants}, which takes Mutect2's names, with one dash or two, and rejects the rest, eg
+    \cfg{-{}-native-pair-hmm-threads} or \cfg{-{}-read-filter}. \cfg{propose\_variants -{}-help} lists them.}
+\changed{gatk.mutect2.resources.mem\_mb}{The Java heap plus 1 GB $\rightarrow$ the memory of
+    \cfg{propose\_variants}, which needs far less.}{Lower: the WDL gives each scatter 2 GB.}
+\changed{gatk.mutect2.resources.threads}{Unused by Mutect2's command $\rightarrow$ \cfg{propose\_variants}'
+    \cfg{-{}-threads}, on which it calls regions in parallel.}{2, as in the WDL, or more.}
+
+\group{Merging and splitting}
+\changed{gatk.gather.resources}{GATK's MergeVcfs, MergeMutectStats and GatherPileupSummaries $\rightarrow$ bcftools,
+    awk and cat.}{Lower: the WDL's MergeProposals has 1 GB and 1 CPU.}
+\gone{gatk.gather.optargs}{GATK's merging tools $\rightarrow$ none.}{Delete.}
+\changed{gatk.split\_multiallelics.\allowbreak resources}{bcftools and GATK's SelectVariants $\rightarrow$ bcftools
+    alone.}{Lower if you like: the WDL's has 4 GB and 1 CPU.}
+
+\group{Filtering}
+\same{permutect.ffpe\_samples}{}{Keep: these samples get a read orientation model.}
+\same{permutect.pcr\_samples}{}{Keep: these samples get \cfg{pre\_permutect\_filtering}'s hairpin filter.}
+\same{permutect.filter\_variants.\allowbreak batch\_size}{}{Keep: the release's is 2048.}
+\same{permutect.filter\_variants.\allowbreak num\_workers}{}{Keep: the WDL uses 2 with at least 4 CPUs, otherwise
+    0.}
+\same{permutect.filter\_variants.\allowbreak chunk\_size}{}{Keep: the rule reads it, but no tool gets it.}
+\same{permutect.filter\_variants.\allowbreak optargs}{}{Keep only flags you mean to set: the release passes none.}
+\same{permutect.filter\_variants.\allowbreak resources}{}{Keep. The WDL gives 4 CPUs, a T4 GPU and, in GB, 1 more
+    than the larger of 1.7 + 0.45 \texttimes{} the threads and 2.4 + 1.8 \texttimes{} the bgzipped dataset's GB.}
+\end{longtable}
+
+\clearpage
+\heading{2\quad What the rules do differently, beyond the config}
+
+\begin{longtable}{@{}P{6.4cm} P{1.35cm} L{16.65cm}@{}}
+\toprule
+\textbf{Rule} & \textbf{Status} & \textbf{v0.13.1 $\rightarrow$ v1.0.0} \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+\color{gone}\strike{\cfg{scatter\_mutect2}} & \color{gone}\textbf{gone} & \color{gone}GATK SplitIntervals
+    $\rightarrow$ none: \cfg{propose\_variants} scatters the intervals itself. \\
+\color{changed}\cfg{call\_variants\_mutect2} & \color{changed}\textbf{changed} & \color{changed}GATK Mutect2
+    $\rightarrow$ \cfg{propose\_variants}, with the release's arguments, in the Permutect image. It writes bgzipped
+    files: \cfg{.unfiltered.vcf} $\rightarrow$ \cfg{.unfiltered.vcf.gz} and \cfg{.tbi}, \cfg{.dataset.txt}
+    $\rightarrow$ \cfg{.dataset.txt.gz}. The normal: GetSampleName \cfg{-encode} and \cfg{-normal <name>}
+    $\rightarrow$ \cfg{-{}-normal-input <normal BAM>}. \\
+ & \color{new}\textbf{new} & \color{new}\cfg{-{}-scatter-count}, \cfg{-{}-scatter-index}, \cfg{-{}-threads}. \\
+ & \color{gone}\textbf{gone} & \color{gone}\strike{\cfg{-{}-linked-de-bruijn-graph}}: \cfg{propose\_variants}
+    assembles positionally. \strike{\cfg{-{}-read-filter PairedReadFilter}}: \cfg{propose\_variants} has no such
+    option, and the release passes neither. \\
+\color{changed}\cfg{gather\_metrics\_mutect2} & \color{changed}\textbf{changed} & \color{changed}GATK's MergeVcfs,
+    MergeMutectStats and GatherPileupSummaries $\rightarrow$ \cfg{bcftools concat} and \cfg{bcftools index}, an awk
+    sum of the stats, which now also tally the tumor's sequencing errors, an awk merge of the pileups, and \cfg{cat} of
+    the bgzipped datasets, as the WDL's MergeProposals and Concatenate do. \\
+\color{changed}\cfg{split\_multiallelics} & \color{changed}\textbf{changed} & \color{changed}\cfg{bcftools norm -m
+    -any -f <ref>}, then SelectVariants drops 13 annotations $\rightarrow$ \cfg{bcftools norm -m -any}: it only
+    splits, keeping the annotations and the alleles by which \cfg{filter\_variants} finds each record's datum. \\
+\cfg{permutect\_preprocess} & same & \cfg{pre\_permutect\_filtering}. \\
+\cfg{segment\_pileups} & same & \\
+\color{changed}\cfg{learn\_read\_orientation\_model} & \color{changed}\textbf{changed} & \color{changed}Memory: 1.35
+    GB plus 81 GB per GB of F1R2 counts, plus 1.5 GB $\rightarrow$ 38 GB per GB, as its EM now sums over cells rather
+    than sites. \\
+\color{changed}\cfg{filter\_variants\_permutect} & \color{changed}\textbf{changed} & \color{changed}New inputs,
+    below. \\
+ & \color{new}\textbf{new} & \color{new}\cfg{-{}-proposal\_stats}: the merged stats, whose tallies of the tumor's
+    sequencing errors give their overdispersion. \cfg{-{}-replication\_timing}: the track of the config key
+    \cfg{permutect.replication\_timing}, if any. \\
+\color{changed}\cfg{zip\_vcf} & \color{changed}\textbf{changed} & \color{changed}\cfg{bcftools view -Oz}
+    $\rightarrow$ \cfg{bcftools norm -f <ref> -Oz}: the left-alignment and trimming of alleles moved here from
+    \cfg{split\_multiallelics}, in the Permutect image. \\
+\end{longtable}
+
+\heading{3\quad The release's resources, from its release notes}
+
+\begin{longtable}{@{}P{6.4cm} P{1.35cm} L{16.65cm}@{}}
+\toprule
+\textbf{Config key} & \textbf{Status} & \textbf{v1.0.0} \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+\color{changed}\cfg{permutect.singularity} & \color{changed}\textbf{changed} &
+    \color{changed}\cfg{us.gcr.io/broad-dsde-methods/davidben/permutect:v1.0.0}, as a Singularity image \\
+\color{changed}\cfg{permutect.filter\_variants.\allowbreak permutect\_model} & \color{changed}\textbf{changed} &
+    \color{changed}\cfg{gs://permutect/permutect-models/permutect-v1.0.0-artifact-model.pt} \\
+\color{changed}\cfg{permutect.slippage\_model} & \color{changed}\textbf{changed} & \color{changed}a model in
+    \cfg{gs://permutect/slippage-models/v1.0.0/} \\
+\color{new}\cfg{permutect.replication\_timing} & \color{new}\textbf{new} &
+    \color{new}hg38: \cfg{gs://permutect/replication-timing/replication\_timing\_hg38\_10kb.bedgraph.gz}\newline
+    hg19: \cfg{gs://permutect/replication-timing/replication\_timing\_b37\_10kb.bedgraph.gz} \\
+\cfg{gatk.germline\_resource} & same & hg38:
+    \cfg{gs://permutect/germline-resources/dbsnp\_plus\_aou\_common-hg38-with-gnomad-mnvs-AF-only.vcf.gz}\newline
+    hg19: \cfg{gs://permutect/germline-resources/dbsnp-157-hg19-with-gnomad-mnvs-AF-only.vcf.gz} \\
+\cfg{gatk.common\_biallelic\_vcf} & same & hg38:
+    \cfg{gs://permutect/germline-resources/af-only-gnomad-4.1.0-hg38-biallelic-snps-gt-0\_02.vcf.gz}\newline
+    hg19: \cfg{gs://permutect/germline-resources/af-only-gnomad-hg19-biallelic-snps-gt-0\_02.vcf.gz} \\
+\end{longtable}
+
+\end{document}
