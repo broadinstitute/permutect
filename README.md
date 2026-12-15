@@ -14,7 +14,16 @@ Unlike the deep learning artifact model, the probabilistic model of biology does
 We strongly recommend running the pipeline from the [Permutect Terra workspace](https://app.terra.bio/#workspaces/broad-firecloud-dsde/Permutect).
 
 # Installation
-Permutect is available as a [Bioconda](https://bioconda.github.io/) package. We recommend installing it into an isolated environment:
+The best-supported way to run Permutect, and we think the easiest, is from its Docker image, which the Terra workspace's workflows also use.  Each release's image is us.gcr.io/broad-dsde-methods/davidben/permutect, tagged with the release's version:
+
+```bash
+docker pull us.gcr.io/broad-dsde-methods/davidben/permutect:v1.0.0
+docker run --rm us.gcr.io/broad-dsde-methods/davidben/permutect:v1.0.0 filter_variants --help
+```
+
+The image has every tool that the workflows run: the Python command line tools (`pre_permutect_filtering`, `filter_variants`, `train_artifact_model`, `preprocess_dataset`, `edit_dataset`, `segment_pileups`, `learn_read_orientation_model`, `learn_slippage_model`); the Rust tools in rust/propose_variants: `propose_variants`, the port of GATK's Mutect2; `concordance`, the port of GATK's Concordance; and `collect_str_slippage_counts`, the port of GATK's CollectSTRSlippageCounts; and bcftools.  Its PyTorch is built for CUDA 13.0: to use a GPU, run the container with `--gpus all` on a machine whose NVIDIA driver is at least version 580.
+
+Permutect is also available as a [Bioconda](https://bioconda.github.io/) package. We recommend installing it into an isolated environment:
 
 ```bash
 conda create -n permutect -c conda-forge -c bioconda permutect
@@ -27,9 +36,7 @@ Or, to install into an existing environment:
 conda install -c conda-forge -c bioconda permutect
 ```
 
-This installs the Python command line tools (`pre_permutect_filtering`, `filter_variants`, `train_artifact_model`, `preprocess_dataset`, `edit_dataset`, `segment_pileups`, `learn_read_orientation_model`, `learn_slippage_model`) along with all dependencies and, from version 1.0.0, the Rust tools in rust/propose_variants: `propose_variants`, the port of GATK's Mutect2; `concordance`, the port of GATK's Concordance; and `collect_str_slippage_counts`, the port of GATK's CollectSTRSlippageCounts.
-
-Every tool that the workflows run, along with bcftools, is also in Permutect's Docker image, us.gcr.io/broad-dsde-methods/davidben/permutect, whose tag for each release is listed under that [release](https://github.com/broadinstitute/permutect/releases).
+This installs the Python command line tools along with all dependencies and, from version 1.0.0, the Rust tools.
 
 To install from this repository instead, run `pip install .` from its root, which installs the Python tools and their dependencies (Python 3.10 or later), and build the Rust tools as rust/propose_variants/README.md describes.  The pixi environments of pixi.toml (below) provide both.
 
