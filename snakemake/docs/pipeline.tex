@@ -1,0 +1,159 @@
+% The snakemake rules' pipeline in Permutect v1.0.0, highlighting its changes from v0.13.1, in the colors of
+% configuration.tex.  Build outside the repo, so that LaTeX's auxiliary files stay out of git, eg from the repo's root:
+%   pdflatex -output-directory "$TMPDIR" snakemake/docs/pipeline.tex && cp "$TMPDIR/pipeline.pdf" snakemake/docs/
+\documentclass{article}
+\usepackage[paperwidth=43cm,paperheight=22.5cm,margin=0.8cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[scaled=0.92]{helvet}
+\usepackage[scaled=0.95,noupquote]{inconsolata}
+\renewcommand{\familydefault}{\sfdefault}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc}
+\pagestyle{empty}
+
+% the colors of configuration.tex
+\definecolor{new}{HTML}{0072B2}
+\definecolor{changed}{HTML}{D55E00}
+\definecolor{gone}{HTML}{8C8C8C}
+
+\newcommand{\cfg}[1]{\texttt{#1}}
+\newcommand{\strike}[1]{\leavevmode\begingroup\setbox0\hbox{#1}\rlap{\raisebox{0.5ex}{\rule{\wd0}{0.55pt}}}\box0\endgroup}
+% a rule's name, at the top of its box
+\newcommand{\rulename}[1]{{\normalsize\bfseries\ttfamily #1}\\[3pt]}
+\newcommand{\newtext}[1]{{\color{new}#1}}
+\newcommand{\changedtext}[1]{{\color{changed}#1}}
+\newcommand{\gonetext}[1]{{\color{gone}\strike{#1}}}
+
+\tikzset{
+    box/.style={draw, rounded corners=3pt, line width=1.1pt, align=left, inner sep=6pt, font=\small,
+        text width=#1},
+    box/.default=4.4cm,
+    same/.style={box=#1, draw=black},
+    same/.default=4.4cm,
+    changed/.style={box=#1, draw=changed},
+    changed/.default=4.4cm,
+    new/.style={box=#1, draw=new},
+    new/.default=4.4cm,
+    gone/.style={box=#1, draw=gone, dashed, text=gone},
+    gone/.default=4.4cm,
+    flow/.style={-{Stealth[length=7pt]}, line width=0.9pt},
+    newflow/.style={flow, draw=new},
+    goneflow/.style={flow, draw=gone, dashed},
+    label/.style={font=\footnotesize, align=left, inner sep=2pt},
+}
+
+\begin{document}
+\centering
+\begin{tikzpicture}
+
+% title and key
+\node[anchor=north west, align=left] at (0, 21) {%
+    {\huge\bfseries Permutect snakemake pipeline in v1.0.0}\\[4pt]
+    {\Large Changes from v0.13.1, rule by rule \quad\textperiodcentered\quad branch \cfg{db\_snakemake}
+    \quad\textperiodcentered\quad December 15, 2026}};
+\node[anchor=north west, align=left, font=\normalsize] at (0, 19.1) {%
+    Every rule runs in the Permutect v1.0.0 image (\cfg{permutect.singularity}). In v0.13.1, calling, merging,
+    splitting and compressing ran in the GATK image (\cfg{gatk.singularity}).\\
+    \cfg{configuration.pdf}, beside this file, lists the config keys.};
+\node[same=3.0cm, anchor=north west, font=\normalsize] at (26.0, 21) {unchanged};
+\node[changed=3.0cm, anchor=north west, font=\normalsize, text=changed] at (29.5, 21) {changed or moved};
+\node[new=3.0cm, anchor=north west, font=\normalsize, text=new] at (33.0, 21) {new};
+\node[gone=3.0cm, anchor=north west, font=\normalsize] at (36.5, 21) {\strike{gone}};
+\draw[flow] (26.1, 19.4) -- ++(1.6, 0) node[label, right] {data};
+\draw[newflow] (29.6, 19.4) -- ++(1.6, 0) node[label, right, text=new] {new data};
+\draw[goneflow] (33.1, 19.4) -- ++(1.6, 0) node[label, right, text=gone] {gone};
+
+% inputs from the config and the Snakefile
+\node[same=4.0cm] (inputs) at (2.3, 9.5) {%
+    {\large\bfseries Inputs}\\[3pt]
+    tumor and normal BAMs (\cfg{get\_sample\_bams})\\[2pt]
+    reference FASTA, with its \cfg{.fai}\\[2pt]
+    \gonetext{sequence dictionary}\\ \gonetext{\cfg{ref.dict\_filepath}}\\[2pt]
+    \changedtext{intervals (\cfg{gatk.intervals}), now read by \cfg{propose\_variants}}\\[2pt]
+    \changedtext{\cfg{num\_scatters}, now \cfg{propose\_variants}' \cfg{-{}-scatter-count}}\\[2pt]
+    germline resource, common SNPs\\[2pt]
+    optional: DRAGstr model, panel of normals, masks};
+
+% calling, merging
+\node[gone=3.6cm] (scatter) at (7.7, 15.4) {%
+    \rulename{\strike{scatter\_mutect2}}
+    \strike{GATK SplitIntervals}: \cfg{propose\_variants} divides the intervals itself};
+\node[changed=4.2cm] (call) at (7.7, 9.5) {%
+    \rulename{call\_variants\_mutect2}
+    {\color{changed}\textbf{\cfg{propose\_variants}}, Permutect's Rust port of Mutect2, on each of
+    \cfg{num\_scatters} scatters}\\[3pt]
+    \gonetext{GATK Mutect2}, \gonetext{GetSampleName}: the normal is \cfg{-{}-normal-input <BAM>}\\[3pt]
+    \newtext{new: \cfg{-{}-scatter-count}, \cfg{-{}-scatter-index}, \cfg{-{}-threads}}\\[3pt]
+    \gonetext{\cfg{-{}-linked-de-bruijn-graph}}\\ \gonetext{\cfg{-{}-read-filter}} \gonetext{\cfg{PairedReadFilter}}\\[3pt]
+    \changedtext{bgzipped VCF and dataset}};
+\node[changed=3.8cm] (merge) at (13.5, 9.5) {%
+    \rulename{gather\_metrics\_mutect2}
+    {\color{changed}\cfg{bcftools concat}, awk and \cfg{cat}}\\[3pt]
+    \gonetext{GATK MergeVcfs}\\
+    \gonetext{MergeMutectStats}\\
+    \gonetext{GatherPileupSummaries}\\[3pt]
+    the stats now also tally the tumor's sequencing errors};
+
+% the VCF's lane, the pileups' lane
+\node[changed=4.0cm] (split) at (19.8, 14.4) {%
+    \rulename{split\_multiallelics}
+    {\color{changed}\cfg{bcftools norm -m -any}: splits only, keeping \cfg{propose\_variants}' alleles}\\[3pt]
+    \gonetext{\cfg{-f <ref>}}: left-alignment, now in \cfg{zip\_vcf}\\ \gonetext{GATK SelectVariants}};
+\node[same=4.0cm] (pre) at (25.8, 14.4) {%
+    \rulename{permutect\_preprocess}
+    \cfg{pre\_permutect\_filtering}: the hairpin filter for \cfg{pcr\_samples}};
+\node[same=4.0cm] (segment) at (19.8, 7.4) {%
+    \rulename{segment\_pileups}
+    \cfg{segment\_pileups}: the germline model, contamination and segments};
+\node[changed=4.8cm] (lrom) at (26.0, 7.4) {%
+    \rulename{learn\_read\_orientation\_model}
+    \cfg{ffpe\_samples} only\\[3pt]
+    \changedtext{memory: 38 GB per GB of F1R2 counts, rather than 81}};
+
+% filtering and compressing
+\node[box=4.2cm, draw=black] (models) at (32.8, 15.4) {%
+    {\large\bfseries Models}\\[3pt]
+    \changedtext{artifact model: v1.0.0's}\\[2pt]
+    \changedtext{slippage model: from \cfg{slippage-models/v1.0.0/}}\\[2pt]
+    \newtext{replication timing track (\cfg{permutect.\allowbreak replication\_timing}): new, optional}};
+\node[changed=4.2cm, minimum height=5.0cm] (filter) at (32.8, 8.6) {%
+    \rulename{filter\_variants\_permutect}
+    \cfg{filter\_variants}\\[3pt]
+    \newtext{new: \cfg{-{}-proposal\_stats}}\\[2pt]
+    \newtext{new: \cfg{-{}-replication\_timing}}};
+\node[changed=3.7cm] (zip) at (38.8, 8.6) {%
+    \rulename{zip\_vcf}
+    {\color{changed}\cfg{bcftools norm -f <ref> -Oz}: left-aligns and trims the calls, as
+    \cfg{split\_multiallelics} did}\\[3pt]
+    \gonetext{\cfg{bcftools view -Oz}}};
+\node[same=3.7cm] (out) at (38.8, 3.4) {%
+    {\large\bfseries Outputs}\\[3pt]
+    \cfg{<sample>.filtered.vcf.gz} and its \cfg{.tbi}\\[2pt]
+    \cfg{tensorboard.tar}};
+
+% the flow
+\draw[flow] (inputs) -- (call);
+\draw[goneflow] (inputs.north) |- (scatter.west);
+\draw[goneflow] (scatter.south) -- (call.north);
+\draw[flow] (call) -- node[label, above, text width=1.4cm] {per scatter} (merge);
+\draw[flow] (merge.east) -- ++(0.5, 0) coordinate (fork) |- node[label, pos=0.75, above, align=center] {merged\\VCF}
+    (split.west);
+\draw[flow] (fork) |- node[label, pos=0.78, below] {pileups} (segment.west);
+\draw[flow] (split) -- node[label, above, text width=1.1cm, align=center] {split VCF} (pre);
+\draw[flow] (pre.east) -- ++(0.8, 0) |- node[label, pos=0.3, left] {pre-filtered\\VCF} ($(filter.west)+(0, 1.9)$);
+\draw[flow] (segment.north) |- node[label, pos=0.82, above] {germline model} ($(filter.west)+(0, 0.8)$);
+\draw[flow] (segment) -- node[label, below, text width=1.2cm, align=center] {germline\\model} (lrom);
+\draw[flow] (lrom.east) -- node[label, above, align=center] {read\\orientation\\model} (lrom.east -| filter.west);
+\draw[flow] (call.south) |- node[label, pos=0.85, below] {F1R2 counts of each scatter, for \cfg{ffpe\_samples}}
+    ($(lrom.south)+(0, -1.9)$) -- (lrom.south);
+\draw[flow] ($(merge.south)+(-0.6, 0)$) |- node[label, pos=0.7, below] {dataset, contigs table, stats (genomic
+    span)} ($(filter.south)+(-0.6, -4.4)$) -- ($(filter.south)+(-0.6, 0)$);
+\draw[newflow] ($(merge.south)+(0.6, 0)$) |- node[label, pos=0.7, above, text=new] {new: the stats, as
+    \cfg{-{}-proposal\_stats}} ($(filter.south)+(0.6, -3.5)$) -- ($(filter.south)+(0.6, 0)$);
+\draw[flow] (models) -- (filter);
+\draw[flow] (filter) -- node[label, above, text width=1.3cm, align=center] {filtered\\VCF} (zip);
+\draw[flow] (zip) -- (out);
+
+\end{tikzpicture}
+\end{document}
