@@ -165,6 +165,7 @@ rule filter_variants_permutect:
             --tensorboard_dir $tensorboard_dir \
             --batch_size {params.batch} --num_workers {params.workers} --num_processes {threads} \
             --genomic_span $genomic_span \
+            --proposal_stats {input.stats} \
             {params.read_orientation} {params.slippage} \
             {params.optargs}
 
