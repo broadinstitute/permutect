@@ -74,14 +74,17 @@ The public bucket gs://permutect has resources for these workflows:
 - germline-resources: germline resources with population allele frequencies, including gnomAD's multi-nucleotide variants, and common SNPs for segment_pileups, for hg38 and hg19, with a README
 - replication-timing: replication timing tracks for hg38 and b37
 
-# Building the Permutect Docker image
-First of all, I ought to say right now that all this engineering stuff is total voodoo to me copied from other people's example.  I have done my best to make it professional but I really have no idea what I'm doing.  Here is an overview of all the magical files in this repo that somehow work to make a docker image.
+# Development
 
-## pyproject.toml
-This is a list of required python packages along with the versions that will work.  It also tells pip where to look for command line programs and what names to give them.  Thus, for example, the main() method of permutect.tools.train_artifact_model becomes the command line program train_artifact_model.  If you want to build Permutect locally, instead of within a Docker image, you can run the terminal command "pip install ." from the root of this repo, which installs the Python tools.
+## Building and testing
+pyproject.toml lists Permutect's Python dependencies and its command line tools: for example, the main() method of permutect.tools.train_artifact_model becomes the command line program train_artifact_model.  pixi.toml defines [pixi](https://pixi.sh) environments with locked dependencies and tasks:
+- "pixi run test-unit" runs the Python tests.
+- "pixi run -e rust propose-variants-build", "propose-variants-test" and "propose-variants-lint" build, test and lint the Rust tools, as rust/propose_variants/README.md describes.
+- "pixi run -e wdl test-wdl" runs the WDL integration tests with Cromwell, on the Docker image that "pixi run -e wdl build-test-docker" builds.
 
-## pixi.toml
-For development, this defines [pixi](https://pixi.sh) environments with locked dependencies and tasks: "pixi run test-unit" runs the Python tests that CI runs, "pixi run -e rust propose-variants-test" the Rust tests, and "pixi run -e wdl test-wdl" the tests of the WDLs, with Cromwell and a Docker image.
+CI (.github/workflows) runs ruff and these tests, and checks that the Dockerfile's Rust binaries were built from the crate's current source.
 
-## Dockerfile
-This builds bcftools, installs Python and PyTorch for CUDA 13.0, adds the Linux builds of the Rust tools, and then uses pyproject.toml to install Permutect.  Rather than compiling the Rust tools, which rustc can't do reliably under the x86-64 emulation that building the image on Apple silicon needs, it downloads binaries from gs://permutect/propose-variants-builds, built from the commit that RUST_BUILD names.  To update them, build rust/propose_variants on Linux as its README says, upload the binaries there with the new commit in their names, and set RUST_BUILD and the line after it, the crate's source at that commit, which CI checks.  Pre-built public Docker images are listed under each Permutect release.
+## The Docker image
+The Dockerfile builds bcftools, installs Python and PyTorch for CUDA 13.0, adds the Linux builds of the Rust tools, and then uses pyproject.toml to install Permutect.  Rather than compiling the Rust tools, which rustc can't do reliably under the x86-64 emulation that building the image on Apple silicon needs, it downloads binaries from gs://permutect/propose-variants-builds, built from the commit that RUST_BUILD names.  So a change to rust/propose_variants needs new binaries: build the crate on Linux as its README says, upload the binaries there with the new commit in their names, and set RUST_BUILD and the line after it, the hash of the crate's source at that commit, which CI checks.
+
+docker_command.sh builds the image and pushes it to us.gcr.io/broad-dsde-methods/davidben/permutect.  Pre-built public Docker images are listed under each Permutect release.
