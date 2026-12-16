@@ -60,19 +60,30 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
 
-      # the CUDA base image takes several GB, and the tests need the built image loaded into Docker
+      # the CUDA build takes several GB, and the tests need the CPU-only build loaded into Docker
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
 
       - uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2  # v3.10.0
 
+      # the WDLs' tasks run without a GPU, on the CPU-only build of the image
       - name: Build Docker image
         uses: docker/build-push-action@14487ce63c7a62a4a324b0bfb37086795e31c6c1  # v6.16.0
         with:
           context: .
+          build-args: TORCH=cpu
           push: false
           load: true
           tags: permutect:wdl-test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # check that the CUDA build, for training on a GPU, builds too
+      - name: Build CUDA Docker image
+        uses: docker/build-push-action@14487ce63c7a62a4a324b0bfb37086795e31c6c1  # v6.16.0
+        with:
+          context: .
+          push: false
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
