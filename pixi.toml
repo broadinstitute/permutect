@@ -33,7 +33,7 @@ openjdk = "17.*"
 # "No coercion defined from '<image>' of type 'cromwell.backend.validation.Containers' to 'String?'"
 download-cromwell = { cmd = "mkdir -p .cromwell && curl -fsSL -o .cromwell/cromwell-91.jar https://github.com/broadinstitute/cromwell/releases/download/91/cromwell-91.jar", outputs = [".cromwell/cromwell-91.jar"] }
 # the CUDA base image only exists for linux/amd64, which Docker emulates on Apple silicon
-build-test-docker = "docker build --platform linux/amd64 -t permutect:wdl-test ."
+build-test-docker = "docker build --platform linux/amd64 --build-arg TORCH=cpu -t permutect:wdl-test ."
 # tests the image from build-test-docker unless PERMUTECT_TEST_DOCKER names another one
 test-wdl = { cmd = "pytest permutect/test/wdl -v", depends-on = ["download-cromwell"], env = { CROMWELL_JAR = ".cromwell/cromwell-91.jar" } }
 

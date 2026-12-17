@@ -116,7 +116,6 @@ workflow Permutect {
         Int batch_size = 2048
         # filter_variants' DataLoader workers, by default 2 if PermutectFiltering has at least 4 CPUs and none otherwise
         Int? num_workers
-        Int? gpu_count
         String? concordance_header
         # split each multi-nucleotide variant (MNV) into its constituent SNVs, eg to compare with a truth VCF that represents
         # MNVs that way.  concordance then evaluates the split VCF; output_vcf keeps the MNVs.
@@ -152,9 +151,8 @@ workflow Permutect {
         String? gcs_project_for_requester_pays
         String permutect_docker
         # Each task has its own preemptible input, the number of preemptible (spot) VMs to try on Google before a
-        # regular one: 3 for tasks that take minutes, 1 for ProposeVariants and SegmentPileups, which can take hours on
-        # genomes, 2 for Preprocess, and 0 for PermutectFiltering, since waiting for scarce preemptible GPUs could cost
-        # more time than they save money.
+        # regular one: 3 for tasks that take minutes, including PermutectFiltering, 1 for ProposeVariants and
+        # SegmentPileups, which can take hours on genomes, and 2 for Preprocess.
         Int? max_retries
     }
 
@@ -381,7 +379,6 @@ workflow Permutect {
                 proposal_stats = select_first([MergeProposals.merged_stats, ExtractProposals.proposal_stats]),
                 batch_size = batch_size,
                 num_workers = num_workers,
-                gpu_count = gpu_count,
                 num_spectrum_iterations = num_spectrum_iterations,
                 spectrum_learning_rate = spectrum_learning_rate,
                 spectrum_batch_size = spectrum_batch_size,
@@ -474,7 +471,6 @@ task PermutectFiltering {
         Int? spectrum_batch_size
         Int batch_size
         Int? num_workers
-        Int? gpu_count
         String? permutect_filtering_extra_args
         # With a truth VCF, [vcf, idx], concordance evaluates the filtered calls on the union of the intervals, or the
         # whole genome, less the masks, after splitting MNVs into SNVs with split_mnvs, and the summary gets a header
@@ -486,14 +482,20 @@ task PermutectFiltering {
         String? concordance_header
 
         String permutect_docker
-        Int preemptible = 0
+        Int preemptible = 3
         Int? max_retries
         Int? disk_space
         Int? cpu
+        String cpu_platform = "Intel Ice Lake"
         # memory in GB, which overrides the estimate below
         Int? mem
     }
 
+    # Filtering runs on CPUs only.  In December 2026, with 4 vCPUs (N2, Intel Ice Lake) it took as long as on a T4 with
+    # 4 vCPUs (N1), within 6%, for genomes of up to 1.8 million candidate variants, and 26% longer for 2.2 million, at a
+    # fifth to two fifths of the cost: the GPU sped up the artifact model and the spectra, but N2's CPUs did the rest
+    # faster, and a VM without a GPU starts 2 minutes sooner.  8 vCPUs were faster than the T4 on every genome, at a third
+    # to a half of its cost.
     Int num_cpus = select_first([cpu, 4])
     # In filtering a WGS on a T4 with 4 vCPUs (December 2026), the artifact model's pass over the test data took 21 s with
     # 2 DataLoader workers, 21 s with 3 or 4, 26 s with 1 and 38 s with none; in training, too, 2 were as fast as more.
@@ -579,12 +581,7 @@ task PermutectFiltering {
         preemptible: preemptible
         maxRetries: select_first([max_retries, 0])
         cpu: num_cpus
-        gpuType: "nvidia-tesla-t4"
-        gpuCount: select_first([gpu_count, 1])
-        # at least the driver that the docker image's CUDA needs.  Cromwell on Google Batch, and so Terra, ignores this
-        # and installs Batch's default driver.
-        nvidiaDriverVersion: "580.65.06"
-        zones : ["us-central1-a", "us-central1-b", "us-central1-c"]
+        cpuPlatform: cpu_platform
     }
 
     output {
