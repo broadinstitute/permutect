@@ -1,4 +1,5 @@
 import contextlib
+import gzip
 import io
 import math
 import random
@@ -550,6 +551,33 @@ def test_filtering_with_context_dependent_artifact_priors(tmp_path):
         # distinct values, counting those within the VCF's rounding of each other as one
         values = sorted(artifact_log_priors[variant_type])
         assert sum(b - a > 0.01 for a, b in zip(values, values[1:])) + 1 <= NUM_PRIOR_STRATA
+
+
+def test_filtering_an_empty_dataset_gives_every_record_no_posterior(tmp_path):
+    # eg propose_variants on a few targeted sites without a candidate variant: an empty test dataset, and VCF records,
+    # if any, without data
+    dataset = tmp_path / "dataset.txt.gz"
+    with gzip.open(dataset, "wt"):
+        pass
+    records = [
+        vcf_line("A", "T", pos=100, info="POPAF=4.0") + "\tAD\t10,0\t9,0",
+        vcf_line("C", "G", pos=200, info="POPAF=4.0") + "\tAD\t8,0\t5,2",
+    ]
+    input_vcf = tmp_path / "input.vcf"
+    input_vcf.write_text(TUMOR_NORMAL_VCF_HEADER + "".join(record + "\n" for record in records))
+    args = {
+        constants.INPUT_NAME: str(input_vcf),
+        constants.TEST_DATASET_NAME: str(dataset),
+        constants.CONTIGS_TABLE_NAME: HG38_CONTIGS_TABLE,
+        constants.OUTPUT_NAME: str(tmp_path / "output.vcf"),
+        constants.TENSORBOARD_DIR_NAME: str(tmp_path / "tensorboard"),
+    }
+    filter_variants.main_without_parsing(parse_filtering_arguments(args))
+
+    assert [record_filters(v) for v in cyvcf2.VCF(args[constants.OUTPUT_NAME])] == [
+        {filter_variants.FILTER_NAMES[Call.SEQ_ERROR]},
+        {filter_variants.NO_POSTERIOR_FILTER},
+    ]
 
 
 def write_chr20_replication_timing_track(path, chr20_length: int = 64444167):
