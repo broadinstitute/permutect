@@ -38,7 +38,7 @@ Or, to install into an existing environment:
 conda install -c conda-forge -c bioconda permutect
 ```
 
-This installs the command line tools (`pre_permutect_filtering`, `filter_variants`, `train_artifact_model`, `preprocess_dataset`, `edit_dataset`, `segment_pileups`, `learn_read_orientation_model`, `learn_slippage_model`) along with all dependencies and, from version 1.0.0, the Rust tools.
+This installs the command line tools (`pre_permutect_filtering`, `filter_variants`, `train_artifact_model`, `preprocess_dataset`, `edit_dataset`, `segment_pileups`, `learn_read_orientation_model`, `learn_slippage_model`) along with all dependencies and, from version 1.0.0, the Rust tools `propose_variants`, `concordance` and `collect_str_slippage_counts`.  Bioconda builds the Rust tools for Linux on x86-64 and for macOS on Intel and Apple silicon, but not for Linux on ARM.  On a Mac the tools run on the CPU.
 
 To install from this repository instead, run `pip install .` from its root, which installs the Python tools and their dependencies (Python 3.10 or later), and build the Rust tools as rust/propose_variants/README.md describes.  The pixi environments of pixi.toml (below) provide both.
 
