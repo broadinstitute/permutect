@@ -457,6 +457,39 @@ def make_filtered_vcf(
         num_processes=num_processes,
     )
 
+    def make_posterior_model() -> PosteriorModel:
+        return PosteriorModel(
+            initial_log_variant_prior,
+            initial_log_artifact_prior,
+            no_germline_mode=no_germline_mode,
+            device=device,
+            germline_model=germline_model,
+            context_dependent_artifact_priors=context_dependent_artifact_priors,
+            read_orientation_model=read_orientation_model,
+            slippage_model=slippage_model,
+            seq_error_dispersion=seq_error_dispersion,
+            replication_timing_track=replication_timing_track,
+        )
+
+    if len(annotated_dataset) == 0:
+        # eg propose_variants on a few targeted sites without a candidate variant.  There is nothing to fit the spectra
+        # to, and the VCF's records, if any, have no posteriors, so that those without tumor alt reads are filtered as
+        # sequencing errors, as always.
+        print("The test dataset is empty, so no variant gets a Permutect posterior")
+        summary_writer = SummaryWriter(tensorboard_dir)
+        apply_filtering_to_vcf(
+            input_vcf,
+            output_vcf,
+            contig_index_to_name_map,
+            error_probability_thresholds={},
+            posterior_loader=[],
+            posterior_model=make_posterior_model(),
+            summary_writer=summary_writer,
+            germline_mode=germline_mode,
+        )
+        summary_writer.close()
+        return
+
     model.assert_compatible(annotated_dataset)
 
     # optional test-time domain adaptation
@@ -472,18 +505,7 @@ def make_filtered_vcf(
         )
         summary_writer.close()
 
-    posterior_model = PosteriorModel(
-        initial_log_variant_prior,
-        initial_log_artifact_prior,
-        no_germline_mode=no_germline_mode,
-        device=device,
-        germline_model=germline_model,
-        context_dependent_artifact_priors=context_dependent_artifact_priors,
-        read_orientation_model=read_orientation_model,
-        slippage_model=slippage_model,
-        seq_error_dispersion=seq_error_dispersion,
-        replication_timing_track=replication_timing_track,
-    )
+    posterior_model = make_posterior_model()
     posterior_data = make_posterior_data(
         annotated_dataset=annotated_dataset,
         model=model,
