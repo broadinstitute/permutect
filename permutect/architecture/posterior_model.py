@@ -20,6 +20,8 @@ from permutect.architecture.replication_timing import ReplicationTimingTrack
 from permutect.architecture.spectra.posterior_model_spectra import LEARNED_CALLS
 from permutect.architecture.spectra.posterior_model_spectra import PosteriorModelSpectra
 from permutect.architecture.spectra.seq_error_dispersion import SeqErrorDispersion
+from permutect.architecture.spectra.somatic_spectrum import DEFAULT_SOMATIC_BACKGROUND_BETA
+from permutect.architecture.spectra.somatic_spectrum import DEFAULT_SOMATIC_BACKGROUND_WEIGHT
 from permutect.data.batch import Batch
 from permutect.data.batch import BatchIndices
 from permutect.data.batches_on_device import batches_on_device
@@ -295,6 +297,8 @@ class PosteriorModel(torch.nn.Module):
         context_dependent_artifact_priors: bool = DEFAULT_CONTEXT_DEPENDENT_ARTIFACT_PRIORS,
         seq_error_dispersion: SeqErrorDispersion = None,
         replication_timing_track: ReplicationTimingTrack = None,
+        somatic_background_weight: float = DEFAULT_SOMATIC_BACKGROUND_WEIGHT,
+        somatic_background_beta: float = DEFAULT_SOMATIC_BACKGROUND_BETA,
     ):
         """
         :param germline_model: from segment_pileups, for germline likelihoods.  Without one, the MAF is 1/2
@@ -308,6 +312,8 @@ class PosteriorModel(torch.nn.Module):
         likelihood of an SNV's alt reads as errors.  Without one, it's Mutect2's alone.
         :param replication_timing_track: a track for factors of the somatic prior (ReplicationTimingPrior), with the data's
         contigs bound.  Without one, the somatic prior doesn't depend on position.
+        :param somatic_background_weight: the weight of the somatic spectrum's background component
+        :param somatic_background_beta: the b of the somatic background's Beta(1, b) allele fraction density (1 is flat)
         """
         super(PosteriorModel, self).__init__()
 
@@ -317,7 +323,13 @@ class PosteriorModel(torch.nn.Module):
 
         slippage_model = SlippageModel() if slippage_model is None else slippage_model
         self.spectra = PosteriorModelSpectra(
-            germline_model, self._device, read_orientation_model, slippage_model, seq_error_dispersion
+            germline_model,
+            self._device,
+            read_orientation_model,
+            slippage_model,
+            seq_error_dispersion,
+            somatic_background_weight=somatic_background_weight,
+            somatic_background_beta=somatic_background_beta,
         )
         self.priors = PosteriorModelPriors(
             variant_log_prior,

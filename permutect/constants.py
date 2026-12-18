@@ -73,6 +73,8 @@ REPLICATION_TIMING_NAME = "replication_timing"
 GERMLINE_MODE_NAME = "germline_mode"
 NO_GERMLINE_MODE_NAME = "no_germline_mode"
 NO_CONTEXT_DEPENDENT_ARTIFACT_PRIORS_NAME = "no_context_dependent_artifact_priors"
+SOMATIC_BACKGROUND_WEIGHT_NAME = "somatic_background_weight"
+SOMATIC_BACKGROUND_BETA_NAME = "somatic_background_beta"
 RECALL_WEIGHT_NAME = "recall_weight"
 
 # arguments for segment_pileups

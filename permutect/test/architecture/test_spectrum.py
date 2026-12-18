@@ -14,6 +14,7 @@ from permutect.architecture.spectra.artifact_spectra import MAX_BETA_PARAMETER
 from permutect.architecture.spectra.artifact_spectra import MAX_CONCENTRATION
 from permutect.architecture.spectra.artifact_spectra import ArtifactSpectra
 from permutect.architecture.spectra.normal_artifact_spectrum import NormalArtifactSpectrum
+from permutect.architecture.spectra.somatic_spectrum import DEFAULT_SOMATIC_BACKGROUND_WEIGHT
 from permutect.architecture.spectra.somatic_spectrum import HIGH_PEAK
 from permutect.architecture.spectra.somatic_spectrum import LOW_PEAK
 from permutect.architecture.spectra.somatic_spectrum import MAX_PEAK_CONCENTRATION
@@ -178,6 +179,36 @@ def test_the_peaks_are_unimodal_at_any_concentration():
             assert torch.allclose(((alpha - 1) / (alpha + beta - 2))[interior], modes[interior], atol=1e-6)
     alpha, beta = peak_beta_parameters(modes, torch.tensor(2.0))
     assert torch.allclose(alpha, torch.ones_like(alpha)) and torch.allclose(beta, torch.ones_like(beta))
+
+
+def test_somatic_background_weight_is_a_floor():
+    # the flat background's likelihood is 1 / (depth + 1) at any alt count, so the somatic likelihood is at least the
+    # background weight times that, however far the alt count is from the learned clusters
+    depths, mafs = torch.full((5,), 300.0), torch.full((5,), 0.5)
+    alt_counts = torch.tensor([0.0, 40.0, 100.0, 150.0, 300.0])
+    for weight in (DEFAULT_SOMATIC_BACKGROUND_WEIGHT, 1e-2):
+        spectrum = SomaticSpectrum(num_components=3, background_weight=weight)
+        assert math.isclose(spectrum.log_background_weight.item(), math.log(weight), rel_tol=1e-6)
+        log_lks = spectrum.forward(depths, alt_counts, mafs)
+        assert torch.all(log_lks >= math.log(weight) - torch.log(depths + 1) - 1e-5)
+
+
+def test_somatic_background_beta_falls_toward_allele_fraction_one():
+    # a Beta(1, b) background is broad over somatic allele fractions but goes to 0 at allele fraction 1, where novel
+    # homozygous germline variants are (MD-54).  With all n reads alt, Beta(1, 3) gives 6 / ((n + 1)(n + 2)(n + 3))
+    # against the flat background's 1 / (n + 1).
+    depths, alt_counts = torch.full((3,), 25.0), torch.tensor([4.0, 12.0, 25.0])
+
+    def background_log_lks(spectrum):
+        return beta_binomial_log_lk(
+            n=depths, k=alt_counts, alpha=spectrum.background_alpha, beta=spectrum.background_beta
+        )
+
+    flat = background_log_lks(SomaticSpectrum(num_components=3))
+    shaped = background_log_lks(SomaticSpectrum(num_components=3, background_beta=3.0))
+    assert torch.allclose(flat, torch.full_like(flat, -math.log(26)))
+    assert shaped[0] > shaped[1] > shaped[2]
+    assert math.isclose((shaped[2] - flat[2]).item(), math.log(6 / (27 * 28)), rel_tol=1e-5)
 
 
 def test_artifact_spectra_concentrations_are_bounded():

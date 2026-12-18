@@ -22,6 +22,8 @@ from permutect.architecture.posterior_model import PosteriorModel
 from permutect.architecture.posterior_model_priors import DEFAULT_CONTEXT_DEPENDENT_ARTIFACT_PRIORS
 from permutect.architecture.replication_timing import ReplicationTimingTrack
 from permutect.architecture.spectra.seq_error_dispersion import SeqErrorDispersion
+from permutect.architecture.spectra.somatic_spectrum import DEFAULT_SOMATIC_BACKGROUND_BETA
+from permutect.architecture.spectra.somatic_spectrum import DEFAULT_SOMATIC_BACKGROUND_WEIGHT
 from permutect.data import plain_text_data
 from permutect.data.batch import Batch
 from permutect.data.batches_on_device import batches_on_device
@@ -291,6 +293,20 @@ def parse_arguments(argv=None):
         help="flag for one artifact prior for all SNVs, rather than SNV artifact priors that depend on the substitution "
         "and its flanking bases, learned per sample like the somatic SNV priors",
     )
+    parser.add_argument(
+        "--" + constants.SOMATIC_BACKGROUND_WEIGHT_NAME,
+        type=float,
+        default=DEFAULT_SOMATIC_BACKGROUND_WEIGHT,
+        help="weight of the somatic allele fraction spectrum's background component, the floor of the somatic "
+        "likelihood between its learned clusters",
+    )
+    parser.add_argument(
+        "--" + constants.SOMATIC_BACKGROUND_BETA_NAME,
+        type=float,
+        default=DEFAULT_SOMATIC_BACKGROUND_BETA,
+        help="b >= 1 of the somatic background's Beta(1, b) allele fraction density: 1 is flat, and a larger b lowers the "
+        "background toward allele fraction 1, where novel homozygous germline variants are",
+    )
     add_num_processes_to_parser(parser)
     return parser.parse_args(argv)
 
@@ -373,6 +389,8 @@ def main_without_parsing(args):
         recall_weight=getattr(args, constants.RECALL_WEIGHT_NAME),
         no_germline_mode=getattr(args, constants.NO_GERMLINE_MODE_NAME),
         context_dependent_artifact_priors=not getattr(args, constants.NO_CONTEXT_DEPENDENT_ARTIFACT_PRIORS_NAME),
+        somatic_background_weight=getattr(args, constants.SOMATIC_BACKGROUND_WEIGHT_NAME),
+        somatic_background_beta=getattr(args, constants.SOMATIC_BACKGROUND_BETA_NAME),
         germline_model=load_germline_model(getattr(args, constants.GERMLINE_MODEL_NAME)),
         read_orientation_model=load_read_orientation_model(
             getattr(args, constants.READ_ORIENTATION_MODEL_NAME), getattr(args, constants.INPUT_NAME)
@@ -404,6 +422,8 @@ def make_filtered_vcf(
     recall_weight: float = 1.0,
     no_germline_mode: bool = False,
     context_dependent_artifact_priors: bool = DEFAULT_CONTEXT_DEPENDENT_ARTIFACT_PRIORS,
+    somatic_background_weight: float = DEFAULT_SOMATIC_BACKGROUND_WEIGHT,
+    somatic_background_beta: float = DEFAULT_SOMATIC_BACKGROUND_BETA,
     germline_model: GermlineModel = None,
     read_orientation_model: ReadOrientationModel = None,
     slippage_model: SlippageModel = None,
@@ -428,6 +448,8 @@ def make_filtered_vcf(
     :param germline_het_logit_reference, min_germline_hets, min_germline_het_logit_shift: the reference median logit of
         germline hets, the fewest hets that shift the artifact logits, and the least shift, in
         PosteriorModel.learn_priors_and_spectra
+    :param somatic_background_weight: the weight of the somatic spectrum's background component
+    :param somatic_background_beta: the b of the somatic background's Beta(1, b) allele fraction density (1 is flat)
     """
     # the same random choices in every run, such as the order of the data in fitting the spectra
     seed_random_number_generators()
@@ -465,6 +487,8 @@ def make_filtered_vcf(
             device=device,
             germline_model=germline_model,
             context_dependent_artifact_priors=context_dependent_artifact_priors,
+            somatic_background_weight=somatic_background_weight,
+            somatic_background_beta=somatic_background_beta,
             read_orientation_model=read_orientation_model,
             slippage_model=slippage_model,
             seq_error_dispersion=seq_error_dispersion,
