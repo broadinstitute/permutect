@@ -517,6 +517,20 @@ where BB is the beta-binomial.  The normal's reads thus update the prior of the 
 
 \begin{figure*}[tbp]
   \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-truth.pdf}
+  \caption{\textbf{\reporttitle{seqc2-truth}.} Indel $F_1$ score of each caller on the SEQC2 data sets, pooled over each data set's pairs, against SEQC2's truth set (v1.2.1; hollow points) and against the corrected truth used in every other figure (filled points), tumor-normal and tumor-only.  The FFPE samples come from another culture of the cell line and get their own corrections.  DeepSomatic, which was trained on these samples, is compared on chromosome 1 in Figure~\ref{fig:seqc2-truth-chr1}.  \reportmissing{seqc2-truth}}
+  \label{fig:seqc2-truth}
+\end{figure*}
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/seqc2-truth-chr1.pdf}
+  \caption{\textbf{\reporttitle{seqc2-truth-chr1}.} As Figure~\ref{fig:seqc2-truth}, on chromosome 1 only, which DeepSomatic's training held out, with DeepSomatic.  \reportmissing{seqc2-truth-chr1}}
+  \label{fig:seqc2-truth-chr1}
+\end{figure*}
+
+\begin{figure*}[tbp]
+  \centering
   \includegraphics[scale=0.98]{Figures/report/smaht-colo829blt50-chr1.pdf}
   \caption{\textbf{\reporttitle{smaht-colo829blt50-chr1}.} As Figure~\ref{fig:smaht-colo829blt50}, on chromosome 1 only, with every caller, including those run on chromosome 1 only.  \reportmissing{smaht-colo829blt50-chr1}}
   \label{fig:smaht-colo829blt50-chr1}
