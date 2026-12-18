@@ -10,6 +10,8 @@ from permutect.architecture.posterior_model_priors import str_annotations
 from permutect.architecture.spectra.artifact_spectra import ArtifactSpectra
 from permutect.architecture.spectra.normal_artifact_spectrum import NormalArtifactSpectrum
 from permutect.architecture.spectra.seq_error_dispersion import SeqErrorDispersion
+from permutect.architecture.spectra.somatic_spectrum import DEFAULT_SOMATIC_BACKGROUND_BETA
+from permutect.architecture.spectra.somatic_spectrum import DEFAULT_SOMATIC_BACKGROUND_WEIGHT
 from permutect.architecture.spectra.somatic_spectrum import SomaticSpectrum
 from permutect.data.batch import Batch
 from permutect.data.datum import Data
@@ -61,6 +63,8 @@ class PosteriorModelSpectra(nn.Module):
         read_orientation_model: ReadOrientationModel = None,
         slippage_model: SlippageModel = None,
         seq_error_dispersion: SeqErrorDispersion = None,
+        somatic_background_weight: float = DEFAULT_SOMATIC_BACKGROUND_WEIGHT,
+        somatic_background_beta: float = DEFAULT_SOMATIC_BACKGROUND_BETA,
     ):
         super(PosteriorModelSpectra, self).__init__()
 
@@ -75,7 +79,9 @@ class PosteriorModelSpectra(nn.Module):
         self.slippage_model = SlippageModel() if slippage_model is None else slippage_model
 
         # TODO introduce parameters class so that num_components is not hard-coded
-        self.somatic_spectrum = SomaticSpectrum(num_components=5)
+        self.somatic_spectrum = SomaticSpectrum(
+            num_components=5, background_weight=somatic_background_weight, background_beta=somatic_background_beta
+        )
         self.artifact_spectra = ArtifactSpectra()
         self.normal_artifact_spectra = NormalArtifactSpectrum()
 

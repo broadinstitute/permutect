@@ -39,6 +39,16 @@ INITIAL_PEAK_CONCENTRATION = 300.0
 # sequencing errors are.  The other two shapes' weights are renormalized there.
 MIN_LOW_PEAK_MAF = 0.05
 
+# the default weight of the somatic spectrum's background component (MD-54).  At high depth it is the floor of the
+# somatic likelihood between the learned clusters, which in a sample with few somatic variants can filter real ones.
+# With the default b = 3 below, 5e-3 gives the background a flat 1e-2's density at allele fraction 0.15.
+DEFAULT_SOMATIC_BACKGROUND_WEIGHT = 5e-3
+
+# the default b of the background's Beta(1, b) allele fraction density; 1 is flat.  A larger b keeps the background broad
+# over somatic allele fractions but takes it to 0 at allele fraction 1, where a novel homozygous germline variant, whose
+# germline prior is tiny, would otherwise pass as somatic (MD-54).
+DEFAULT_SOMATIC_BACKGROUND_BETA = 3.0
+
 
 def peak_beta_parameters(modes, kappa):
     """
@@ -80,10 +90,16 @@ class SomaticSpectrum(Spectrum):
     The parameters are the cell fractions c_k and their weights, the three shapes' weights, and kappa.
 
     The background component DOES NOT have learned parameters because it represents not a biological property but rather
-    a fudge factor for small CNVs we may have missed.  Its likelihood is a broad beta binomial.
+    a fudge factor for small CNVs we may have missed.  Its likelihood is a broad beta binomial, Beta(1, b): flat for b = 1,
+    and lower toward allele fraction 1 for b > 1.
     """
 
-    def __init__(self, num_components: int):
+    def __init__(
+        self,
+        num_components: int,
+        background_weight: float = DEFAULT_SOMATIC_BACKGROUND_WEIGHT,
+        background_beta: float = DEFAULT_SOMATIC_BACKGROUND_BETA,
+    ):
         super(SomaticSpectrum, self).__init__()
         self.K = num_components
 
@@ -98,13 +114,13 @@ class SomaticSpectrum(Spectrum):
         self.log_weights_k = Parameter(torch.log(torch.square(self.cf_k.detach())))
         parametrize.register_parametrization(self, "log_weights_k", LogWeights())
 
-        # TODO: this is an arbitrary guess
-        background_weight = 0.0001
+        assert 0 < background_weight < 1, "the background weight is a probability"
+        assert background_beta >= 1, "a background beta below 1 would put the background's density at allele fraction 1"
         self.log_background_weight = Buffer(log(torch.tensor(background_weight)))
         self.log_non_background_weight = Buffer(log(torch.tensor(1 - background_weight)))
 
         self.background_alpha = Buffer(torch.tensor([1]))
-        self.background_beta = Buffer(torch.tensor([1]))
+        self.background_beta = Buffer(torch.tensor([float(background_beta)]))
 
         # equal weights, so that each shape has the gradient to grow or shrink
         self.log_shape_weights_s = Parameter(torch.full((NUM_SHAPES,), -math.log(NUM_SHAPES)))
