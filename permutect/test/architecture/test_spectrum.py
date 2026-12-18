@@ -110,8 +110,8 @@ def test_undetected_per_variant_matches_binomial_sums(min_alt_count):
 
 
 def test_the_uniform_shape_alone_is_the_plain_uniform_spectrum():
-    # with all the shape weight on the uniform, each component is c_k Uniform[f, 1 - f]
-    spectrum = SomaticSpectrum(num_components=3)
+    # with all the shape weight on the uniform, each component is c_k Uniform[f, 1 - f]; the background is flat at 1e-4
+    spectrum = SomaticSpectrum(num_components=3, background_weight=1e-4, background_beta=1.0)
     with torch.no_grad():
         spectrum.parametrizations.log_shape_weights_s.original.copy_(torch.tensor([-100.0, -100.0, 0.0]))
     depths = torch.tensor([30.0, 100.0, 50.0, 200.0])
@@ -187,7 +187,7 @@ def test_somatic_background_weight_is_a_floor():
     depths, mafs = torch.full((5,), 300.0), torch.full((5,), 0.5)
     alt_counts = torch.tensor([0.0, 40.0, 100.0, 150.0, 300.0])
     for weight in (DEFAULT_SOMATIC_BACKGROUND_WEIGHT, 1e-2):
-        spectrum = SomaticSpectrum(num_components=3, background_weight=weight)
+        spectrum = SomaticSpectrum(num_components=3, background_weight=weight, background_beta=1.0)
         assert math.isclose(spectrum.log_background_weight.item(), math.log(weight), rel_tol=1e-6)
         log_lks = spectrum.forward(depths, alt_counts, mafs)
         assert torch.all(log_lks >= math.log(weight) - torch.log(depths + 1) - 1e-5)
@@ -204,7 +204,7 @@ def test_somatic_background_beta_falls_toward_allele_fraction_one():
             n=depths, k=alt_counts, alpha=spectrum.background_alpha, beta=spectrum.background_beta
         )
 
-    flat = background_log_lks(SomaticSpectrum(num_components=3))
+    flat = background_log_lks(SomaticSpectrum(num_components=3, background_beta=1.0))
     shaped = background_log_lks(SomaticSpectrum(num_components=3, background_beta=3.0))
     assert torch.allclose(flat, torch.full_like(flat, -math.log(26)))
     assert shaped[0] > shaped[1] > shaped[2]

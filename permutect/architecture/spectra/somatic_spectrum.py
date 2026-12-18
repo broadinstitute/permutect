@@ -41,12 +41,13 @@ MIN_LOW_PEAK_MAF = 0.05
 
 # the default weight of the somatic spectrum's background component (MD-54).  At high depth it is the floor of the
 # somatic likelihood between the learned clusters, which in a sample with few somatic variants can filter real ones.
-DEFAULT_SOMATIC_BACKGROUND_WEIGHT = 1e-4
+# With the default b = 3 below, 5e-3 gives the background a flat 1e-2's density at allele fraction 0.15.
+DEFAULT_SOMATIC_BACKGROUND_WEIGHT = 5e-3
 
 # the default b of the background's Beta(1, b) allele fraction density; 1 is flat.  A larger b keeps the background broad
 # over somatic allele fractions but takes it to 0 at allele fraction 1, where a novel homozygous germline variant, whose
 # germline prior is tiny, would otherwise pass as somatic (MD-54).
-DEFAULT_SOMATIC_BACKGROUND_BETA = 1.0
+DEFAULT_SOMATIC_BACKGROUND_BETA = 3.0
 
 
 def peak_beta_parameters(modes, kappa):
