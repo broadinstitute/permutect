@@ -90,6 +90,10 @@ workflow Permutect {
         # a truth VCF, which labels propose_variants' dataset, whether the training dataset or the test dataset, and
         # with which concordance evaluates Permutect's calls.  It's genuinely optional and may be left unset.
         Array[File]? truth_vcf
+        # real variants that truth_vcf misses, such as alleles that long reads confirm outside its confident regions.
+        # Where truth_vcf would make one an artifact of a training dataset, propose_variants makes it a non-artifact at
+        # its own allele fraction instead.  Test datasets and concordance don't use it.
+        Array[File] truth_supplement_vcf = []
         # alleles that propose_variants force-calls, as GATK's --alleles does: it calls them whatever their evidence.
         # Records with filters other than PASS are force-called only with force_call_filtered_alleles.
         Array[File] force_call_vcf = []
@@ -176,7 +180,7 @@ workflow Permutect {
     # keeps the other elements, and select_all collects them.  Keep given_arrays and the indices into nonblank below in
     # the same order.
     Array[Array[File]] given_arrays = [primary_bam, control_bam, intervals, germline_resource, common_variants_vcf,
-        select_first([truth_vcf, []]), blacklist_vcf, force_call_vcf]
+        select_first([truth_vcf, []]), blacklist_vcf, force_call_vcf, truth_supplement_vcf]
     scatter (given_array in given_arrays) {
         scatter (element in given_array) {
             if (element != "") {
@@ -197,7 +201,7 @@ workflow Permutect {
     # Each VCF with its index: [] without the VCF, the array as given if it has the index, and otherwise the VCF and its
     # index's path, the VCF's path plus .tbi if it's bgzipped or .idx if not.  Keep the VCFs' indices into nonblank above
     # and the indices into vcf_with_index below in the same order.
-    scatter (given_vcf in [nonblank[3], nonblank[4], nonblank[5], nonblank[6], nonblank[7]]) {
+    scatter (given_vcf in [nonblank[3], nonblank[4], nonblank[5], nonblank[6], nonblank[7], nonblank[8]]) {
         String vcf_path = if length(given_vcf) > 0 then "~{given_vcf[0]}" else ""
         Array[File] vcf_with_index = if length(given_vcf) == 1
             then [vcf_path, vcf_path + (if sub(vcf_path, "\\.b?gz$", "") != vcf_path then ".tbi" else ".idx")]
@@ -208,6 +212,7 @@ workflow Permutect {
     Array[File] truth_vcf_with_index = vcf_with_index[2]
     Array[File] blacklist_vcf_with_index = vcf_with_index[3]
     Array[File] force_call_vcf_with_index = vcf_with_index[4]
+    Array[File] truth_supplement_vcf_with_index = vcf_with_index[5]
     Boolean has_truth_vcf = length(truth_vcf_with_index) > 0
 
     # The reference FASTA and its companion files for this workflow's tasks: the index, the FASTA's path plus .fai, and
@@ -248,6 +253,7 @@ workflow Permutect {
                     blacklist_vcf = blacklist_vcf_with_index,
                     common_variants_vcf = common_variants_vcf_with_index,
                     truth_vcf = truth_vcf_with_index,
+                    truth_supplement_vcf = if make_training_dataset then truth_supplement_vcf_with_index else [],
                     force_call_vcf = force_call_vcf_with_index,
                     force_call_filtered_alleles = force_call_filtered_alleles,
                     make_training_dataset = make_training_dataset,
@@ -900,6 +906,8 @@ task ProposeVariants {
         Array[File] blacklist_vcf
         Array[File] common_variants_vcf
         Array[File] truth_vcf
+        # real variants that truth_vcf misses, for labeling a training dataset
+        Array[File] truth_supplement_vcf = []
         Array[File] force_call_vcf = []
         Boolean force_call_filtered_alleles = false
         # make a training dataset, rather than a test dataset, which truth_vcf labels if there is one
@@ -938,6 +946,7 @@ task ProposeVariants {
         blacklist_vcf: {localization_optional: true}
         common_variants_vcf: {localization_optional: true}
         truth_vcf: {localization_optional: true}
+        truth_supplement_vcf: {localization_optional: true}
         force_call_vcf: {localization_optional: true}
     }
 
@@ -979,6 +988,7 @@ task ProposeVariants {
         blacklist=(~{sep=" " blacklist_vcf})
         common_variants=(~{sep=" " common_variants_vcf})
         truth=(~{sep=" " truth_vcf})
+        truth_supplement=(~{sep=" " truth_supplement_vcf})
         force_call=(~{sep=" " force_call_vcf})
 
         # the reads, with their indices if every sample's has one, and the normal's, all of whose samples are normals
@@ -1016,6 +1026,9 @@ task ProposeVariants {
         fi
         if [[ ${#truth[@]} -gt 0 ]]; then
             args+=(~{if make_training_dataset then "--permutect-training-truth" else "--permutect-test-truth"} "${truth[0]}")
+        fi
+        if [[ ${#truth_supplement[@]} -gt 0 ]]; then
+            args+=(--permutect-training-truth-supplement "${truth_supplement[0]}")
         fi
         if [[ ${#force_call[@]} -gt 0 ]]; then
             args+=(--alleles "${force_call[0]}")

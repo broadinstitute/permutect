@@ -326,6 +326,7 @@ def propose_variants_arguments(working_dir, metadata_server_token: str = None, *
         "blacklist_vcf": [],
         "common_variants_vcf": [],
         "truth_vcf": [],
+        "truth_supplement_vcf": [],
         "force_call_vcf": [],
         "force_call_filtered_alleles": False,
         "reference": ["ref.fasta", "ref.fasta.fai"],
@@ -421,6 +422,7 @@ def test_propose_variants_makes_a_training_dataset(tmp_path):
         "--panel-of-normals": ["blacklist.vcf.gz"],
         "--permutect-training-dataset": [task_output_files(PERMUTECT_WDL, "ProposeVariants")["dataset"]],
         "--permutect-training-truth": ["truth.vcf"],
+        "--permutect-training-truth-supplement": [],
         "--read-index": [],
         "--normal-input": [],
         "--common-variants-for-pileup-summaries": [],
@@ -435,6 +437,17 @@ def test_propose_variants_makes_a_training_dataset(tmp_path):
     }
     for flag, values in expected.items():
         assert argument_values(arguments, flag) == values, flag
+
+
+def test_propose_variants_supplements_the_training_truth(tmp_path):
+    arguments = propose_variants_arguments(
+        tmp_path,
+        truth_vcf=["truth.vcf.gz", "truth.vcf.gz.tbi"],
+        truth_supplement_vcf=["supplement.vcf.gz", "supplement.vcf.gz.tbi"],
+        make_training_dataset=True,
+    )
+    assert argument_values(arguments, "--permutect-training-truth") == ["truth.vcf.gz"]
+    assert argument_values(arguments, "--permutect-training-truth-supplement") == ["supplement.vcf.gz"]
 
 
 @pytest.mark.parametrize("filtered_too", [True, False])
