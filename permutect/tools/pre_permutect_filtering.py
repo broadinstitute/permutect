@@ -3,11 +3,13 @@ import math
 from collections import Counter
 
 import cyvcf2
+import numpy as np
 import pysam
 
 from permutect import constants
 from permutect.misc_utils import VcfEditor
 from permutect.misc_utils import declare_format_dp
+from permutect.misc_utils import get_tumor_sample_index
 from permutect.misc_utils import tumor_depths
 from permutect.utils.sequence_utils import StemLoop
 from permutect.utils.sequence_utils import find_near_stem_loop
@@ -24,6 +26,16 @@ TUMOR_LOG10_ODDS_INFO_KEY = "TLOD"
 # FilterMutectCalls converts Mutect2's TLOD, a log10 odds, to a natural log before comparing it with 5.
 MULTIALLELIC_MIN_TUMOR_LOG10_ODDS = 5 / math.log(10)
 MULTIALLELIC_MAX_ALT_ALLELES = 1
+
+# Mitochondria mode's strand bias filter, the strand rule of the chrM truth build: an alt allele of at least
+# STRAND_BIAS_MIN_ALT_READS reads whose share of reads on the forward or on the reverse strand is less than
+# 1 / STRAND_BIAS_FOLD of that strand's share of all the site's reads.  It reads propose_variants' ADF and ADR, each
+# allele's reads on the forward and on the reverse strand, as in bcftools.
+STRAND_BIAS_FILTER = "strand_bias"
+FORWARD_DEPTHS_FORMAT_KEY = "ADF"
+REVERSE_DEPTHS_FORMAT_KEY = "ADR"
+STRAND_BIAS_MIN_ALT_READS = 10
+STRAND_BIAS_FOLD = 5
 
 
 def parse_arguments(argv=None):
@@ -48,7 +60,16 @@ def parse_arguments(argv=None):
     parser.add_argument(
         "--" + constants.NO_HAIRPIN_FILTER_NAME,
         action="store_true",
-        help="don't apply the hairpin filter.  The multiallelic indel filter applies regardless.",
+        help="don't apply the hairpin filter.  The multiallelic indel filter applies regardless, except in mitochondria "
+        "mode.",
+    )
+    parser.add_argument(
+        "--mitochondria-mode",
+        dest=constants.MITOCHONDRIA_MODE_NAME,
+        action="store_true",
+        help="filter a VCF of propose_variants --mitochondria-mode: apply the strand bias filter, and neither the "
+        "hairpin filter, which filters true heteroplasmies near the stem loops of mitochondrial tRNAs and rRNAs, nor "
+        "the multiallelic indel filter, since length heteroplasmy gives true multiallelic indels",
     )
     return parser.parse_args(argv)
 
@@ -60,6 +81,7 @@ def main_without_parsing(args):
         output_vcf=getattr(args, constants.OUTPUT_NAME),
         stem_loop_max_energy=getattr(args, constants.STEM_LOOP_MAX_ENERGY_NAME),
         hairpin_filter=not getattr(args, constants.NO_HAIRPIN_FILTER_NAME),
+        mitochondria_mode=getattr(args, constants.MITOCHONDRIA_MODE_NAME),
     )
 
 
@@ -104,14 +126,91 @@ def has_indel_allele(v: cyvcf2.Variant) -> bool:
     return any(len(alt) != len(v.REF) for alt in v.ALT)
 
 
+def strand_depths(v: cyvcf2.Variant, tumor_sample_index: int) -> tuple[np.ndarray, np.ndarray] | None:
+    """The tumor's ADF and ADR, each allele's reads on the forward and on the reverse strand, or None if missing"""
+    try:
+        forward, reverse = v.format(FORWARD_DEPTHS_FORMAT_KEY), v.format(REVERSE_DEPTHS_FORMAT_KEY)
+    except KeyError:  # the header doesn't declare them
+        return None
+    if forward is None or reverse is None:
+        return None
+    forward, reverse = forward[tumor_sample_index], reverse[tumor_sample_index]
+    # cyvcf2 gives a missing integer as htslib's most negative integer
+    if (forward < 0).any() or (reverse < 0).any():
+        return None
+    return forward, reverse
+
+
+def find_site_strand_depths(input_vcf) -> dict[tuple[str, int], tuple[int, int]]:
+    """
+    The tumor's reads on the forward and on the reverse strand at each (contig, position): the reference allele's once
+    and every alt allele's, so that a site's strand balance is the same whether or not its alleles have been split into
+    biallelic records, each of which repeats the site's reference reads.  Sites without ADF and ADR are left out.
+    """
+    site_depths = {}
+    vcf = cyvcf2.VCF(input_vcf)
+    declare_format_dp(vcf)
+    tumor_sample_index = get_tumor_sample_index(vcf)
+    for v in vcf:
+        depths = strand_depths(v, tumor_sample_index)
+        if depths is None:
+            continue
+        forward, reverse = depths
+        site = (v.CHROM, v.POS)
+        site_forward, site_reverse = site_depths.get(site, (int(forward[0]), int(reverse[0])))
+        site_depths[site] = (site_forward + int(forward[1:].sum()), site_reverse + int(reverse[1:].sum()))
+    vcf.close()
+    return site_depths
+
+
+def is_strand_biased(alt_forward: int, alt_reverse: int, site_forward_share: float) -> bool:
+    alt_reads = alt_forward + alt_reverse
+    if alt_reads < STRAND_BIAS_MIN_ALT_READS:
+        return False
+    alt_forward_share = alt_forward / alt_reads
+    return (
+        alt_forward_share < site_forward_share / STRAND_BIAS_FOLD
+        or 1 - alt_forward_share < (1 - site_forward_share) / STRAND_BIAS_FOLD
+    )
+
+
+def has_strand_bias(
+    v: cyvcf2.Variant, tumor_sample_index: int, site_depths: dict[tuple[str, int], tuple[int, int]]
+) -> bool:
+    """
+    Whether every alt allele of the tumor is strand biased: it has at least STRAND_BIAS_MIN_ALT_READS reads, and its
+    share of reads on the forward or on the reverse strand is less than 1 / STRAND_BIAS_FOLD of that strand's share of
+    all the site's reads, from find_site_strand_depths.  As for FilterMutectCalls' allele-specific filters, a record of
+    several alt alleles is filtered only if all of them are, so that splitting multiallelic records first, as
+    permutect.wdl does, filters each allele on its own.  False if the record lacks propose_variants' ADF and ADR.
+    """
+    depths = strand_depths(v, tumor_sample_index)
+    site = site_depths.get((v.CHROM, v.POS))
+    if depths is None or site is None or sum(site) == 0:
+        return False
+    forward, reverse = depths
+    site_forward_share = site[0] / (site[0] + site[1])
+    return len(forward) > 1 and all(
+        is_strand_biased(alt_forward, alt_reverse, site_forward_share)
+        for alt_forward, alt_reverse in zip(forward[1:], reverse[1:])
+    )
+
+
 def add_filter(v: cyvcf2.Variant, filter_name: str):
     v.FILTER = filter_name if v.FILTER is None else v.FILTER + ";" + filter_name
 
 
 def apply_pre_permutect_filters(
-    input_vcf, ref_fasta, output_vcf, stem_loop_max_energy: float = 1.5, hairpin_filter: bool = True
+    input_vcf,
+    ref_fasta,
+    output_vcf,
+    stem_loop_max_energy: float = 1.5,
+    hairpin_filter: bool = True,
+    mitochondria_mode: bool = False,
 ):
-    multiallelic_sites = find_multiallelic_sites(input_vcf)
+    hairpin_filter = hairpin_filter and not mitochondria_mode
+    multiallelic_sites = set() if mitochondria_mode else find_multiallelic_sites(input_vcf)
+    site_strand_depths = find_site_strand_depths(input_vcf) if mitochondria_mode else {}
     reference = pysam.FastaFile(ref_fasta)
     info_fields = {
         STEM_LOOP_FREE_ENERGY_INFO_KEY: ("Float", 1, "Total free energy of the selected nearby stem loop"),
@@ -121,6 +220,11 @@ def apply_pre_permutect_filters(
         HAIRPIN_FILTER: "near low-alt-fraction stem-loop",
         MULTIALLELIC_INDEL_FILTER: "indel at a site with more than one alt allele, as for Mutect2's multiallelic filter",
     }
+    if mitochondria_mode:
+        filter_descriptions[STRAND_BIAS_FILTER] = (
+            f"alt alleles of at least {STRAND_BIAS_MIN_ALT_READS} reads, each with a share of reads on one strand less "
+            f"than 1/{STRAND_BIAS_FOLD} of that strand's share of all the site's reads"
+        )
     editor = VcfEditor(input_vcf, output_vcf, info_fields, filter_descriptions)
 
     for v in editor:
@@ -133,6 +237,8 @@ def apply_pre_permutect_filters(
                 v.INFO[STEM_LOOP_DISTANCE_INFO_KEY] = stem_distance
         if (v.CHROM, v.POS) in multiallelic_sites and has_indel_allele(v):
             add_filter(v, MULTIALLELIC_INDEL_FILTER)
+        if mitochondria_mode and has_strand_bias(v, editor.tumor_sample_index, site_strand_depths):
+            add_filter(v, STRAND_BIAS_FILTER)
     reference.close()
 
 

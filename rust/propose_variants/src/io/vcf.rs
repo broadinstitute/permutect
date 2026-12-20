@@ -33,6 +33,8 @@ const INFO_LINES: &[(&str, &str, &str, &str)] = &[
 /// FORMAT fields: ID, Number, Type, Description
 const FORMAT_LINES: &[(&str, &str, &str, &str)] = &[
     ("AD", "R", "Integer", "Allelic depths for the ref and alt alleles in the order listed"),
+    ("ADF", "R", "Integer", "Allelic depths on the forward strand"),
+    ("ADR", "R", "Integer", "Allelic depths on the reverse strand"),
     ("DP", "1", "Integer", "Approximate read depth (reads with MQ=255 or with bad mates are filtered)"),
     ("F1R2", "R", "Integer", "Count of reads in F1R2 pair orientation supporting each allele"),
     ("F2R1", "R", "Integer", "Count of reads in F2R1 pair orientation supporting each allele"),

@@ -100,7 +100,12 @@ porting GATK's mitochondria mode:
   to multiples of 200, with each distinct window of bases scored once.  This gives the whole haplotypes' likelihoods
   at a small fraction of the cost.
 
-The region is called on one thread, and the junction of a circular genome's ends isn't assembled across.
+The region is called on one thread, and the junction of a circular genome's ends isn't assembled across.  Filter its
+calls with `pre_permutect_filtering --mitochondria-mode`, which adds a strand bias filter from the `ADF` and `ADR`
+annotations (each allele's reads on the forward and on the reverse strand, written in every mode) and skips the hairpin
+filter, which filters true heteroplasmies near the stem loops of mitochondrial tRNAs and rRNAs, and the multiallelic
+indel filter.  Split multiallelic records first, as `scripts/permutect.wdl` does, so that each allele is filtered on its
+own.
 
 ## What isn't ported
 
