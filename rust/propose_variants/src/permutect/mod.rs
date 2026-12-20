@@ -38,7 +38,7 @@ use crate::variant::VariantCall;
 use featurize::{CONTEXT_LENGTH, ReadVector, assembly_complexity, downsample, featurize_read, reference_context};
 use labels::{
     AlleleEvidence, PendingLabel, TrainingBalance, VariantType, alt_alleles_in_truth, reverted_label, test_label,
-    training_label, without_non_artifact,
+    training_label, with_truth_supplement, without_non_artifact,
 };
 use record::{DatasetRecord, Label};
 use revert::GermlineAllele;
@@ -68,6 +68,13 @@ pub struct PermutectArgs {
     /// errors.  Without it, training data are labeled by allele fractions and population allele frequencies.
     #[arg(long)]
     pub permutect_training_truth: Option<PathBuf>,
+
+    /// VCF of real variants that --permutect-training-truth misses, such as alleles that long reads confirm outside the
+    /// truth's confident regions.  An allele of its unfiltered variants that the truth would make an artifact of
+    /// training data is a non-artifact at its own allele fraction instead; it counts towards the balance of artifacts
+    /// and non-artifacts as the artifact would, so that every other label is the same as without the supplement.
+    #[arg(long)]
+    pub permutect_training_truth_supplement: Option<PathBuf>,
 
     /// VCF of known variants for labeling Permutect test data, so that Permutect can assess its calls
     #[arg(long)]
@@ -204,6 +211,7 @@ impl PermutectFeaturizer {
             let context = reference_context(reference, reference_window.start, call.start);
             if self.training {
                 let in_truth = alleles_in_truth(call, resources.training_truth.as_deref());
+                let in_supplement = alleles_in_truth(call, resources.training_truth_supplement.as_deref());
                 let is_reverted = match non_artifacts {
                     NonArtifacts::Reverted(allele) => alleles_in_truth(call, Some(&[allele.as_variant()])),
                     _ => vec![None; in_truth.len()],
@@ -219,7 +227,8 @@ impl PermutectFeaturizer {
                                 if matches!(label, PendingLabel::NonArtifact { .. }) {
                                     records.germline.push(GermlineAllele::of(genotyped, n));
                                 }
-                                without_non_artifact(label)
+                                let label = without_non_artifact(label);
+                                if in_supplement[n] == Some(true) { with_truth_supplement(label) } else { label }
                             }
                             NonArtifacts::Reverted(_) if is_reverted[n] == Some(true) => reverted_label(&evidence),
                             NonArtifacts::Reverted(_) => PendingLabel::Settled(None),
@@ -786,6 +795,15 @@ mod tests {
         let text = std::fs::read_to_string(&dataset).unwrap();
         assert_eq!(text, DatasetRecord { label: Label::Artifact, ..expected }.to_string());
         assert!(text.starts_with("ARTIFACT\n0:31,C->T\n"));
+
+        // a truth without the allele makes it a probable artifact, and a supplement to the truth with it a missed variant
+        let truth = RegionResources { training_truth: Some(vec![truth_variant(b"G")]), ..Default::default() };
+        let records = featurizer.region_records(&region(false), &reference(), window, &truth, NonArtifacts::LeftOut);
+        assert_eq!(records.training[0].label, PendingLabel::ProbableArtifact { low_allele_fraction: false });
+        let supplemented = RegionResources { training_truth_supplement: Some(vec![truth_variant(b"T")]), ..truth };
+        let records =
+            featurizer.region_records(&region(false), &reference(), window, &supplemented, NonArtifacts::LeftOut);
+        assert_eq!(records.training[0].label, PendingLabel::MissedVariant { low_allele_fraction: false });
     }
 
     #[test]

@@ -70,6 +70,8 @@ pub struct RegionResources {
     pub panel_of_normals: Vec<Variant>,
     /// the variants of the Permutect training truth VCF, if there is one
     pub training_truth: Option<Vec<Variant>>,
+    /// the variants of the supplement to the Permutect training truth, real variants that it misses, if there is one
+    pub training_truth_supplement: Option<Vec<Variant>>,
     /// the variants of the Permutect test truth VCF, if there is one
     pub test_truth: Option<Vec<Variant>>,
     pub given_alleles: Vec<Event>,

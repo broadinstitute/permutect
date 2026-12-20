@@ -2,7 +2,8 @@
 //! Training data are labeled by the truth or, without it, by allele fractions and population allele frequencies; data
 //! that are neither clear artifacts nor clear non-artifacts are left unlabeled or out.  Non-artifacts are balanced
 //! against artifacts: each artifact allows a number of non-artifacts of its variant type, which depends on the data
-//! written before, so that part of labeling happens as data are written in order.
+//! written before, so that part of labeling happens as data are written in order.  A supplement to the training truth,
+//! of real variants that it misses, turns what the truth would make artifacts into non-artifacts.
 
 use std::collections::HashSet;
 
@@ -63,6 +64,10 @@ pub enum PendingLabel {
     /// an artifact, unless too many artifacts already await non-artifacts, which leaves it out, or its tumor allele
     /// fraction isn't low, so that it may be a germline variant missing from the truth, which leaves it unlabeled
     ProbableArtifact { low_allele_fraction: bool },
+    /// a probable artifact by the truth that a supplement to the truth has, a real variant that the truth misses: a
+    /// non-artifact where the probable artifact would be an artifact, and otherwise the same.  It counts towards the
+    /// balance as that artifact would, so that the other data's labels are the same as without the supplement.
+    MissedVariant { low_allele_fraction: bool },
     /// a non-artifact if an artifact of its variant type awaits one, and otherwise `otherwise`
     NonArtifact { otherwise: Option<Label> },
 }
@@ -106,6 +111,15 @@ pub fn without_non_artifact(label: PendingLabel) -> PendingLabel {
     }
 }
 
+/// The pending label of an alt allele of training data that a supplement to the training truth has, a real variant
+/// that the truth misses: a probable artifact by the truth is a missed variant, and any other label is unchanged
+pub fn with_truth_supplement(label: PendingLabel) -> PendingLabel {
+    match label {
+        PendingLabel::ProbableArtifact { low_allele_fraction } => PendingLabel::MissedVariant { low_allele_fraction },
+        label => label,
+    }
+}
+
 /// The pending label of a germline allele reverted in most of its fragments: a non-artifact, unless too little of it is
 /// left to tell it from a sequencing error, the same requirement as for artifacts
 pub fn reverted_label(evidence: &AlleleEvidence) -> PendingLabel {
@@ -143,7 +157,7 @@ impl TrainingBalance {
         let unmatched = &mut self.unmatched_artifacts[variant_type as usize];
         match label {
             PendingLabel::Settled(label) => label,
-            PendingLabel::ProbableArtifact { .. }
+            PendingLabel::ProbableArtifact { .. } | PendingLabel::MissedVariant { .. }
                 if *unmatched as f64 > UNMATCHED_FRACTION_LIMIT * UNMATCHED_CAPACITY as f64 =>
             {
                 None
@@ -152,7 +166,12 @@ impl TrainingBalance {
                 *unmatched = (*unmatched + self.non_artifacts_per_artifact).min(UNMATCHED_CAPACITY);
                 Some(Label::Artifact)
             }
-            PendingLabel::ProbableArtifact { low_allele_fraction: false } => Some(Label::Unlabeled),
+            PendingLabel::MissedVariant { low_allele_fraction: true } => {
+                *unmatched = (*unmatched + self.non_artifacts_per_artifact).min(UNMATCHED_CAPACITY);
+                Some(Label::Variant)
+            }
+            PendingLabel::ProbableArtifact { low_allele_fraction: false }
+            | PendingLabel::MissedVariant { low_allele_fraction: false } => Some(Label::Unlabeled),
             PendingLabel::NonArtifact { .. } if *unmatched > 0 => {
                 *unmatched -= 1;
                 Some(Label::Variant)
@@ -350,6 +369,30 @@ mod tests {
         assert_eq!(balance.settle(artifact, VariantType::Snv), Some(Label::Artifact));
         assert_eq!(balance.settle(artifact, VariantType::Snv), None);
         assert_eq!(balance.settle(artifact, VariantType::Insertion), Some(Label::Artifact));
+    }
+
+    #[test]
+    fn variants_that_the_truth_misses() {
+        let artifact = PendingLabel::ProbableArtifact { low_allele_fraction: true };
+        let missed = PendingLabel::MissedVariant { low_allele_fraction: true };
+        let high_af = PendingLabel::MissedVariant { low_allele_fraction: false };
+        assert_eq!(with_truth_supplement(artifact), missed);
+        assert_eq!(with_truth_supplement(PendingLabel::ProbableArtifact { low_allele_fraction: false }), high_af);
+        // other labels are unchanged
+        let non_artifact = PendingLabel::NonArtifact { otherwise: None };
+        assert_eq!(with_truth_supplement(non_artifact), non_artifact);
+        assert_eq!(with_truth_supplement(PendingLabel::Settled(None)), PendingLabel::Settled(None));
+        // a missed variant is a non-artifact that allows non-artifacts as the artifact would have
+        let mut balance = TrainingBalance::new(1);
+        assert_eq!(balance.settle(missed, VariantType::Deletion), Some(Label::Variant));
+        assert_eq!(balance.settle(non_artifact, VariantType::Deletion), Some(Label::Variant));
+        assert_eq!(balance.settle(non_artifact, VariantType::Deletion), None);
+        assert_eq!(balance.settle(high_af, VariantType::Deletion), Some(Label::Unlabeled));
+        assert_eq!(balance.settle(non_artifact, VariantType::Deletion), None);
+        // and, like the artifact, it's left out while too many artifacts await non-artifacts
+        let mut balance = TrainingBalance::new(UNMATCHED_CAPACITY);
+        assert_eq!(balance.settle(missed, VariantType::Snv), Some(Label::Variant));
+        assert_eq!(balance.settle(missed, VariantType::Snv), None);
     }
 
     #[test]

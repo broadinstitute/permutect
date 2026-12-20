@@ -49,6 +49,7 @@ pub struct ResourceSources {
     germline: Option<VariantSource>,
     panel_of_normals: Option<VariantSource>,
     training_truth: Option<VariantSource>,
+    training_truth_supplement: Option<VariantSource>,
     test_truth: Option<VariantSource>,
     given_alleles: Option<GivenAlleles>,
 }
@@ -62,6 +63,7 @@ impl ResourceSources {
             germline: open(&args.germline_resource)?,
             panel_of_normals: open(&args.panel_of_normals)?,
             training_truth: open(&args.permutect.permutect_training_truth)?,
+            training_truth_supplement: open(&args.permutect.permutect_training_truth_supplement)?,
             test_truth: open(&args.permutect.permutect_test_truth)?,
             given_alleles: GivenAlleles::open_if_given(args, contigs)?,
         })
@@ -75,6 +77,7 @@ impl ResourceSources {
             germline: query(&mut self.germline)?.unwrap_or_default(),
             panel_of_normals: query(&mut self.panel_of_normals)?.unwrap_or_default(),
             training_truth: query(&mut self.training_truth)?,
+            training_truth_supplement: query(&mut self.training_truth_supplement)?,
             test_truth: query(&mut self.test_truth)?,
             given_alleles: self
                 .given_alleles
