@@ -36,6 +36,9 @@ pub const MAX_ALLELES_PER_SITE: usize = 63;
 /// Per read, the sequence it carries across a site, if it spans the site
 type ReadKeys = Vec<Option<Vec<u8>>>;
 
+/// Pruning substitutions by their own error rates estimates no rate below this
+const MIN_SUBSTITUTION_ERROR_RATE: f64 = 1e-4;
+
 /// The log odds that `alt_count` of `ref_count + alt_count` reads carry real variation rather than errors, by Mutect2's
 /// log likelihood ratio, with the reads' quality the error rate rounded to a phred quality from 1 to 93
 fn log_odds_against_errors(ref_count: usize, alt_count: usize, error_rate: f64) -> f64 {
@@ -80,6 +83,33 @@ struct DanglingEnd {
     tail: bool,
     anchor_offset: usize,
     anchor_reference: usize,
+}
+
+/// The natural log odds that `alt_count` of `ref_count + alt_count` reads carry real variation rather than errors at
+/// `error_rate`: the binomial likelihood at the reads' allele fraction over that at the error rate.  Unlike
+/// [`log_odds_against_errors`] it puts no prior on the allele fraction, whose cost grows with the depth.
+fn binomial_log_odds_against_errors(ref_count: usize, alt_count: usize, error_rate: f64) -> f64 {
+    let n = (ref_count + alt_count) as f64;
+    let (alt, reference) = (alt_count as f64, ref_count as f64);
+    let fraction = alt / n.max(1.0);
+    if fraction <= error_rate {
+        return 0.0;
+    }
+    let ref_term = if ref_count == 0 { 0.0 } else { reference * ((-fraction).ln_1p() - (-error_rate).ln_1p()) };
+    alt * (fraction / error_rate).ln() + ref_term
+}
+
+/// An event's reference and alt bases as indices in ACGT, if it is a substitution of one base
+fn substitution(event: &PositionalEvent) -> Option<(usize, usize)> {
+    Some((base_index(&event.ref_bases)?, base_index(&event.alt_bases)?))
+}
+
+/// The index in ACGT of a single base
+fn base_index(bases: &[u8]) -> Option<usize> {
+    match bases {
+        [base] => b"ACGT".iter().position(|b| b.eq_ignore_ascii_case(base)),
+        _ => None,
+    }
 }
 
 /// The read depths that a de Bruijn graph's branch vertices see.  `left[p]` counts the reads with usable bases at window
@@ -452,20 +482,73 @@ impl Finder<'_, '_> {
         let steps: usize =
             self.reads.iter().flat_map(|read| &read.segments).map(|segment| segment.len() - self.k).sum();
         let error_rate = (errors as f64 / steps.max(1) as f64).min(1.0);
+        let substitution_error_rates = parameters
+            .substitution_log_odds_threshold
+            .map(|threshold| (threshold, self.substitution_error_rates(support, &depths, steps)));
         support
             .iter()
             .filter(enough)
-            .filter(|&(event, &count)| self.passes_pruning(event, count, &depths, error_rate))
+            .filter(|&(event, &count)| match (&substitution_error_rates, substitution(event)) {
+                (Some((threshold, rates)), Some((reference, alt))) => {
+                    let rate = rates[reference][alt];
+                    let (left, right) = self.flanking_depths(event, count, &depths);
+                    binomial_log_odds_against_errors(left - count, count, rate).max(binomial_log_odds_against_errors(
+                        right - count,
+                        count,
+                        rate,
+                    )) >= *threshold
+                }
+                _ => self.passes_pruning(event, count, &depths, error_rate),
+            })
             .map(|(event, _)| event.clone())
             .collect()
     }
 
-    fn passes_pruning(&self, event: &PositionalEvent, count: usize, depths: &KmerDepths, error_rate: f64) -> bool {
+    /// The error rate of each substitution, by reference and alt base, for pruning as in mitochondria mode: the reads
+    /// of the substitutions of that kind that fail the test at the initial error rate, over the reads' steps at its
+    /// reference base.  Substitutions are tested against these rates by the
+    /// [binomial](binomial_log_odds_against_errors) log odds: at thousands of reads, one error rate for every kind of
+    /// event and Mutect2's prior on the allele fraction would prune heteroplasmies below about 1%.  Indels keep the
+    /// region's error rate, since theirs concentrate in tandem repeats.
+    fn substitution_error_rates(
+        &self,
+        support: &FxHashMap<PositionalEvent, usize>,
+        depths: &KmerDepths,
+        steps: usize,
+    ) -> [[f64; 4]; 4] {
+        let mut errors = [[0usize; 4]; 4];
+        for (event, &count) in support {
+            if let Some((reference, alt)) = substitution(event)
+                && !self.passes_pruning(event, count, depths, self.parameters.initial_error_rate)
+            {
+                errors[reference][alt] += count;
+            }
+        }
+        let mut base_counts = [0usize; 4];
+        for base in self.window {
+            if let Some(index) = base_index(std::slice::from_ref(base)) {
+                base_counts[index] += 1;
+            }
+        }
+        let mut rates = [[0.0; 4]; 4];
+        for (reference, row) in rates.iter_mut().enumerate() {
+            let opportunities = steps as f64 * base_counts[reference] as f64 / self.window.len().max(1) as f64;
+            for (alt, rate) in row.iter_mut().enumerate() {
+                *rate =
+                    (errors[reference][alt] as f64 / opportunities.max(1.0)).clamp(MIN_SUBSTITUTION_ERROR_RATE, 1.0);
+            }
+        }
+        rates
+    }
+
+    /// The depths of the kmers before and after an event, at least its count
+    fn flanking_depths(&self, event: &PositionalEvent, count: usize, depths: &KmerDepths) -> (usize, usize) {
         let last = self.window.len() - 1;
-        let start = event.position.min(last);
-        let end = event.end().min(last);
-        let left = count.max(depths.left[start]);
-        let right = count.max(depths.right[end]);
+        (count.max(depths.left[event.position.min(last)]), count.max(depths.right[event.end().min(last)]))
+    }
+
+    fn passes_pruning(&self, event: &PositionalEvent, count: usize, depths: &KmerDepths, error_rate: f64) -> bool {
+        let (left, right) = self.flanking_depths(event, count, depths);
         let log_odds = log_odds_against_errors(left - count, count, error_rate).max(log_odds_against_errors(
             right - count,
             count,
@@ -664,6 +747,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn binomial_log_odds_against_errors_are_those_of_the_reads_allele_fraction() {
+        // reads at or below the error rate are no evidence
+        assert_eq!(binomial_log_odds_against_errors(999, 1, 0.001), 0.0);
+        // 12 of 1,800 reads at an error rate of 0.137%
+        let (fraction, rate) = (12.0 / 1_800.0, 0.00137f64);
+        let expected = 12.0 * (fraction / rate).ln() + 1_788.0 * ((1.0 - fraction) / (1.0 - rate)).ln();
+        assert!((binomial_log_odds_against_errors(1_788, 12, rate) - expected).abs() < 1e-9);
+        // a homoplasmic event has no reference reads
+        assert!((binomial_log_odds_against_errors(0, 50, 0.01) - 50.0 * 100f64.ln()).abs() < 1e-9);
+    }
+
+    #[test]
     fn a_truncated_site_keeps_the_reference_and_the_most_supported_alleles_in_order() {
         let alleles: Vec<Vec<u8>> = [b"A", b"C", b"G", b"T", b"N"].iter().map(|allele| allele.to_vec()).collect();
         let kept = most_supported(alleles, &[0, 3, 9, 3, 5], 3);
@@ -671,5 +766,16 @@ mod tests {
         let alleles: Vec<Vec<u8>> = [b"A", b"C", b"G", b"T"].iter().map(|allele| allele.to_vec()).collect();
         // ties keep the earlier allele
         assert_eq!(most_supported(alleles, &[0, 3, 1, 3], 3), vec![b"A".to_vec(), b"C".to_vec(), b"T".to_vec()]);
+    }
+
+    #[test]
+    fn substitutions_are_by_reference_and_alt_base() {
+        let of = |ref_bases: &[u8], alt_bases: &[u8]| substitution(&PositionalEvent::new(10, ref_bases, alt_bases));
+        assert_eq!(of(b"G", b"A"), Some((2, 0)));
+        assert_eq!(of(b"t", b"c"), Some((3, 1)));
+        assert_eq!(of(b"C", b"CA"), None);
+        assert_eq!(of(b"CA", b"C"), None);
+        assert_eq!(of(b"GA", b"TC"), None);
+        assert_eq!(of(b"N", b"A"), None);
     }
 }

@@ -20,10 +20,10 @@ use log::debug;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::AssemblyArgs;
-use crate::alignment::calculate_cigar;
+use crate::alignment::{calculate_cigar, left_align_indels};
 use crate::haplotype::Haplotype;
 use crate::read::Read;
-use crate::read::cigar::CigarOp;
+use crate::read::cigar::{Cigar, CigarBuilder, CigarOp};
 use crate::smith_waterman::{OverhangStrategy, SwParameters};
 use event::PositionalEvent;
 use finder::{AssembledHaplotype, Statistics, find_haplotypes};
@@ -59,6 +59,9 @@ pub struct Parameters {
     initial_error_rate: f64,
     /// the natural log odds that adaptive pruning requires
     pruning_log_odds_threshold: f64,
+    /// with adaptive pruning, the natural log odds of a binomial test against the error rate of its kind that a
+    /// substitution needs instead of the test of other events, as in mitochondria mode
+    substitution_log_odds_threshold: Option<f64>,
     /// bases of lower quality are not used in kmers and don't count as mismatches
     min_base_quality: u8,
     /// aligned bases of lower quality (and at least the minimum) read as the reference base
@@ -84,8 +87,9 @@ impl Parameters {
             adaptive_pruning: !args.disable_adaptive_pruning,
             initial_error_rate: args.adaptive_pruning_initial_error_rate,
             pruning_log_odds_threshold: args.pruning_lod_threshold,
+            substitution_log_odds_threshold: args.substitution_pruning_log_odds,
             min_base_quality: args.min_base_quality_score,
-            min_event_base_quality: args.min_event_base_quality,
+            min_event_base_quality: args.min_event_quality(),
             min_dangling_branch_length: args.min_dangling_branch_length,
             max_site_mismatches: MAX_SITE_MISMATCHES,
             max_tail_mismatches: MAX_TAIL_MISMATCHES,
@@ -99,11 +103,17 @@ pub struct PositionalAssembler {
     parameters: Parameters,
     /// the maximum number of haplotypes, including the reference
     max_haplotypes: usize,
+    /// whether haplotypes are aligned to the reference by their events rather than by Smith-Waterman
+    cigars_from_events: bool,
 }
 
 impl PositionalAssembler {
     pub fn new(args: &AssemblyArgs) -> Self {
-        Self { parameters: Parameters::new(args), max_haplotypes: args.max_num_haplotypes_in_population }
+        Self {
+            parameters: Parameters::new(args),
+            max_haplotypes: args.max_haplotypes(),
+            cigars_from_events: args.haplotype_cigars_from_events,
+        }
     }
 
     /// The alt haplotypes assembled from a region's reads, which must have been prepared for assembly, aligned to the
@@ -131,7 +141,12 @@ impl PositionalAssembler {
             if bases == *reference || seen.contains(&bases) {
                 continue;
             }
-            let cigar = calculate_cigar(reference, &bases, parameters, OverhangStrategy::SoftClip).filter(|cigar| {
+            let cigar = if self.cigars_from_events {
+                Some(cigar_from_events(reference, offset, &assembled_haplotype.events, &bases))
+            } else {
+                calculate_cigar(reference, &bases, parameters, OverhangStrategy::SoftClip)
+            };
+            let cigar = cigar.filter(|cigar| {
                 !cigar.is_empty()
                     && cigar.reference_length() == reference.len()
                     && cigar.reference_length() >= MIN_HAPLOTYPE_REFERENCE_LENGTH
@@ -184,6 +199,34 @@ impl PositionalAssembler {
             .collect();
         find_haplotypes(parameters, &window, prepared)
     }
+}
+
+/// The alignment to the reference haplotype, which starts at window offset `offset`, of the haplotype that
+/// [`apply_within_span`] makes of the same events, which are dropped as it drops them, with indels left-aligned as
+/// Smith-Waterman's alignments are: matches between events, and each event as matches over the shorter of its alleles
+/// and a deletion or insertion of the difference
+fn cigar_from_events(reference: &[u8], offset: usize, events: &[PositionalEvent], haplotype: &[u8]) -> Cigar {
+    let mut builder = CigarBuilder::new(false);
+    let mut next = 0;
+    for event in events {
+        let Some(start) = event.position.checked_sub(offset) else {
+            continue;
+        };
+        let end = start + event.ref_bases.len();
+        if start < 1 || end + 1 > reference.len() || start < next {
+            continue;
+        }
+        let (ref_length, alt_length) = (event.ref_bases.len(), event.alt_bases.len());
+        builder.add(CigarOp::M, start - next).add(CigarOp::M, ref_length.min(alt_length));
+        if ref_length > alt_length {
+            builder.add(CigarOp::D, ref_length - alt_length);
+        } else if alt_length > ref_length {
+            builder.add(CigarOp::I, alt_length - ref_length);
+        }
+        next = end;
+    }
+    builder.add(CigarOp::M, reference.len() - next);
+    left_align_indels(&builder.make(), reference, haplotype, 0).cigar
 }
 
 /// A haplotype's events applied to the reference haplotype, which starts at window offset `offset`.  Events that don't

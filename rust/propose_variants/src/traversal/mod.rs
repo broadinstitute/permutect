@@ -1,5 +1,6 @@
 //! The traversal of the intervals' assembly regions: reads are filtered, clipped of ITR artifacts and downsampled, each
-//! locus is decided from their evidence, and the activity profile groups loci into regions.
+//! locus is decided from their evidence, and the activity profile groups loci into regions.  In mitochondria mode each
+//! interval is one region, and reads are downsampled by fragment.
 
 pub mod activity;
 pub mod activity_profile;
@@ -18,6 +19,7 @@ use crate::genome::Interval;
 use crate::given_alleles::GivenAlleles;
 use crate::intervals::merge;
 use crate::io::reads::ReadsInputs;
+use crate::mitochondria;
 use crate::outputs::TraversalOutputs;
 use crate::reference::{CachedReference, Reference};
 use activity::{ActivitySettings, LocusEvaluator};
@@ -49,6 +51,8 @@ pub struct Traversal {
     pcr_snv_qual: u8,
     substitution_qual_correction: u8,
     outputs: TraversalOutputs,
+    /// in mitochondria mode, the mean depth to which fragments are downsampled, unless every read is kept
+    fragment_target_depth: Option<u32>,
 }
 
 impl Traversal {
@@ -76,6 +80,7 @@ impl Traversal {
             active_prob_threshold: args.regions.active_probability_threshold,
             max_region_size: args.regions.max_assembly_region_size,
             germline_fraction: args.activity.genotype_germline_sites_fraction,
+            whole_intervals: args.mitochondria.mitochondria_mode,
         };
         let outputs = TraversalOutputs::new(args, contigs, inputs.samples(), &is_normal)?;
         let open_reference = || -> Result<CachedReference> {
@@ -101,6 +106,9 @@ impl Traversal {
             pcr_snv_qual: args.activity.pcr_snv_qual,
             substitution_qual_correction: args.activity.base_qual_correction_factor,
             outputs,
+            fragment_target_depth: (args.mitochondria.mitochondria_mode
+                && args.mitochondria.mitochondria_target_depth > 0)
+                .then_some(args.mitochondria.mitochondria_target_depth),
         })
     }
 
@@ -130,12 +138,21 @@ impl Traversal {
             // the reads of the intervals padded for the regions, clipped of ITR artifacts and downsampled
             let padded =
                 merge(contig_intervals.iter().map(|interval| interval.padded(self.padding, contig_length)).collect());
+            let fraction = match self.fragment_target_depth {
+                Some(depth) => mitochondria::fraction_for_depth(&mut self.inputs, &padded, depth)?,
+                None => 1.0,
+            };
             let mut itr_reference = self.itr_reference.as_mut();
-            let reads = self.inputs.query(&padded)?.filter_map(move |read| match (read, &mut itr_reference) {
-                (Ok(read), Some(reference)) => {
-                    palindrome::clip_palindrome_artifact(read, reference, contig_length).transpose()
+            let kept_fragments = move |read: &Result<crate::read::Read>| {
+                read.as_ref().map_or(true, |read| mitochondria::keeps_fragment(&read.name, fraction))
+            };
+            let reads = self.inputs.query(&padded)?.filter(kept_fragments).filter_map(move |read| {
+                match (read, &mut itr_reference) {
+                    (Ok(read), Some(reference)) => {
+                        palindrome::clip_palindrome_artifact(read, reference, contig_length).transpose()
+                    }
+                    (read, _) => Some(read),
                 }
-                (read, _) => Some(read),
             });
             let reads = Downsampled::new(reads, &mut self.downsampler);
 

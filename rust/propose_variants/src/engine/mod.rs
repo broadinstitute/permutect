@@ -219,6 +219,7 @@ impl<'a> RegionCaller<'a> {
             assembly.reference_haplotype(),
             reference_start,
             &self.args.assembly.read_to_haplotype_sw_parameters(),
+            self.args.likelihoods.haplotype_windows,
         );
 
         let contig_length = self.contigs.length(active_span.contig);

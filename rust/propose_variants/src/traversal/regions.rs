@@ -262,6 +262,7 @@ mod tests {
                 active_prob_threshold: 0.002,
                 max_region_size: 300,
                 germline_fraction: 0.0,
+                whole_intervals: false,
             },
         )
     }

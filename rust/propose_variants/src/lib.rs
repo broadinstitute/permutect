@@ -15,6 +15,7 @@ mod haplotype;
 mod intervals;
 mod io;
 mod likelihoods;
+mod mitochondria;
 mod outputs;
 mod permutect;
 mod pipeline;
@@ -47,7 +48,8 @@ use traversal::Traversal;
 /// Propose variants: traverse the intervals' assembly regions, call the active ones on worker threads, write the calls
 /// and any Permutect datasets in order, and write the outputs collected during the traversal
 pub fn run(args: ProposeVariantsArgs) -> Result<()> {
-    let inputs = ReadsInputs::open(&args.inputs, &args.read_indices, &args.reference)?;
+    let mut inputs = ReadsInputs::open(&args.inputs, &args.read_indices, &args.reference)?;
+    inputs.set_min_mapping_quality(args.min_mapping_quality());
     let contigs = inputs.contigs().clone();
     let reference = Reference::open(&args.reference, &contigs)?;
     let intervals =

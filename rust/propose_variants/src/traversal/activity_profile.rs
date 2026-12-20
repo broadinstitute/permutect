@@ -7,6 +7,8 @@
 //! For example, with a phasing distance of 100, somatic loci at 200, 350 and 600 and germline loci at 280, 650 and 800,
 //! the somatic loci at 200 and 350 share a region with the germline locus at 280, the somatic locus at 600 shares one
 //! with the germline locus at 650, and the germline locus at 800 is in no active region.
+//!
+//! In mitochondria mode, instead, each interval is one active region.
 
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
@@ -27,6 +29,8 @@ pub struct ProfileSettings {
     pub max_region_size: usize,
     /// the fraction of clusters of only germline loci whose regions are active
     pub germline_fraction: f64,
+    /// each interval is one active region, whatever its loci, as in mitochondria mode
+    pub whole_intervals: bool,
 }
 
 /// A region of loci and whether it is active
@@ -79,6 +83,12 @@ impl ActivityProfile {
     /// return the regions that become ready, as adding the loci one at a time and popping the ready regions after each
     /// would but without the work of each locus once no active state remains
     pub fn add_inactive_loci(&mut self, loci: RangeInclusive<i64>) -> Vec<RegionSpan> {
+        if self.settings.whole_intervals {
+            for position in loci {
+                self.add(position, 0.0, ActivityKind::None);
+            }
+            return Vec::new();
+        }
         let (mut position, end) = loci.into_inner();
         let mut regions = Vec::new();
         let last_active = self.states.iter().rev().find(|state| state.active).map(|state| state.position);
@@ -124,6 +134,9 @@ impl ActivityProfile {
     /// The regions whose loci can no longer change, which leave the profile.  With `force`, at the end of an interval,
     /// every state goes into a region.
     pub fn pop_ready_regions(&mut self, force: bool) -> Vec<RegionSpan> {
+        if self.settings.whole_intervals {
+            return self.pop_whole_interval(force);
+        }
         let mut regions = Vec::new();
         let needed = self.needed();
         while !self.states.is_empty() && (force || self.states.len() >= needed) {
@@ -181,6 +194,19 @@ impl ActivityProfile {
         (size, is_somatic || keep_germline)
     }
 
+    /// In mitochondria mode, the one active region of every state, which is ready only at the end of an interval
+    fn pop_whole_interval(&mut self, force: bool) -> Vec<RegionSpan> {
+        let (Some(first), Some(last)) = (self.states.front(), self.states.back()) else {
+            return Vec::new();
+        };
+        if !force {
+            return Vec::new();
+        }
+        let span = Interval::new(self.contig, first.position, last.position);
+        self.states.clear();
+        vec![RegionSpan { span, is_active: true }]
+    }
+
     /// Where to split a cluster of active states that extends past the maximum size: after the active state followed by
     /// the longest gap until the next active state, with ties going to later states, which make larger regions
     fn last_active_before_longest_gap(&self, first_active: usize, first_active_past_max_size: usize) -> usize {
@@ -204,6 +230,7 @@ mod tests {
             active_prob_threshold: 0.002,
             max_region_size: 300,
             germline_fraction: 1.0,
+            whole_intervals: false,
         }
     }
 
@@ -291,6 +318,29 @@ mod tests {
             });
             assert_eq!(one_at_a_time, at_once, "runs of {run} inactive loci");
         }
+    }
+
+    #[test]
+    fn whole_intervals_are_one_active_region_each() {
+        let mut whole = settings();
+        whole.whole_intervals = true;
+        let mut profile = ActivityProfile::new(0, whole);
+        let mut regions = Vec::new();
+        // an interval of inactive loci, some added at once, then after a gap one with a somatic locus
+        for position in 1..=500 {
+            profile.add(position, 0.0, ActivityKind::None);
+            regions.extend(profile.pop_ready_regions(false));
+        }
+        regions.extend(profile.add_inactive_loci(501..=16_569));
+        assert!(regions.is_empty());
+        regions.extend(profile.pop_ready_regions(true));
+        for position in 20_001..=20_100 {
+            profile.add(position, if position == 20_050 { 1.0 } else { 0.0 }, ActivityKind::Somatic);
+            regions.extend(profile.pop_ready_regions(false));
+        }
+        regions.extend(profile.pop_ready_regions(true));
+        assert_eq!(active_spans(&regions), vec![(1, 16_569), (20_001, 20_100)]);
+        assert_eq!(regions.len(), 2);
     }
 
     #[test]

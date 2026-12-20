@@ -12,7 +12,9 @@ use crate::permutect::PermutectArgs;
 
 use crate::assembly::AssemblyArgs;
 use crate::genotyping::GenotypingArgs;
-use crate::likelihoods::LikelihoodArgs;
+use crate::io::reads::MIN_MAPPING_QUALITY;
+use crate::likelihoods::{HaplotypeWindows, LikelihoodArgs};
+use crate::mitochondria::{self, MitochondriaArgs};
 use crate::outputs::OutputArgs;
 
 #[derive(Parser, Debug, Clone)]
@@ -89,6 +91,13 @@ pub struct ProposeVariantsArgs {
     /// Threads for processing assembly regions
     #[arg(long, default_value_t = 1)]
     pub threads: usize,
+
+    /// Reads of lower mapping quality are filtered out.  By default 20, or 0 in --mitochondria-mode.
+    #[arg(long)]
+    pub minimum_mapping_quality: Option<u8>,
+
+    #[command(flatten)]
+    pub mitochondria: MitochondriaArgs,
 
     #[command(flatten)]
     pub activity: ActivityArgs,
@@ -219,6 +228,9 @@ impl ProposeVariantsArgs {
         ensure!(self.regions.downsampling_stride > 0, "--downsampling-stride must be positive");
         ensure!(self.regions.max_assembly_region_size > 0, "--max-assembly-region-size must be positive");
         ensure!(self.regions.assembly_region_padding >= 0, "--assembly-region-padding must not be negative");
+        if self.mitochondria.mitochondria_mode {
+            self.apply_mitochondria_mode()?;
+        }
         self.assembly.validate()?;
         self.likelihoods.validate()?;
         self.outputs.validate()?;
@@ -236,6 +248,41 @@ impl ProposeVariantsArgs {
             self.activity.genotype_germline_sites_fraction = 0.0;
         }
         Ok(self)
+    }
+
+    /// The lowest mapping quality of the reads kept
+    pub fn min_mapping_quality(&self) -> u8 {
+        self.minimum_mapping_quality.unwrap_or(MIN_MAPPING_QUALITY)
+    }
+
+    /// Settle the arguments that mitochondria mode changes, unless they were given: reads of any mapping quality,
+    /// without capping base qualities by it; downsampling by fragment rather than by alignment start; whole-genome
+    /// haplotypes, more of them, with CIGARs from their events rather than Smith-Waterman; events only of high-quality
+    /// bases, and substitutions pruned by an error rate for each kind; and reads scored against, and realigned to,
+    /// windows of the haplotypes
+    fn apply_mitochondria_mode(&mut self) -> Result<()> {
+        ensure!(
+            !self.intervals.is_empty(),
+            "--mitochondria-mode needs the mitochondrial contig as the intervals to call, such as -L chrM"
+        );
+        self.minimum_mapping_quality.get_or_insert(0);
+        self.likelihoods.disable_cap_base_qualities_to_map_quality = true;
+        self.regions.max_reads_per_alignment_start = 0;
+        self.regions.max_suspicious_reads_per_alignment_start = 0;
+        self.assembly.max_num_haplotypes_in_population.get_or_insert(mitochondria::MAX_HAPLOTYPES);
+        self.assembly.haplotype_cigars_from_events = true;
+        self.assembly.min_event_base_quality.get_or_insert(mitochondria::MIN_EVENT_BASE_QUALITY);
+        self.assembly.substitution_pruning_log_odds = Some(mitochondria::SUBSTITUTION_PRUNING_LOG_ODDS);
+        self.likelihoods.haplotype_windows =
+            Some(HaplotypeWindows { padding: mitochondria::WINDOW_PADDING, tile: mitochondria::WINDOW_TILE });
+        info!(
+            "Mitochondria mode: each interval is one region; minimum mapping quality {}; fragments \
+             downsampled to {}x; up to {} haplotypes",
+            self.min_mapping_quality(),
+            self.mitochondria.mitochondria_target_depth,
+            self.assembly.max_haplotypes()
+        );
+        Ok(())
     }
 }
 
@@ -311,6 +358,42 @@ mod tests {
         assert_eq!(args.genotyping.normal_lod, -1.5);
         assert_eq!(args.intervals, ["chr1"]);
         assert_eq!(args.exclude_intervals, ["chr1:5-10"]);
+    }
+
+    #[test]
+    fn mitochondria_mode_settles_its_arguments() {
+        let parse = |extra: &[&str]| {
+            let base = ["propose_variants", "-R", "ref.fasta", "-I", "reads.bam", "-O", "calls.vcf"];
+            ProposeVariantsArgs::try_parse_gatk_style(base.iter().chain(extra).copied()).unwrap().validate()
+        };
+        let args = parse(&[]).unwrap();
+        assert_eq!(args.min_mapping_quality(), 20);
+        assert!(args.likelihoods.haplotype_windows.is_none());
+        assert!(!args.assembly.haplotype_cigars_from_events);
+        assert!(args.assembly.substitution_pruning_log_odds.is_none());
+
+        let args = parse(&["-L", "chrM", "--mitochondria-mode"]).unwrap();
+        assert_eq!(args.min_mapping_quality(), 0);
+        assert!(args.likelihoods.disable_cap_base_qualities_to_map_quality);
+        assert_eq!(args.regions.max_reads_per_alignment_start, 0);
+        assert_eq!(args.assembly.max_haplotypes(), mitochondria::MAX_HAPLOTYPES);
+        assert!(args.assembly.haplotype_cigars_from_events);
+        assert!(args.likelihoods.haplotype_windows.is_some());
+        assert_eq!(args.assembly.min_event_quality(), mitochondria::MIN_EVENT_BASE_QUALITY);
+        assert_eq!(args.assembly.substitution_pruning_log_odds, Some(mitochondria::SUBSTITUTION_PRUNING_LOG_ODDS));
+
+        // what is given stands, even a default
+        let given = ["-L", "chrM", "--mitochondria-mode", "--minimum-mapping-quality", "20"];
+        let given =
+            [&given[..], &["--max-num-haplotypes-in-population", "128", "--min-event-base-quality", "12"]].concat();
+        let args = parse(&given).unwrap();
+        assert_eq!(
+            (args.min_mapping_quality(), args.assembly.max_haplotypes(), args.assembly.min_event_quality()),
+            (20, 128, 12)
+        );
+
+        // the mitochondrial contig must be named
+        assert!(parse(&["--mitochondria-mode"]).is_err());
     }
 
     #[test]

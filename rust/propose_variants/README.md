@@ -78,11 +78,35 @@ ones, and its CRAM reader, left unable to seek, would read later queries from th
 Permutect's workflow, `scripts/permutect.wdl`, runs propose_variants, on the `PATH` of its docker image, on scatters of
 the intervals, and then either filters its calls or prepares its training dataset.
 
+### Mitochondria mode
+
+`--mitochondria-mode` calls a mitochondrial genome, given with `-L` (such as `-L chrM`), as one region rather than
+porting GATK's mitochondria mode:
+
+- Each interval, such as all of `chrM`, is one active region, assembled whole by the positional assembler, so that each
+  haplotype carries the variants of the whole molecule.  Haplotypes are aligned to the reference by their events, since
+  Smith-Waterman takes seconds for each 16.6-kb haplotype, and up to 512 are kept unless
+  `--max-num-haplotypes-in-population` says otherwise.
+- Adaptive pruning tests each substitution against an error rate of its own kind (by reference and alt base), with a
+  binomial test that puts no prior on the allele fraction: Mutect2's prior costs about the log of the depth, which at
+  thousands of reads prunes heteroplasmies below 1%.  Only bases of at least Q20 make events, unless
+  `--min-event-base-quality` says otherwise.
+- Reads of any mapping quality are kept, unless `--minimum-mapping-quality` says otherwise, since the mitochondrial
+  reads of stretches shared with nuclear copies (NUMTs) have low mapping qualities, and base qualities aren't capped by
+  mapping quality.
+- Fragments, mates together, are downsampled by a hash of their names to a mean depth of
+  `--mitochondria-target-depth` (2,000x), which costs one more pass over the reads, instead of by alignment start.
+- Reads are scored against, and realigned to, windows of the haplotypes: each read's span widened by 50 bases and out
+  to multiples of 200, with each distinct window of bases scored once.  This gives the whole haplotypes' likelihoods
+  at a small fraction of the cost.
+
+The region is called on one thread, and the junction of a circular genome's ends isn't assembled across.
+
 ## What isn't ported
 
 De Bruijn graph assembly, plain or linked, pileup calling, GVCF output, bamouts, flow mode, DRAGEN mode (but
-`--dragstr-params-path`, DRAGstr's gap penalties, is ported) and PDHMM, the mitochondria and microbial modes, and
-Permutect's ULTIMA dataset mode.
+`--dragstr-params-path`, DRAGstr's gap penalties, is ported) and PDHMM, the mitochondria (but see above) and microbial
+modes, and Permutect's ULTIMA dataset mode.
 
 ## Differences from GATK
 

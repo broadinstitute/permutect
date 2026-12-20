@@ -71,6 +71,31 @@ pub struct LikelihoodArgs {
     /// The DRAGstr model, which validation loads from --dragstr-params-path
     #[arg(skip)]
     pub dragstr_params: Option<Arc<DragstrParams>>,
+
+    /// Score reads against windows of the haplotypes rather than whole haplotypes, as mitochondria mode does
+    #[arg(skip)]
+    pub haplotype_windows: Option<HaplotypeWindows>,
+}
+
+/// Windows of long haplotypes, such as those of a whole mitochondrial genome, against which reads are scored and
+/// realigned.  A read's window is its span widened by the padding on each side and then out to multiples of the tile,
+/// so that nearby reads share windows.  A haplotype's likelihood given a read is the PairHMM's given its window, but
+/// for the PairHMM's start prior, 1 over the length of the bases, which is that of the whole haplotype: the read can't
+/// align well outside its window.  Within a window, haplotypes with the same bases share their likelihoods, so the
+/// PairHMM runs once for each distinct window of bases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HaplotypeWindows {
+    pub padding: i64,
+    pub tile: i64,
+}
+
+impl HaplotypeWindows {
+    /// The window of a read spanning `start` to `end` within `span`
+    pub fn window(&self, start: i64, end: i64, span: &crate::genome::Interval) -> crate::genome::Interval {
+        let first = (start - self.padding).div_euclid(self.tile) * self.tile;
+        let last = ((end + self.padding).div_euclid(self.tile) + 1) * self.tile - 1;
+        crate::genome::Interval::new(span.contig, first.max(span.start), last.min(span.end))
+    }
 }
 
 impl LikelihoodArgs {

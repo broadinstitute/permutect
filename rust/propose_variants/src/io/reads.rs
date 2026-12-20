@@ -14,7 +14,7 @@ use crate::genome::{Contigs, Interval};
 use crate::read::cigar::{Cigar, CigarOp};
 use crate::read::{IndelQuals, Read, flags};
 
-/// Reads with lower mapping quality are filtered out
+/// Reads with lower mapping quality are filtered out, unless another minimum is set
 pub const MIN_MAPPING_QUALITY: u8 = 20;
 /// Reads with fewer bases are filtered out
 pub const MIN_READ_LENGTH: usize = 30;
@@ -47,6 +47,8 @@ pub struct ReadsInputs {
     read_groups: Vec<ReadGroup>,
     /// the index of each read group's sample
     read_group_samples: Vec<usize>,
+    /// reads with lower mapping quality are filtered out
+    min_mapping_quality: u8,
 }
 
 /// Fail if htslib would copy the indices of two remote inputs to the same file of the working directory, where the
@@ -122,7 +124,19 @@ impl ReadsInputs {
             .iter()
             .map(|rg| samples.binary_search(&rg.sample).expect("every read group's sample is a sample"))
             .collect();
-        Ok(Self { files, contigs: contigs.expect("at least one input"), samples, read_groups, read_group_samples })
+        Ok(Self {
+            files,
+            contigs: contigs.expect("at least one input"),
+            samples,
+            read_groups,
+            read_group_samples,
+            min_mapping_quality: MIN_MAPPING_QUALITY,
+        })
+    }
+
+    /// Filter out reads of mapping quality below this rather than [`MIN_MAPPING_QUALITY`]
+    pub fn set_min_mapping_quality(&mut self, min_mapping_quality: u8) {
+        self.min_mapping_quality = min_mapping_quality;
     }
 
     pub fn contigs(&self) -> &Contigs {
@@ -166,7 +180,7 @@ impl ReadsInputs {
             intervals.windows(2).all(|pair| pair[0].contig == pair[1].contig && pair[0].end < pair[1].start),
             "intervals must be sorted and disjoint on one contig"
         );
-        let Self { files, contigs, read_group_samples, .. } = self;
+        let Self { files, contigs, read_group_samples, min_mapping_quality, .. } = self;
         let queries = queries_of(intervals);
         let mut cursors = files
             .iter_mut()
@@ -174,6 +188,7 @@ impl ReadsInputs {
                 file,
                 contigs,
                 read_group_samples,
+                min_mapping_quality: *min_mapping_quality,
                 intervals: intervals.to_vec(),
                 queries: queries.clone(),
                 next_query: 0,
@@ -305,6 +320,7 @@ struct FileCursor<'a> {
     file: &'a mut InputFile,
     contigs: &'a Contigs,
     read_group_samples: &'a [usize],
+    min_mapping_quality: u8,
     intervals: Vec<Interval>,
     queries: Vec<(Interval, Range<usize>)>,
     next_query: usize,
@@ -420,7 +436,7 @@ impl FileCursor<'_> {
     fn convert_if_it_passes_filters(&self) -> Result<Option<Read>> {
         let record = &self.record;
         // the filters of the record's fixed fields come first, since parsing the CIGAR allocates
-        if !passes_record_filters(record, self.contigs) {
+        if !passes_record_filters(record, self.contigs, self.min_mapping_quality) {
             return Ok(None);
         }
         let tags = RecordTags::of(record);
@@ -473,12 +489,13 @@ impl Iterator for MergedReads<'_> {
     }
 }
 
-/// Mutect2's standard read filters of a record's fixed fields: mapping quality at least 20 and available; mapped
-/// primary alignments on a contig of the header, not duplicates and passing vendor checks; and at least 30 bases, with
-/// qualities.  With [`passes_alignment_filters`] and a read group, these are all of Mutect2's standard read filters.
-fn passes_record_filters(record: &bam::Record, contigs: &Contigs) -> bool {
+/// Mutect2's standard read filters of a record's fixed fields: mapping quality at least the minimum (20 in Mutect2) and
+/// available; mapped primary alignments on a contig of the header, not duplicates and passing vendor checks; and at
+/// least 30 bases, with qualities.  With [`passes_alignment_filters`] and a read group, these are all of Mutect2's
+/// standard read filters.
+fn passes_record_filters(record: &bam::Record, contigs: &Contigs, min_mapping_quality: u8) -> bool {
     let mapping_quality = record.mapq();
-    if mapping_quality < MIN_MAPPING_QUALITY || mapping_quality == MAPPING_QUALITY_UNAVAILABLE {
+    if mapping_quality < min_mapping_quality || mapping_quality == MAPPING_QUALITY_UNAVAILABLE {
         return false;
     }
     let unwanted = flags::UNMAPPED | flags::SECONDARY | flags::DUPLICATE | flags::FAILS_VENDOR_QUALITY_CHECK;
@@ -731,7 +748,7 @@ mod tests {
             record
         };
         let passes = |record: &bam::Record| {
-            passes_record_filters(record, &contigs)
+            passes_record_filters(record, &contigs, MIN_MAPPING_QUALITY)
                 && passes_alignment_filters(
                     record,
                     &Cigar::from_bam(record.raw_cigar()).unwrap(),
@@ -777,6 +794,13 @@ mod tests {
         failing.push(record);
         for (index, record) in failing.iter().enumerate() {
             assert!(!passes(record), "failing record {index} passes");
+        }
+
+        // a lower minimum mapping quality keeps reads of mapping quality 0, but never those whose is unavailable
+        for (mapping_quality, kept) in [(0, true), (19, true), (255, false)] {
+            let mut record = passing();
+            record.set_mapq(mapping_quality);
+            assert_eq!(passes_record_filters(&record, &contigs, 0), kept, "mapping quality {mapping_quality}");
         }
     }
 
