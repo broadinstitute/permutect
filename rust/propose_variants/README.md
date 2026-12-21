@@ -99,6 +99,9 @@ porting GATK's mitochondria mode:
 - Reads are scored against, and realigned to, windows of the haplotypes: each read's span widened by 50 bases and out
   to multiples of 200, with each distinct window of bases scored once.  This gives the whole haplotypes' likelihoods
   at a small fraction of the cost.
+- In Permutect datasets, a pair of reads more than half the genome apart is a fragment through the origin, whose
+  length and distances from a call are measured around the circle from the reads' positions: aligners give such a
+  pair about 16 kb, the length of its linear span or, as BWA does, the distance between its reads' 5' ends.
 
 The region is called on one thread, and the junction of a circular genome's ends isn't assembled across.  Filter its
 calls with `pre_permutect_filtering --mitochondria-mode`, which adds a strand bias filter from the `ADF` and `ADR`

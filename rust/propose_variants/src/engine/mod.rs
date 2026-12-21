@@ -119,7 +119,12 @@ impl<'a> RegionCaller<'a> {
             trimmer: AssemblyRegionTrimmer::new(&args.assembly),
             likelihood_engine: ReadLikelihoodEngine::new(&args.likelihoods),
             genotyper,
-            featurizer: PermutectFeaturizer::new(&args.permutect, is_normal.to_vec()),
+            featurizer: PermutectFeaturizer::new(
+                &args.permutect,
+                is_normal.to_vec(),
+                // a mitochondrial genome is circular
+                args.mitochondria.mitochondria_mode.then(|| (0..contigs.len()).map(|c| contigs.length(c)).collect()),
+            ),
             number_of_samples: is_normal.len(),
         })
     }

@@ -2,7 +2,8 @@
 //! whole by the positional assembler, so that its haplotypes carry every variant of the molecule; its reads are scored
 //! against windows of those haplotypes; and its reads are downsampled by fragment, keeping mates together, to a depth
 //! that assembly and genotyping can hold, instead of by alignment start.  Reads of any mapping quality are kept, since
-//! the mitochondrial reads of stretches shared with nuclear copies (NUMTs) have low mapping qualities.
+//! the mitochondrial reads of stretches shared with nuclear copies (NUMTs) have low mapping qualities.  In Permutect
+//! datasets, a pair of reads on either side of the origin is a fragment through it.
 
 use std::hash::{Hash, Hasher};
 
