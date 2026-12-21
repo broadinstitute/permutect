@@ -38,7 +38,7 @@ Or, to install into an existing environment:
 conda install -c conda-forge -c bioconda permutect
 ```
 
-This installs the command line tools (`pre_permutect_filtering`, `filter_variants`, `train_artifact_model`, `preprocess_dataset`, `edit_dataset`, `segment_pileups`, `learn_read_orientation_model`, `learn_slippage_model`) along with all dependencies and, from version 1.0.0, the Rust tools `propose_variants`, `concordance` and `collect_str_slippage_counts`.  Bioconda builds the Rust tools for Linux on x86-64 and for macOS on Intel and Apple silicon, but not for Linux on ARM.  On a Mac the tools run on the CPU.
+This installs the command line tools (`pre_permutect_filtering`, `filter_variants`, `train_artifact_model`, `preprocess_dataset`, `edit_dataset`, `segment_pileups`, `learn_read_orientation_model`, `learn_slippage_model`, `call_samples`) along with all dependencies and, from version 1.0.0, the Rust tools `propose_variants`, `concordance` and `collect_str_slippage_counts`.  Bioconda builds the Rust tools for Linux on x86-64 and for macOS on Intel and Apple silicon, but not for Linux on ARM.  On a Mac the tools run on the CPU.
 
 To install from this repository instead, run `pip install .` from its root, which installs the Python tools and their dependencies (Python 3.10 or later), and build the Rust tools as rust/propose_variants/README.md describes.  The pixi environments of pixi.toml (below) provide both.
 
@@ -67,6 +67,9 @@ Without make_training_dataset, scripts/permutect.wdl runs propose_variants, with
 - filter_variants uses the artifact model from the training workflow to compute artifact likelihoods, fits the sample-specific biology model, and generates a filtered VCF.  It may also take a slippage model (below) for indels in short tandem repeats, and a replication timing track, with which the somatic prior of SNVs depends on how late each region of the genome replicates.
 
 Given a truth VCF, the workflow evaluates the filtered calls with concordance.
+
+### Calling a cohort tumor-only (scripts/permutect_cohort.wdl)
+For many samples called tumor-only on small territories, such as the drivers of clonal hematopoiesis in a cohort's genomes, scripts/permutect_cohort.wdl runs what a tumor-only run of scripts/permutect.wdl with one scatter runs, with the same commands, but on a VM per chunk of a sample list rather than six small VMs per sample.  On each VM, call_samples calls the chunk's samples one after another, or several at once, with the reference and the resources localized once for them all.  It downloads each sample's reads, the next sample's while it calls this one, or streams them; saves each finished sample's outputs to a checkpoint directory, so that a preempted VM resumes where it stopped; tries a failing sample again and then records it as failed while the others go on; and names samples in its logs only by their ordinal in the sample list.  The workflow fails before calling anything if the list has more than max_samples samples, by default 100.
 
 ### learn-slippage-model (scripts/learn_slippage_model.wdl)
 This workflow learns a sequencing technology's rates of polymerase slippage in short tandem repeats from one sample sequenced with it, eg a normal: collect_str_slippage_counts counts the fragments that change each repeat's length, and learn_slippage_model fits the model, which is the slippage_model input of the calling workflows.

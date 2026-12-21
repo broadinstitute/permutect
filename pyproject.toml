@@ -45,6 +45,7 @@ edit_dataset = "permutect.tools.edit_dataset:main"
 segment_pileups = "permutect.tools.segment_pileups:main"
 learn_read_orientation_model = "permutect.tools.learn_read_orientation_model:main"
 learn_slippage_model = "permutect.tools.learn_slippage_model:main"
+call_samples = "permutect.tools.call_samples:main"
 
 [tool.setuptools.packages.find]
 include = ["permutect*"]
