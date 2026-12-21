@@ -231,6 +231,10 @@ impl ProposeVariantsArgs {
         if self.mitochondria.mitochondria_mode {
             self.apply_mitochondria_mode()?;
         }
+        ensure!(
+            self.mitochondria.mitochondria_mode || self.mitochondria.mitochondria_base_counts.is_none(),
+            "--mitochondria-base-counts requires --mitochondria-mode"
+        );
         self.assembly.validate()?;
         self.likelihoods.validate()?;
         self.outputs.validate()?;

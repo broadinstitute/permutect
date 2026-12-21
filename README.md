@@ -82,6 +82,7 @@ The public bucket gs://permutect has resources for these workflows:
 - slippage-models: slippage models of the sequencing technologies of our evaluations, for each release
 - germline-resources: germline resources with population allele frequencies, including gnomAD's multi-nucleotide variants, and common SNPs for segment_pileups, for hg38 and hg19, with a README
 - replication-timing: replication timing tracks for hg38 and b37
+- mitochondria: PhyloTree 17 (Forensic Update 1), the phylogeny of human mtDNA haplogroups, as distributed with [haplogrep](https://github.com/genepi/haplogrep-cmd) (phylotree17_FU1a.xml and weights17_FU1a.txt), for the contamination filter of pre_permutect_filtering --mitochondria-mode.  Please cite van Oven and Kayser, "Updated comprehensive phylogenetic tree of global human mitochondrial DNA variation", Hum Mutat 30:E386–E394 (2009), and Dür, Huber and Parson, "Fine-Tuning Phylogenetic Alignment and Haplogrouping of mtDNA Sequences", Int J Mol Sci 22:5747 (2021).
 
 # Development
 

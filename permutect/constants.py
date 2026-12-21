@@ -62,6 +62,11 @@ GENOMIC_SPAN_NAME = "genomic_span"
 STEM_LOOP_MAX_ENERGY_NAME = "stem_loop_max_energy"
 NO_HAIRPIN_FILTER_NAME = "no_hairpin_filter"
 MITOCHONDRIA_MODE_NAME = "mitochondria_mode"
+MITOCHONDRIA_BASE_COUNTS_NAME = "mitochondria_base_counts"
+HAPLOGROUP_TREE_NAME = "haplogroup_tree"
+HAPLOGROUP_WEIGHTS_NAME = "haplogroup_weights"
+MITOCHONDRIA_CONTAMINATION_TABLE_NAME = "mitochondria_contamination_table"
+NO_CONTAMINATION_FILTER_NAME = "no_contamination_filter"
 # also an output of segment_pileups
 GERMLINE_MODEL_NAME = "germline_model"
 # also the output of learn_read_orientation_model

@@ -2,8 +2,9 @@
 //! Rather than building a pileup at every locus, each read's alignment is walked once, when the read arrives, adding to
 //! its sample's evidence at each locus: the number of pileup elements (bases and deletions), the qualities of the
 //! elements that are evidence of an alt allele and, when F1R2 counts are collected, the F1R2 statistics of each tumor
-//! sample.  When pileup summaries are collected, the elements of their tables' pileups at their sites are counted too,
-//! and when the tumor's sequencing errors are tallied, its samples' bases at the loci that the tallies take.
+//! sample.  When pileup summaries are collected, the elements of their tables' pileups at their sites are counted too;
+//! when base counts are collected, the tumor's bases at every locus; and when the tumor's sequencing errors are
+//! tallied, its samples' bases at the loci that the tallies take.
 //!
 //! The elements are those of GATK's pileups with deletions: one for each aligned base and each deleted reference base,
 //! except inside the adaptor.  Reads must be added in order of their starts, so that once every read starting at or
@@ -15,6 +16,7 @@ use anyhow::{Result, ensure};
 
 use crate::genome::Interval;
 use crate::outputs::ContigOutputs;
+use crate::outputs::base_counts::BaseCountLoci;
 use crate::outputs::f1r2::{F1R2CountsCollector, F1R2Thresholds, PileupStatistics};
 use crate::outputs::pileup_summaries::PileupSummarySites;
 use crate::outputs::seq_error_counts::{self, ErrorProbabilities, LOCUS_STRIDE, LocusBases, SeqErrorCounts};
@@ -119,6 +121,7 @@ pub struct LocusEvidence<'a> {
     f1r2_counts: Option<&'a mut F1R2CountsCollector>,
     f1r2_thresholds: F1R2Thresholds,
     pileup_summaries: Option<PileupSummarySites<'a>>,
+    base_counts: Option<BaseCountLoci<'a>>,
     /// each tumor sample's bases at the same slots, at the loci that the tallies of the tumor's sequencing errors take,
     /// if they are collected, and none for normal samples
     seq_error_bases: Vec<Vec<LocusBases>>,
@@ -139,7 +142,7 @@ impl<'a> LocusEvidence<'a> {
         outputs: ContigOutputs<'a>,
     ) -> Self {
         let samples = is_normal.len();
-        let ContigOutputs { f1r2: f1r2_counts, pileup_summaries, seq_error_counts } = outputs;
+        let ContigOutputs { f1r2: f1r2_counts, pileup_summaries, seq_error_counts, base_counts } = outputs;
         let f1r2_statistics = is_normal
             .iter()
             .map(|&normal| match f1r2_counts {
@@ -168,6 +171,7 @@ impl<'a> LocusEvidence<'a> {
             f1r2_thresholds: f1r2_counts.as_deref().map(F1R2CountsCollector::thresholds).unwrap_or_default(),
             f1r2_counts,
             pileup_summaries,
+            base_counts,
             seq_error_bases,
             seq_error_counts,
             error_probabilities: ErrorProbabilities::default(),
@@ -351,6 +355,9 @@ impl<'a> LocusEvidence<'a> {
         if let Some(pileup_summaries) = &mut self.pileup_summaries {
             pileup_summaries.count_read(read, first_locus, last_locus)?;
         }
+        if let Some(base_counts) = &mut self.base_counts {
+            base_counts.count_read(read, first_locus, last_locus);
+        }
         Ok(())
     }
 
@@ -416,6 +423,9 @@ impl<'a> LocusEvidence<'a> {
         if let Some(pileup_summaries) = &mut self.pileup_summaries {
             pileup_summaries.discard_before(locus);
         }
+        if let Some(base_counts) = &mut self.base_counts {
+            base_counts.discard_before(locus);
+        }
     }
 
     /// Write the pileup summaries of a complete locus, if pileup summaries are collected and it is one of their sites
@@ -424,6 +434,15 @@ impl<'a> LocusEvidence<'a> {
             Some(pileup_summaries) => pileup_summaries.write(locus),
             None => Ok(()),
         }
+    }
+
+    /// Write the base counts of a complete locus, if they are collected
+    pub fn write_base_counts(&mut self, locus: i64) -> Result<()> {
+        let Some(base_counts) = &mut self.base_counts else {
+            return Ok(());
+        };
+        let reference = self.reference.bases(&Interval::new(self.contig, locus, locus))?[0];
+        base_counts.write(locus, reference)
     }
 
     /// Collect the F1R2 counts of a complete locus from the tumor samples' statistics there, if they are collected

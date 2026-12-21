@@ -1,9 +1,10 @@
 //! The outputs that propose_variants collects as it traverses the loci, besides its calls: the stats, which count the
-//! callable sites and tally the tumor's sequencing errors, and, if requested, the F1R2 counts of the tumor samples and
-//! the pileup summaries of the tumor and the normal.
+//! callable sites and tally the tumor's sequencing errors, and, if requested, the F1R2 counts of the tumor samples, the
+//! pileup summaries of the tumor and the normal and, in mitochondria mode, the tumor's base counts.
 //! The traversal feeds each contig's loci to their collectors through a [`ContigOutputs`], and the outputs are written
 //! once it ends.
 
+pub mod base_counts;
 pub mod f1r2;
 pub mod pileup_summaries;
 pub mod seq_error_counts;
@@ -16,6 +17,7 @@ use anyhow::Result;
 
 use crate::args::ProposeVariantsArgs;
 use crate::genome::Contigs;
+use base_counts::{BaseCountLoci, BaseCountsCollector};
 use f1r2::{F1R2Args, F1R2CountsCollector};
 use pileup_summaries::{PileupSummaryArgs, PileupSummaryCollector, PileupSummarySites};
 use seq_error_counts::SeqErrorCounts;
@@ -43,6 +45,7 @@ pub struct TraversalOutputs {
     seq_error_counts: SeqErrorCounts,
     f1r2: Option<F1R2CountsCollector>,
     pileup_summaries: Option<PileupSummaryCollector>,
+    base_counts: Option<BaseCountsCollector>,
 }
 
 impl TraversalOutputs {
@@ -53,8 +56,10 @@ impl TraversalOutputs {
         let f1r2 = F1R2CountsCollector::new(&args.outputs.f1r2, &args.reference, contigs, tumor_samples)?;
         let pileup_summaries =
             PileupSummaryCollector::new(&args.outputs.pileup_summaries, contigs, samples, is_normal)?;
+        let base_counts =
+            BaseCountsCollector::new(args.mitochondria.mitochondria_base_counts.as_deref(), contigs, is_normal)?;
         let stats = stats::stats_path(&args.output);
-        Ok(Self { stats, seq_error_counts: SeqErrorCounts::default(), f1r2, pileup_summaries })
+        Ok(Self { stats, seq_error_counts: SeqErrorCounts::default(), f1r2, pileup_summaries, base_counts })
     }
 
     /// The collectors of the loci of a contig from a locus on
@@ -66,6 +71,7 @@ impl TraversalOutputs {
                 .pileup_summaries
                 .as_mut()
                 .map(|collector| PileupSummarySites::new(collector, contig, start, contig_length)),
+            base_counts: self.base_counts.as_mut().map(|collector| BaseCountLoci::new(collector, contig, start)),
         }
     }
 
@@ -77,6 +83,9 @@ impl TraversalOutputs {
         }
         if let Some(pileup_summaries) = self.pileup_summaries {
             pileup_summaries.finish()?;
+        }
+        if let Some(base_counts) = self.base_counts {
+            base_counts.finish()?;
         }
         Ok(())
     }
@@ -92,4 +101,6 @@ pub struct ContigOutputs<'a> {
     pub f1r2: Option<&'a mut F1R2CountsCollector>,
     /// the pileup summary sites of the contig, if pileup summaries are collected
     pub pileup_summaries: Option<PileupSummarySites<'a>>,
+    /// the base counts of the contig's loci, if they are collected
+    pub base_counts: Option<BaseCountLoci<'a>>,
 }

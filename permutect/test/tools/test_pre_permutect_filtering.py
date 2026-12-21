@@ -2,11 +2,14 @@ import math
 import tempfile
 
 import cyvcf2
+import pysam
 import pytest
 
 from permutect import constants
 from permutect.test.test_file_names import *
+from permutect.test.utils import test_mitochondrial_contamination as mct
 from permutect.tools import pre_permutect_filtering
+from permutect.utils.mitochondrial_contamination import BASES
 
 
 def run_pre_permutect_filtering(input_vcf: str, reference: str, extra_args: tuple[str, ...] = ()):
@@ -193,3 +196,134 @@ def test_strand_bias_filter_at_multiallelic_sites(tmp_path):
     input_vcf = tmp_path / "multiallelic_strand.vcf"
     write_vcf_with_strand_counts(input_vcf, records)
     assert strand_biased_records(input_vcf, ("--mitochondria-mode",)) == {(6000000, ("C",)), (8000000, ("G", "C"))}
+
+
+@pytest.fixture(scope="module")
+def contamination_inputs(tmp_path_factory) -> dict:
+    """
+    The synthetic chrM of test_mitochondrial_contamination, an A1 sample with B contamination at 1%, as a FASTA, base
+    counts, PhyloTree files and a VCF of its records:
+      a B allele at 1%, contamination -> filtered
+      B's allele at 30%, a heteroplasmy -> not filtered
+      a heteroplasmy that no contaminant carries, and a deletion -> no log odds
+      a B allele at 1% in a record with a heteroplasmy -> not filtered, since not every alt allele is contamination
+    """
+    directory = tmp_path_factory.mktemp("contamination")
+    reference = mct.synthetic_reference()
+    fasta = directory / "chrM.fasta"
+    fasta.write_text(">chrM\n" + "\n".join(reference[i : i + 60] for i in range(0, len(reference), 60)) + "\n")
+    pysam.faidx(str(fasta))
+    base_counts = directory / "base-counts.tsv"
+    mct.write_base_counts(base_counts, reference, mct.synthetic_counts(reference, 0.01))
+    tree, weights = mct.write_tree(directory, reference)
+
+    def ref(locus):
+        return reference[locus - 1]
+
+    def other_alt(locus):
+        # a base that is neither the reference nor B's
+        return BASES[(BASES.index(ref(locus)) + 2) % 4]
+
+    b0, b1, b2 = mct.B_LOCI[:3]
+    het = mct.HETEROPLASMY_LOCUS
+    records = [
+        (b0, ref(b0), mct.alt_of(reference, b0), "1400,600"),
+        (b1, ref(b1), mct.alt_of(reference, b1), "1979,21"),
+        (b2, ref(b2), f"{mct.alt_of(reference, b2)},{other_alt(b2)}", "1679,21,300"),
+        (het, ref(het), mct.alt_of(reference, het), "1600,400"),
+        (het + 10, ref(het + 10) + ref(het + 11), ref(het + 10), "1950,50"),
+    ]
+    vcf = directory / "calls.vcf"
+    with open(vcf, "w") as file:
+        file.write(
+            "##fileformat=VCFv4.2\n"
+            '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+            '##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Allelic depths">\n'
+            f"##contig=<ID=chrM,length={len(reference)}>\n"
+            "##tumor_sample=sample\n"
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tsample\n"
+        )
+        for position, ref_allele, alts, ad in records:
+            file.write(f"chrM\t{position}\t.\t{ref_allele}\t{alts}\t.\tPASS\t.\tGT:AD\t0/1:{ad}\n")
+    contamination_args = (
+        "--mitochondria-mode",
+        "--mitochondria-base-counts",
+        str(base_counts),
+        "--haplogroup-tree",
+        tree,
+        "--haplogroup-weights",
+        weights,
+    )
+    return dict(vcf=str(vcf), fasta=str(fasta), args=contamination_args, directory=directory)
+
+
+def contamination_results(output_vcf) -> dict[int, tuple[bool, object]]:
+    """Each record's position, whether it is filtered as contamination, and its log odds"""
+    return {
+        v.POS: (
+            pre_permutect_filtering.CONTAMINATION_FILTER in record_filters(v),
+            v.INFO.get(pre_permutect_filtering.CONTAMINATION_LOG_ODDS_INFO_KEY),
+        )
+        for v in cyvcf2.VCF(output_vcf.name)
+    }
+
+
+def test_contamination_filter(contamination_inputs):
+    table = contamination_inputs["directory"] / "contamination.tsv"
+    output_vcf = run_pre_permutect_filtering(
+        contamination_inputs["vcf"],
+        contamination_inputs["fasta"],
+        contamination_inputs["args"] + ("--mitochondria-contamination-table", str(table)),
+    )
+    results = contamination_results(output_vcf)
+    b0, b1, b2 = mct.B_LOCI[:3]
+    het = mct.HETEROPLASMY_LOCUS
+    assert [locus for locus, (filtered, _) in results.items() if filtered] == [b1]
+    assert results[b0][1] < 0 < results[b1][1]
+    # the multiallelic record's B allele is contamination, and its heteroplasmy, which no contaminant carries, has no
+    # log odds
+    assert results[b2][1][0] > 0 and results[b2][1][1] is None
+    assert results[het][1] is None and results[het + 10][1] is None
+    assert [line.split("\t")[0] for line in table.read_text().splitlines()] == ["haplogroup", "A1", "B"]
+
+
+def test_no_contamination_filter(contamination_inputs):
+    # for a mixture: the log odds without the filter
+    output_vcf = run_pre_permutect_filtering(
+        contamination_inputs["vcf"],
+        contamination_inputs["fasta"],
+        contamination_inputs["args"] + ("--no-contamination-filter",),
+    )
+    results = contamination_results(output_vcf)
+    assert not any(filtered for filtered, _ in results.values())
+    assert results[mct.B_LOCI[1]][1] > 0
+
+
+@pytest.mark.parametrize(
+    "args, error",
+    [
+        (("--mitochondria-mode", "--mitochondria-base-counts", "counts.tsv"), "go together"),
+        (
+            (
+                "--mitochondria-base-counts",
+                "counts.tsv",
+                "--haplogroup-tree",
+                "tree.xml",
+                "--haplogroup-weights",
+                "w.txt",
+            ),
+            "is for --mitochondria-mode",
+        ),
+        (
+            ("--mitochondria-mode", "--mitochondria-contamination-table", "table.tsv"),
+            "requires --mitochondria-base-counts",
+        ),
+    ],
+)
+def test_contamination_argument_errors(args, error, capsys):
+    # the base counts without PhyloTree, the contamination filter outside mitochondria mode, and a table without an
+    # estimate
+    argv = ["--" + constants.INPUT_NAME, "in.vcf", "--" + constants.REFERENCE_NAME, "ref.fasta"]
+    with pytest.raises(SystemExit):
+        pre_permutect_filtering.parse_arguments(argv + ["--" + constants.OUTPUT_NAME, "out.vcf", *args])
+    assert error in capsys.readouterr().err

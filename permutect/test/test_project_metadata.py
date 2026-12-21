@@ -1,8 +1,9 @@
 """
-Checks that the console scripts in pyproject.toml and the README agree with the code and the files in the repo, and that
-the .dockerignore agrees with the Dockerfile.
+Checks that the console scripts in pyproject.toml and the README agree with the code and the files in the repo, that
+the .dockerignore agrees with the Dockerfile, and that Permutect's code imports none of the dev dependencies.
 """
 
+import ast
 import importlib
 import os
 import re
@@ -35,6 +36,30 @@ def test_console_scripts_point_to_functions():
         module_name, function_name = entry_point.split(":")
         module = importlib.import_module(module_name)  # ModuleNotFoundError for a deleted tool
         assert callable(getattr(module, function_name, None)), f"{name}: {entry_point} is not a function"
+
+
+def test_code_imports_no_dev_dependency():
+    # the dev dependencies, such as scipy for the tests' reference distributions, are in neither the docker image nor the
+    # Bioconda package
+    dev = {
+        re.split(r"[^\w-]", requirement)[0] for requirement in pyproject()["project"]["optional-dependencies"]["dev"]
+    }
+    package_dir = os.path.join(REPO_DIR, "permutect")
+    imports = []
+    for directory, _, files in os.walk(package_dir):
+        if os.path.relpath(directory, package_dir).split(os.sep)[0] == "test":
+            continue
+        for file in (file for file in files if file.endswith(".py")):
+            path = os.path.join(directory, file)
+            with open(path) as source:
+                for node in ast.walk(ast.parse(source.read(), path)):
+                    if isinstance(node, ast.Import):
+                        imports += [(path, alias.name) for alias in node.names]
+                    elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                        imports.append((path, node.module))
+    assert imports
+    dev_imports = [(os.path.relpath(path, REPO_DIR), name) for path, name in imports if name.split(".")[0] in dev]
+    assert not dev_imports, f"imports of dev dependencies: {dev_imports}"
 
 
 def test_readme_lists_the_console_scripts():

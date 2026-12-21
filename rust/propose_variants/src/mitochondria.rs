@@ -6,6 +6,7 @@
 //! datasets, a pair of reads on either side of the origin is a fragment through it.
 
 use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Args;
@@ -48,6 +49,11 @@ pub struct MitochondriaArgs {
     /// In mitochondria mode, keep about enough fragments, mates together, for this mean depth.  0 keeps every read.
     #[arg(long, default_value_t = 2000)]
     pub mitochondria_target_depth: u32,
+
+    /// In mitochondria mode, write each locus's counts of A, C, G and T in the tumor's reads to this table, from which
+    /// pre_permutect_filtering --mitochondria-mode estimates and filters contamination
+    #[arg(long)]
+    pub mitochondria_base_counts: Option<PathBuf>,
 }
 
 /// The fraction of fragments to keep for a mean depth of `target_depth` over intervals of one contig: 1 if their reads
