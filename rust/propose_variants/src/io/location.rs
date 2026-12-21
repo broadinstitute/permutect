@@ -6,10 +6,12 @@ use std::io::Read as _;
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use log::warn;
-use rust_htslib::{bam, bcf, bgzf};
+use rust_htslib::{bam, bam::Read as _, bcf, bcf::Read as _, bgzf};
 use url::Url;
+
+use super::indexed_vcf::IndexedVcf;
 
 /// Where Linux distributions and macOS keep the certificates of the certificate authorities
 const CA_BUNDLES: [&str; 5] = [
@@ -92,18 +94,33 @@ pub fn open_indexed_reads(path: &Path, index: Option<&Path>) -> Result<bam::Inde
         Some(index) => bam::IndexedReader::from_path_and_index(path, index).map_err(Into::into),
         None => open(path, bam::IndexedReader::from_path, bam::IndexedReader::from_url),
     };
+    let reader = reader.and_then(|reader| {
+        // rust-htslib doesn't check that htslib read the header, which it reads apart from the index (BG-46)
+        ensure!(!reader.header().inner_ptr().is_null(), "can't read the header");
+        Ok(reader)
+    });
     reader.with_context(|| format!("can't open indexed reads {}", path.display()))
 }
 
 /// A VCF, read from start to end
 pub fn open_vcf(path: &Path) -> Result<bcf::Reader> {
-    open(path, bcf::Reader::from_path, bcf::Reader::from_url).with_context(|| format!("can't open {}", path.display()))
+    let reader = open(path, bcf::Reader::from_path, bcf::Reader::from_url).and_then(|reader| {
+        // rust-htslib doesn't check that htslib read the header (BG-46)
+        // SAFETY: the pointer is only compared with null
+        ensure!(!unsafe { reader.header().as_ptr() }.is_null(), "can't read the header");
+        Ok(reader)
+    });
+    reader.with_context(|| format!("can't open {}", path.display()))
 }
 
 /// A VCF with a tabix or CSI index beside it, read by region
-pub fn open_indexed_vcf(path: &Path) -> Result<bcf::IndexedReader> {
-    open(path, bcf::IndexedReader::from_path, bcf::IndexedReader::from_url)
-        .with_context(|| format!("can't open indexed {}", path.display()))
+pub fn open_indexed_vcf(path: &Path) -> Result<IndexedVcf> {
+    let name = match path.to_str() {
+        Some(name) if is_url(path) => url_of(name)?.to_string(),
+        Some(name) => name.to_string(),
+        None => bail!("{} is not UTF-8", path.display()),
+    };
+    IndexedVcf::open(&name).with_context(|| format!("can't open indexed {}", path.display()))
 }
 
 /// The whole of a text file, plain, gzipped or bgzipped
@@ -142,6 +159,40 @@ mod tests {
         assert_eq!(failing_until(REMOTE_ATTEMPTS + 1, "gs://bucket/variants.vcf.gz"), (None, REMOTE_ATTEMPTS as usize));
         assert_eq!(failing_until(2, "variants.vcf.gz"), (None, 1));
         assert_eq!(failing_until(1, "variants.vcf.gz"), (Some(1), 1));
+    }
+
+    /// htslib's synced VCF reader returns 0 when it can't open a file or its index, as when a request for a remote file
+    /// fails, which rust-htslib's bcf::IndexedReader took for success before reading the header that the reader lacks,
+    /// so that propose_variants crashed with a segfault instead of trying again (BG-46).  htslib opens a file:// URL as
+    /// it opens a remote file, without the check of rust-htslib's from_path that a local file exists.
+    #[test]
+    fn an_indexed_vcf_that_cant_be_opened_is_an_error_that_is_tried_again() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = bgzf::Writer::from_path(dir.path().join("unindexed.vcf.gz")).unwrap();
+        writer.write_all(b"##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n").unwrap();
+        drop(writer);
+        for name in ["missing.vcf.gz", "unindexed.vcf.gz"] {
+            let url = format!("file://{}", dir.path().join(name).display());
+            let mut attempts = 0;
+            let result = retrying_after(Path::new(&url), Duration::ZERO, |_| {
+                attempts += 1;
+                open_indexed_vcf(Path::new(&url))
+            });
+            let Err(error) = result else { panic!("opened {url}") };
+            assert_eq!(attempts, REMOTE_ATTEMPTS, "{url}");
+            assert!(format!("{error:#}").contains(&format!("can't open indexed {url}")), "{error:#}");
+        }
+    }
+
+    /// rust-htslib's VCF reader doesn't check that htslib read the header, which reading records then dereferences
+    #[test]
+    fn a_vcf_whose_header_cant_be_read_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("headless.vcf");
+        std::fs::write(&path, "##fileformat=VCFv4.2\n").unwrap(); // no #CHROM line
+        let Err(error) = open_vcf(&path) else { panic!("opened a VCF without a header") };
+        assert!(format!("{error:#}").contains("header"), "{error:#}");
     }
 
     #[test]
