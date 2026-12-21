@@ -27,6 +27,12 @@ pub use result_set::AssemblyResultSet;
 /// The reference haplotype is aligned to the reference bases of the region's padded span with this much more padding
 pub const REFERENCE_PADDING_FOR_ASSEMBLY: i64 = 500;
 
+/// The default of --max-num-haplotypes-in-population, outside mitochondria mode
+pub const DEFAULT_MAX_HAPLOTYPES: usize = 128;
+
+/// The default of --min-event-base-quality, outside mitochondria mode
+pub const DEFAULT_MIN_EVENT_BASE_QUALITY: u8 = 12;
+
 /// How regions are assembled and trimmed, with the names and Mutect2 defaults of GATK's arguments
 #[derive(Args, Debug, Clone)]
 pub struct AssemblyArgs {
@@ -39,9 +45,10 @@ pub struct AssemblyArgs {
     #[arg(long, default_value_t = 4)]
     pub min_dangling_branch_length: usize,
 
-    /// Maximum number of haplotypes of a region, the reference included
-    #[arg(long, default_value_t = 128)]
-    pub max_num_haplotypes_in_population: usize,
+    /// Maximum number of haplotypes of a region, the reference included.  By default 128, or 512 in
+    /// --mitochondria-mode.
+    #[arg(long)]
+    pub max_num_haplotypes_in_population: Option<usize>,
 
     /// Minimum number of reads supporting an event
     #[arg(long = "min-pruning", default_value_t = 2)]
@@ -73,9 +80,10 @@ pub struct AssemblyArgs {
 
     /// Aligned bases of at least --min-base-quality-score but below this quality, such as those of NovaSeq's Q11 bin,
     /// can't make events: assembly reads them as the reference base, so that their errors make no k-mers but, unlike
-    /// bases below --min-base-quality-score, they don't split their reads
-    #[arg(long, default_value_t = 12)]
-    pub min_event_base_quality: u8,
+    /// bases below --min-base-quality-score, they don't split their reads.  By default 12, or 20 in
+    /// --mitochondria-mode.
+    #[arg(long)]
+    pub min_event_base_quality: Option<u8>,
 
     /// Substitutions within this distance of each other in a haplotype merge into MNPs.  0 turns MNPs off.
     #[arg(long, visible_alias = "mnp-dist", default_value_t = 1)]
@@ -125,6 +133,18 @@ pub struct AssemblyArgs {
     /// to genotype
     #[arg(long, default_value_t = 75)]
     pub padding_around_strs: i64,
+
+    /// Align haplotypes to the reference by their assembled events rather than by Smith-Waterman, which takes seconds
+    /// for each haplotype of a whole mitochondrial genome.  Mitochondria mode sets this.
+    #[arg(skip)]
+    pub haplotype_cigars_from_events: bool,
+
+    /// With this natural log odds threshold, adaptive pruning estimates an error rate for each kind of substitution (by
+    /// reference and alt base) and keeps a substitution if its reads are unlikely errors by a binomial test, without
+    /// Mutect2's prior on the allele fraction, whose cost grows with depth.  Mitochondria mode sets this, for
+    /// heteroplasmies below 1% at thousands of reads.
+    #[arg(skip)]
+    pub substitution_pruning_log_odds: Option<f64>,
 }
 
 impl AssemblyArgs {
@@ -136,7 +156,7 @@ impl AssemblyArgs {
             self.disable_adaptive_pruning || self.adaptive_pruning_initial_error_rate < 1.0,
             "--adaptive-pruning-initial-error-rate must be below 1"
         );
-        ensure!(self.max_num_haplotypes_in_population > 0, "--max-num-haplotypes-in-population must be positive");
+        ensure!(self.max_haplotypes() > 0, "--max-num-haplotypes-in-population must be positive");
         ensure!(
             self.adaptive_pruning_initial_error_rate > 0.0,
             "--adaptive-pruning-initial-error-rate must be positive"
@@ -146,6 +166,16 @@ impl AssemblyArgs {
             "padding around events must not be negative"
         );
         Ok(())
+    }
+
+    /// The most haplotypes of a region, the reference included
+    pub fn max_haplotypes(&self) -> usize {
+        self.max_num_haplotypes_in_population.unwrap_or(DEFAULT_MAX_HAPLOTYPES)
+    }
+
+    /// The lowest quality of a base that can make an event
+    pub fn min_event_quality(&self) -> u8 {
+        self.min_event_base_quality.unwrap_or(DEFAULT_MIN_EVENT_BASE_QUALITY)
     }
 
     pub fn haplotype_to_reference_sw_parameters(&self) -> SwParameters {
@@ -278,7 +308,7 @@ mod tests {
         assert_eq!(args.kmer_size, 10);
         assert_eq!(args.max_mnp_distance, 1);
         assert_eq!(args.min_base_quality_score, 10);
-        assert_eq!(args.min_event_base_quality, 12);
+        assert_eq!((args.max_haplotypes(), args.min_event_quality()), (128, 12));
         assert_eq!(args.haplotype_to_reference_sw_parameters(), NEW_SW_PARAMETERS);
         assert_eq!(args.pruning_lod_threshold, LN_10);
         assert!(args.validate().is_ok());

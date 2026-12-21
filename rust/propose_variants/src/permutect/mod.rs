@@ -114,6 +114,8 @@ pub struct PermutectFeaturizer {
     unreverted_germline_fraction: f64,
     /// whether each sample, in sample order, is a normal
     is_normal: Vec<bool>,
+    /// in mitochondria mode, the length of each contig, in dictionary order, whose fragments are a circular molecule's
+    circular_contig_lengths: Option<Vec<i64>>,
 }
 
 /// Which non-artifacts a region's training data have
@@ -158,8 +160,8 @@ struct PendingRecord {
 
 impl PermutectFeaturizer {
     /// A featurizer for the datasets of the arguments, if there are any, for samples whose normal status is given in
-    /// sample order
-    pub fn new(args: &PermutectArgs, is_normal: Vec<bool>) -> Option<Self> {
+    /// sample order, with the lengths of the contigs if they're circular, as in mitochondria mode
+    pub fn new(args: &PermutectArgs, is_normal: Vec<bool>, circular_contig_lengths: Option<Vec<i64>>) -> Option<Self> {
         let training = args.permutect_training_dataset.is_some();
         let test = args.permutect_test_dataset.is_some();
         (training || test).then_some(Self {
@@ -169,6 +171,7 @@ impl PermutectFeaturizer {
             max_alt_count: args.permutect_alt_downsample,
             unreverted_germline_fraction: args.permutect_unreverted_germline_fraction,
             is_normal,
+            circular_contig_lengths,
         })
     }
 
@@ -338,6 +341,7 @@ impl PermutectFeaturizer {
         }
         // a random generator for each call, so that downsampling doesn't depend on the order in which calls are made
         let mut random = fastrand::Rng::with_seed(((call.contig as u64) << 40) ^ call.start as u64);
+        let circular_contig_length = self.circular_contig_lengths.as_ref().map(|lengths| lengths[call.contig]);
         reads_of_allele
             .into_iter()
             .zip(limits)
@@ -346,7 +350,8 @@ impl PermutectFeaturizer {
                     return Vec::new();
                 }
                 downsample(&mut reads, limit, &mut random);
-                reads.iter().map(|read| featurize_read(read, call, haplotypes.best_haplotype(read))).collect()
+                let best = |read: &&Read| haplotypes.best_haplotype(read);
+                reads.iter().map(|read| featurize_read(read, call, best(read), circular_contig_length)).collect()
             })
             .collect()
     }
@@ -576,7 +581,7 @@ mod tests {
     fn arguments() {
         // without datasets there's nothing to featurize
         let defaults = args(&[]).validate().unwrap();
-        assert!(PermutectFeaturizer::new(&defaults.permutect, vec![false]).is_none());
+        assert!(PermutectFeaturizer::new(&defaults.permutect, vec![false], None).is_none());
         assert!(!defaults.activity.genotype_germline_sites && !defaults.activity.genotype_pon_sites);
 
         // training data implies genotyping germline and panel of normals sites, but test data doesn't
@@ -694,7 +699,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dataset = dir.path().join("test-dataset.txt");
         let args = args(&["--permutect-test-dataset", dataset.to_str().unwrap()]).permutect;
-        let featurizer = PermutectFeaturizer::new(&args, vec![true, false]).unwrap();
+        let featurizer = PermutectFeaturizer::new(&args, vec![true, false], None).unwrap();
         let region = region(false);
         let window = Interval::new(0, 1, 60);
         let resources = RegionResources { test_truth: Some(vec![truth_variant(b"T")]), ..Default::default() };
@@ -709,6 +714,7 @@ mod tests {
                 &tumor_reads[n],
                 call,
                 Some(&region.haplotype_fragment_likelihoods.alleles()[usize::from(n % 2 == 1)].bases),
+                None,
             )
         };
         let expected = DatasetRecord {
@@ -766,7 +772,7 @@ mod tests {
         let args =
             args(&["--permutect-training-dataset", dataset.to_str().unwrap(), "--permutect-ref-downsample", "2"]);
         let args = args.permutect;
-        let featurizer = PermutectFeaturizer::new(&args, vec![true, false]).unwrap();
+        let featurizer = PermutectFeaturizer::new(&args, vec![true, false], None).unwrap();
         let window = Interval::new(0, 1, 60);
         // a rare allele at 40% allele fraction is neither an artifact nor germline, unless it's in the panel of normals
         let records = featurizer.region_records(
@@ -814,7 +820,7 @@ mod tests {
         let mut texts = Vec::new();
         for dataset in [&plain, &bgzipped] {
             let args = args(&["--permutect-test-dataset", dataset.to_str().unwrap()]).permutect;
-            let featurizer = PermutectFeaturizer::new(&args, vec![true, false]).unwrap();
+            let featurizer = PermutectFeaturizer::new(&args, vec![true, false], None).unwrap();
             let window = Interval::new(0, 1, 60);
             let resources = RegionResources::default();
             let records =

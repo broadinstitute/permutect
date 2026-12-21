@@ -88,6 +88,11 @@ impl Read {
         self.start - self.leading_clip_length(CigarOp::is_clipping)
     }
 
+    /// The end of the alignment had its soft- and hard-clipped bases been aligned
+    pub fn unclipped_end(&self) -> i64 {
+        self.end() + clip_length(self.cigar.elements().iter().rev(), CigarOp::is_clipping)
+    }
+
     fn leading_clip_length(&self, counts: impl Fn(CigarOp) -> bool) -> i64 {
         clip_length(self.cigar.elements().iter(), counts)
     }
@@ -276,6 +281,7 @@ mod tests {
         assert_eq!(read.end(), 109);
         assert_eq!(read.soft_start(), 97);
         assert_eq!(read.unclipped_start(), 95);
+        assert_eq!(read.unclipped_end(), 111);
     }
 
     #[test]

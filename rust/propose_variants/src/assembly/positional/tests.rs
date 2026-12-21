@@ -413,3 +413,59 @@ fn simulate(reference: &[u8], truth: &[TrueHaplotype], depth: usize, rng: &mut f
     reads.sort_by(|a, b| (a.start, &a.name, a.is_reverse_strand()).cmp(&(b.start, &b.name, b.is_reverse_strand())));
     reads
 }
+
+/// Haplotypes aligned to the reference by their events, as in mitochondria mode, have the same events as those aligned
+/// by Smith-Waterman
+#[test]
+fn cigars_from_events_give_the_events_of_smith_waterman() {
+    let mut args = TestArgs::parse_from(["test"]).assembly;
+    let by_smith_waterman = PositionalAssembler::new(&args);
+    args.haplotype_cigars_from_events = true;
+    let by_events = PositionalAssembler::new(&args);
+    for case in cases() {
+        let reads = finalized_reads(&case);
+        let location = Interval::new(0, 1, case.reference.len() as i64);
+        let cigar = crate::read::cigar::Cigar(vec![crate::read::cigar::CigarElement::new(
+            crate::read::cigar::CigarOp::M,
+            case.reference.len(),
+        )]);
+        let reference_haplotype = crate::haplotype::Haplotype::new(case.reference.clone(), true, location, &cigar, 0);
+        let assemble = |assembler: &PositionalAssembler| {
+            assembler.assemble(&reads, &reference_haplotype, &case.reference, 1).unwrap()
+        };
+        let (expected, actual) = (assemble(&by_smith_waterman), assemble(&by_events));
+        assert_eq!(expected.len(), actual.len(), "{}", case.name);
+        assert!(!expected.is_empty(), "{}: no alt haplotypes", case.name);
+        for (expected, actual) in expected.iter().zip(&actual) {
+            assert_eq!(expected.bases, actual.bases, "{}", case.name);
+            let events = |haplotype| crate::haplotype::EventMap::from_haplotype(haplotype, &case.reference, 1, 1);
+            assert_eq!(events(expected), events(actual), "{}: {} vs {}", case.name, expected.cigar, actual.cigar);
+        }
+    }
+}
+
+/// At high depth, pruning substitutions by their own error rates, as in mitochondria mode, keeps an SNV in 1% of the
+/// reads, which one error rate for every kind of event and Mutect2's prior on the allele fraction prune
+#[test]
+fn pruning_substitutions_by_kind_keeps_a_one_percent_snv_at_high_depth() {
+    let mut rng = fastrand::Rng::with_seed(11);
+    let reference = random_bases(&mut rng, 1_200);
+    let p = 600;
+    let snv = PositionalEvent::new(p, &reference[p..p + 1], if reference[p] != b'A' { b"A" } else { b"C" });
+    let case = Case {
+        name: "SNV in 1% of the reads at 1,500x",
+        reference,
+        truth: vec![true_haplotype(vec![], 0.99), true_haplotype(vec![snv.clone()], 0.01)],
+        span: (p - 30, p + 30),
+        depth: 1_500,
+    };
+    let reads = finalized_reads(&case);
+    let has_snv = |by_kind: bool| {
+        let mut args = TestArgs::parse_from(["test"]).assembly;
+        args.substitution_pruning_log_odds = by_kind.then_some(crate::mitochondria::SUBSTITUTION_PRUNING_LOG_ODDS);
+        let (haplotypes, _) = PositionalAssembler::new(&args).assembled_haplotypes(&reads, &case.reference, 1);
+        haplotypes.iter().any(|haplotype| haplotype.events.contains(&snv))
+    };
+    assert!(!has_snv(false), "{}: kept without pruning substitutions by kind", case.name);
+    assert!(has_snv(true), "{}: pruned by kind", case.name);
+}

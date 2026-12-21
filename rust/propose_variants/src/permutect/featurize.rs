@@ -151,14 +151,22 @@ pub fn downsample<T>(items: &mut Vec<T>, limit: usize, random: &mut fastrand::Rn
 /// pair and whether it's on the reverse strand; the call's distances from the ends of the read, counting clipped bases,
 /// which may have been clipped to fit the read into its assembly region; its fragment length; the call's distances from
 /// the ends of the fragment; and, for each range of distances from the call, the inserted bases, deleted bases,
-/// mismatches, very bad quality bases and bad quality bases of its alignment to its best haplotype.
-pub fn featurize_read(read: &Read, call: &VariantCall, best_haplotype: Option<&[u8]>) -> ReadVector {
+/// mismatches, very bad quality bases and bad quality bases of its alignment to its best haplotype.  On a circular
+/// contig, whose length is given in mitochondria mode, a pair of reads on either side of the origin is a fragment
+/// through it.
+pub fn featurize_read(
+    read: &Read,
+    call: &VariantCall,
+    best_haplotype: Option<&[u8]>,
+    circular_contig_length: Option<i64>,
+) -> ReadVector {
     // the call's distance from the nearer end of the read, which the ranged features take as the call's offset in the
     // read even when the call is nearer the read's end, as in the data on which Permutect's models were trained
     let position = read_position(read, call).unwrap_or(0);
     let hard_clips: usize = read.cigar.elements().iter().filter(|e| e.op == CigarOp::H).map(|e| e.len).sum();
-    let fragment_length = read.fragment_length.abs();
-    let fragment_start = mate_start(read).min(read.unclipped_start());
+    let (fragment_start, fragment_length) = circular_contig_length
+        .and_then(|length| fragment_through_origin(read, length))
+        .unwrap_or_else(|| (mate_start(read).min(read.unclipped_start()), read.fragment_length.abs()));
 
     let mut features = [0; READ_VECTOR_LENGTH];
     let (read_features, ranged) = features.split_at_mut(READ_FEATURES);
@@ -179,6 +187,30 @@ pub fn featurize_read(read: &Read, call: &VariantCall, best_haplotype: Option<&[
         ranged.copy_from_slice(ranged_features(read, haplotype, position).as_flattened());
     }
     features
+}
+
+/// The start and length of the fragment of a read whose mate is on the other side of the origin of a circular contig of
+/// the given length, or `None` unless the read and its mate start more than half the contig apart.  The fragment runs
+/// from the higher read's start, through the origin, to the lower read's end, so for the lower read it starts before
+/// position 1, at the higher read's start less the contig's length.  It's measured from the positions, since aligners
+/// give such a pair the length of its linear span or, as BWA does, the distance between the reads' 5' ends; the mate,
+/// whose alignment isn't known, is taken to span as many positions as the read, unclipped.
+fn fragment_through_origin(read: &Read, contig_length: i64) -> Option<(i64, i64)> {
+    if !read.is_paired()
+        || read.mate_is_unmapped()
+        || read.mate_contig != Some(read.contig)
+        || (read.start - read.mate_start).abs() <= contig_length / 2
+    {
+        return None;
+    }
+    let read_is_higher = read.start > read.mate_start;
+    let (higher_start, lower_end) = if read_is_higher {
+        (read.unclipped_start(), read.mate_start + read.unclipped_end() - read.unclipped_start())
+    } else {
+        (read.mate_start, read.unclipped_end())
+    };
+    let start = if read_is_higher { higher_start } else { higher_start - contig_length };
+    Some((start, contig_length - higher_start + 1 + lower_end))
 }
 
 /// The start of a read's mate, or zero if it's unpaired or its mate is unmapped
@@ -351,7 +383,7 @@ mod tests {
         let mut read = read_of(&[&haplotype[10..27], b"A", &haplotype[28..50]].concat());
         read.read_group = 1;
         [(3, 5), (22, 15), (38, 5)].into_iter().for_each(|(offset, qual)| read.quals[offset] = qual);
-        let features = featurize_read(&read, &snv, Some(haplotype));
+        let features = featurize_read(&read, &snv, Some(haplotype), None);
         // its read group, mapping quality, base quality at the call, first of pair, forward, the call 15 and 40 - 15
         // bases from its ends, its fragment length, and the call 1015 - 1000 and 1000 + 150 - 1015 bases from the ends
         // of the fragment
@@ -363,7 +395,7 @@ mod tests {
         // with two bases inserted after its offset 17, 2 bases after the call, and two haplotype bases deleted after
         // its offset 24, 9 bases after the call
         let read = read_of(&[&haplotype[10..28], b"TT", &haplotype[28..33], &haplotype[35..50]].concat());
-        let features = featurize_read(&read, &snv, Some(haplotype));
+        let features = featurize_read(&read, &snv, Some(haplotype), None);
         assert_eq!(features[10..], [2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0]);
 
         // a reverse read, second of its pair, with five bases hard clipped and the call in a deletion, 9 bases from
@@ -371,10 +403,31 @@ mod tests {
         let mut read = paired_read("r", 1000, "5H20M2D10M", &[b'A'; 30], true, 900, -200);
         read.flags &= !crate::read::flags::FIRST_OF_PAIR;
         read.mapping_quality = 45;
-        let features = featurize_read(&read, &call(1020, &[b"C", b"G"]), None);
+        let features = featurize_read(&read, &call(1020, &[b"C", b"G"]), None, None);
         // the default base quality, the call 9 and 30 + 5 - 9 bases from the read's ends, and 1020 - 900 and
         // 900 + 200 - 1020 bases from the fragment's
         assert_eq!(features[..10], [0, 45, DEFAULT_BASE_QUALITY, 0, 1, 9, 26, 200, 120, 80]);
         assert!(features[10..].iter().all(|&feature| feature == 0));
+    }
+
+    /// The fragments of reads on either side of the origin of a circular contig of 1,000 bases: a forward read at
+    /// 951-990 and its reverse mate at 11-50 are one fragment, of 951-1,000 and 1-50
+    #[test]
+    fn featurizing_reads_through_the_origin() {
+        // whatever fragment length the aligner gives
+        let higher = paired_read("r", 951, "40M", &[b'A'; 40], false, 11, 940);
+        let lower = paired_read("r", 11, "40M", &[b'A'; 40], true, 951, -940);
+        // a call 966 - 951 bases from the fragment's start and 1,000 + 50 + 1 - 966 from its end
+        let features = featurize_read(&higher, &call(966, &[b"A", b"C"]), None, Some(1000));
+        assert_eq!(features[7..10], [100, 15, 85]);
+        // a call 31 + 49 bases from the fragment's start, 49 bases before the origin, and 50 + 1 - 31 from its end
+        let features = featurize_read(&lower, &call(31, &[b"A", b"C"]), None, Some(1000));
+        assert_eq!(features[7..10], [100, 80, 20]);
+        // on a contig that isn't circular, the aligner's fragment length
+        assert_eq!(featurize_read(&higher, &call(966, &[b"A", b"C"]), None, None)[7], 940);
+        // and on a circular one, for a pair less than half the contig apart
+        let near = paired_read("r", 100, "40M", &[b'A'; 40], false, 300, 240);
+        let features = featurize_read(&near, &call(115, &[b"A", b"C"]), None, Some(1000));
+        assert_eq!(features[7..10], [240, 15, 225]);
     }
 }

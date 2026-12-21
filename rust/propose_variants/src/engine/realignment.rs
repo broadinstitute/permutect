@@ -1,14 +1,19 @@
 //! Realigning reads to the reference through their best haplotypes, so that annotations and Permutect see alignments
-//! consistent with the assembly rather than the aligner's.
+//! consistent with the assembly rather than the aligner's.  Reads may be aligned to windows of long haplotypes, such as
+//! those of a whole mitochondrial genome, rather than to whole haplotypes.
 
 use std::cmp::Reverse;
 use std::sync::Arc;
+
+use rustc_hash::FxHashMap;
 
 use crate::alignment::{
     append_clipped_elements, apply_cigar_to_cigar, left_align_indels, read_start_on_reference_haplotype,
     trim_cigar_by_bases,
 };
+use crate::genome::Interval;
 use crate::haplotype::Haplotype;
+use crate::likelihoods::HaplotypeWindows;
 use crate::likelihoods::allele_likelihoods::AlleleLikelihoods;
 use crate::read::Read;
 use crate::read::cigar::{Cigar, CigarBuilder};
@@ -18,31 +23,55 @@ use crate::smith_waterman::{OverhangStrategy, SwParameters, align};
 /// Haplotypes beyond the read's end pad its alignment to the reference with this many matches
 const HAPLOTYPE_CIGAR_PADDING: usize = 1000;
 
+/// A window of a haplotype with its padded alignment to the reference, and the same window of the reference haplotype
+type HaplotypeWindow = (Haplotype, Cigar, Haplotype);
+
 /// Replace each read in the likelihoods with its realignment to the reference through its best haplotype, where ties
 /// favor the reference and then haplotypes with simpler alignments.  `reference_start` is the position of the start of
-/// the reference bases the haplotypes are aligned to.
+/// the reference bases the haplotypes are aligned to.  With windows, each read is aligned to its window of its best
+/// haplotype, unless the haplotype can't be cut there.
 pub fn realign_reads_to_best_haplotypes(
     likelihoods: &mut AlleleLikelihoods<Arc<Read>, Haplotype>,
     reference_haplotype: &Haplotype,
     reference_start: i64,
     parameters: &SwParameters,
+    windows: Option<HaplotypeWindows>,
 ) {
     let priority = |haplotype: &Haplotype| (haplotype.is_reference, Reverse(haplotype.cigar.elements().len()));
-    // each haplotype's padded alignment to the reference, made when a read first needs it
+    // each haplotype's padded alignment to the reference, and its windows, made when a read first needs them
     let mut padded_haplotype_cigars: Vec<Option<Cigar>> = vec![None; likelihoods.number_of_alleles()];
+    let mut haplotype_windows: FxHashMap<(usize, i64, i64), Option<HaplotypeWindow>> = FxHashMap::default();
     for best in likelihoods.best_alleles_breaking_ties(priority) {
         let Some(haplotype_index) = best.allele else { continue };
         let haplotype = &likelihoods.alleles()[haplotype_index];
-        let padded_haplotype_cigar = padded_haplotype_cigars[haplotype_index]
-            .get_or_insert_with(|| haplotype.padded_cigar(HAPLOTYPE_CIGAR_PADDING));
-        let alignment = alignment_to_reference(
-            &likelihoods.evidence(best.sample)[best.evidence],
-            haplotype,
-            padded_haplotype_cigar,
-            reference_haplotype,
-            reference_start,
-            parameters,
-        );
+        let read = &likelihoods.evidence(best.sample)[best.evidence];
+        let window = match windows {
+            Some(windows) if haplotype.location == reference_haplotype.location => {
+                let interval = windows.window(read.start, read.end(), &haplotype.location);
+                haplotype_windows
+                    .entry((haplotype_index, interval.start, interval.end))
+                    .or_insert_with(|| window_of(haplotype, reference_haplotype, &interval))
+                    .as_ref()
+            }
+            _ => None,
+        };
+        let alignment = match window {
+            Some((window, padded_window_cigar, reference_window)) => {
+                alignment_to_reference(read, window, padded_window_cigar, reference_window, reference_start, parameters)
+            }
+            None => {
+                let padded_haplotype_cigar = padded_haplotype_cigars[haplotype_index]
+                    .get_or_insert_with(|| haplotype.padded_cigar(HAPLOTYPE_CIGAR_PADDING));
+                alignment_to_reference(
+                    read,
+                    haplotype,
+                    padded_haplotype_cigar,
+                    reference_haplotype,
+                    reference_start,
+                    parameters,
+                )
+            }
+        };
         if let Some((start, cigar)) = alignment {
             // the read is changed in place if the likelihoods hold its only reference, as they do in the region
             // caller, and otherwise copied
@@ -51,6 +80,15 @@ pub fn realign_reads_to_best_haplotypes(
             read.cigar = cigar;
         }
     }
+}
+
+/// A haplotype and the reference haplotype, which span the same interval, cut to a window, with the haplotype's
+/// padded alignment to the reference, unless either can't be cut there
+fn window_of(haplotype: &Haplotype, reference_haplotype: &Haplotype, window: &Interval) -> Option<HaplotypeWindow> {
+    let haplotype = haplotype.trim(window)?;
+    let reference = reference_haplotype.trim(window)?;
+    let padded_cigar = haplotype.padded_cigar(HAPLOTYPE_CIGAR_PADDING);
+    Some((haplotype, padded_cigar, reference))
 }
 
 /// The start and CIGAR of a read aligned to the reference by aligning it to a haplotype, whose alignment to the
@@ -137,10 +175,43 @@ mod tests {
         let mut likelihoods = AlleleLikelihoods::new(haplotypes, vec![vec![shared.clone(), Arc::new(original)]]);
         likelihoods.allele_values_mut(0, 1).copy_from_slice(&[-1.0, -1.0]);
         likelihoods.allele_values_mut(0, 0).copy_from_slice(&[-5.0, -5.0]);
-        realign_reads_to_best_haplotypes(&mut likelihoods, &reference, 1001, parameters);
+        realign_reads_to_best_haplotypes(&mut likelihoods, &reference, 1001, parameters, None);
         for read in likelihoods.evidence(0) {
             assert_eq!((read.start, read.cigar.to_string()), (1003, "8M2D12M".to_string()));
         }
         assert_eq!(shared.cigar.to_string(), "20M");
+    }
+
+    /// Reads realigned to windows of long haplotypes get the alignments they get from whole haplotypes
+    #[test]
+    fn windows_give_the_alignments_of_whole_haplotypes() {
+        let mut random = fastrand::Rng::with_seed(5);
+        let reference_bases: Vec<u8> = (0..3_000).map(|_| b"ACGT"[random.usize(..4)]).collect();
+        let location = Interval::new(0, 1, 3_000);
+        let reference = Haplotype::new(reference_bases.clone(), true, location, &"3000M".parse().unwrap(), 0);
+        // a haplotype with a 2-base deletion at 1,501-1,502 and an SNV at 2,401
+        let mut alt_bases = reference_bases.clone();
+        alt_bases[2_400] = if alt_bases[2_400] == b'A' { b'C' } else { b'A' };
+        alt_bases.drain(1_500..1_502);
+        let alt = Haplotype::new(alt_bases.clone(), false, location, &"1500M2D1498M".parse().unwrap(), 0);
+        // reads of the alt haplotype across the deletion and the SNV, and away from both, mapped without the deletion
+        let reads: Vec<Arc<Read>> = [1_430, 1_480, 2_350, 600]
+            .iter()
+            .enumerate()
+            .map(|(n, &start)| {
+                Arc::new(read(&format!("r{n}"), start as i64 + 1, "100M", &alt_bases[start..start + 100]))
+            })
+            .collect();
+        let realigned = |windows: Option<HaplotypeWindows>| {
+            let mut likelihoods = AlleleLikelihoods::new(vec![reference.clone(), alt.clone()], vec![reads.clone()]);
+            likelihoods.allele_values_mut(0, 1).fill(-1.0);
+            likelihoods.allele_values_mut(0, 0).fill(-5.0);
+            let parameters = &ALIGNMENT_TO_BEST_HAPLOTYPE_SW_PARAMETERS;
+            realign_reads_to_best_haplotypes(&mut likelihoods, &reference, 1, parameters, windows);
+            likelihoods.evidence(0).iter().map(|read| (read.start, read.cigar.to_string())).collect::<Vec<_>>()
+        };
+        let whole = realigned(None);
+        assert_eq!(whole[1], (1_481, "20M2D80M".to_string()));
+        assert_eq!(realigned(Some(HaplotypeWindows { padding: 50, tile: 200 })), whole);
     }
 }

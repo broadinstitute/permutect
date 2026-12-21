@@ -35,6 +35,8 @@ pub fn annotate(genotyped: &mut GenotypedCall, reference: &[u8], reference_windo
         let allele_depths: Vec<i32> = counts.iter().map(|[forward, reverse]| forward + reverse).collect();
         genotype.attributes.insert("DP", Value::Integer(allele_depths.iter().sum()));
         genotype.attributes.insert("AD", Value::Integers(allele_depths));
+        genotype.attributes.insert("ADF", Value::Integers(counts.iter().map(|[forward, _]| *forward).collect()));
+        genotype.attributes.insert("ADR", Value::Integers(counts.iter().map(|[_, reverse]| *reverse).collect()));
         let sample_fragments: Vec<&BestAllele> =
             fragment_best.iter().filter(|best| best.sample == sample && best.is_informative()).collect();
         genotype

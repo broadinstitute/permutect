@@ -3,14 +3,19 @@
 //! lowered in tandem repeats, where PCR makes indel errors, its base qualities are capped by its mapping quality, and
 //! qualities below thresholds are raised to the minimum usable quality.  With a DRAGstr model, the gap penalties come
 //! from the model instead.  Afterwards each read's likelihoods are raised to at least the global mismapping rate below
-//! its best, and reads that no haplotype explains are set aside.
+//! its best, and reads that no haplotype explains are set aside.  Long haplotypes, such as those of a whole
+//! mitochondrial genome, may be cut to windows around each read ([`HaplotypeWindows`]).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::LikelihoodArgs;
+use rustc_hash::FxHashMap;
+
 use super::allele_likelihoods::AlleleLikelihoods;
 use super::dragstr::DragstrParams;
 use super::pairhmm::{HmmRead, MAX_UNDERFLOW_LOG10_LIKELIHOOD, PairHmm, ungapped_log10_likelihood};
+use super::{HaplotypeWindows, LikelihoodArgs};
+use crate::genome::Interval;
 use crate::haplotype::Haplotype;
 use crate::read::Read;
 use crate::read::cigar::CigarOp;
@@ -204,6 +209,8 @@ pub struct ReadLikelihoodEngine {
     /// whether a read's best haplotype, from which the mismapping rate is measured, may be the reference
     symmetrically_normalize: bool,
     expected_error_rate_per_base: f64,
+    /// the windows of the haplotypes against which reads are scored, if not whole haplotypes
+    windows: Option<HaplotypeWindows>,
 }
 
 impl ReadLikelihoodEngine {
@@ -231,6 +238,7 @@ impl ReadLikelihoodEngine {
             log10_global_read_mismapping_rate,
             symmetrically_normalize,
             expected_error_rate_per_base: args.expected_mismatch_rate_for_read_disqualification,
+            windows: args.haplotype_windows,
         }
     }
 
@@ -269,6 +277,10 @@ impl ReadLikelihoodEngine {
         let haplotypes: Vec<&[u8]> = likelihoods.alleles().iter().map(|haplotype| haplotype.bases.as_slice()).collect();
         let mut values = if hmm_reads.is_empty() && !reads.is_empty() {
             vec![Vec::new(); haplotypes.len()]
+        } else if let Some(windows) = self.windows {
+            let pairhmm_reads: Vec<&Read> =
+                reads.iter().zip(&ungapped).filter(|(_, ungapped)| ungapped.is_none()).map(|(read, _)| *read).collect();
+            self.windowed_log10_likelihoods(windows, likelihoods.alleles(), &pairhmm_reads, &hmm_reads)
         } else {
             self.hmm.log10_likelihoods(&hmm_reads, &haplotypes)
         };
@@ -299,6 +311,61 @@ impl ReadLikelihoodEngine {
         let error_rate = self.expected_error_rate_per_base;
         likelihoods.filter_poorly_modeled_evidence(|read| log10_min_true_likelihood(read.len(), error_rate));
         likelihoods
+    }
+
+    /// The log10 likelihoods of reads given haplotypes, by haplotype and then read, as [`PairHmm::log10_likelihoods`]
+    /// gives them for whole haplotypes but computed over windows of the haplotypes, each distinct window of bases once.
+    /// A haplotype that can't be cut at a window's ends, which fall in its deletions, is whole in that window, and so
+    /// are all of them if they don't span the same interval.
+    fn windowed_log10_likelihoods(
+        &mut self,
+        windows: HaplotypeWindows,
+        haplotypes: &[Haplotype],
+        reads: &[&Read],
+        hmm_reads: &[HmmRead],
+    ) -> Vec<Vec<f64>> {
+        let Some(span) = haplotypes.first().map(|haplotype| haplotype.location) else {
+            return Vec::new();
+        };
+        if haplotypes.iter().any(|haplotype| haplotype.location != span) {
+            let bases: Vec<&[u8]> = haplotypes.iter().map(|haplotype| haplotype.bases.as_slice()).collect();
+            return self.hmm.log10_likelihoods(hmm_reads, &bases);
+        }
+        let log10_lengths: Vec<f64> = haplotypes.iter().map(|haplotype| (haplotype.len() as f64).log10()).collect();
+        let mut reads_by_window: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
+        for (index, read) in reads.iter().enumerate() {
+            let window = windows.window(read.start, read.end(), &span);
+            reads_by_window.entry((window.start, window.end)).or_default().push(index);
+        }
+        let mut values = vec![vec![0.0; reads.len()]; haplotypes.len()];
+        for ((start, end), members) in reads_by_window {
+            let window = Interval::new(span.contig, start, end);
+            let trimmed: Vec<Option<Haplotype>> = haplotypes.iter().map(|haplotype| haplotype.trim(&window)).collect();
+            // the distinct bases of the haplotypes in the window, and which each haplotype has
+            let mut distinct: Vec<&[u8]> = Vec::new();
+            let mut first_with: FxHashMap<&[u8], usize> = FxHashMap::default();
+            let which: Vec<usize> = haplotypes
+                .iter()
+                .zip(&trimmed)
+                .map(|(haplotype, trimmed)| {
+                    let bases = trimmed.as_ref().map_or(haplotype.bases.as_slice(), |trimmed| trimmed.bases.as_slice());
+                    *first_with.entry(bases).or_insert_with(|| {
+                        distinct.push(bases);
+                        distinct.len() - 1
+                    })
+                })
+                .collect();
+            let window_reads: Vec<HmmRead> = members.iter().map(|&read| hmm_reads[read]).collect();
+            let computed = self.hmm.log10_likelihoods(&window_reads, &distinct);
+            // the PairHMM's start prior is 1 over the length of the bases it's given; a haplotype's is over its own
+            for (haplotype, &bases) in which.iter().enumerate() {
+                let adjustment = (distinct[bases].len() as f64).log10() - log10_lengths[haplotype];
+                for (position, &read) in members.iter().enumerate() {
+                    values[haplotype][read] = computed[bases][position] + adjustment;
+                }
+            }
+        }
+        values
     }
 
     /// A read's qualities adjusted for the PairHMM: its insertion and deletion qualities lowered by the PCR indel
@@ -878,5 +945,63 @@ mod tests {
         // making the deletion read likelier given the reference by about 0.7 in log10
         let [conservative, none] = deletion_read_given_reference[..] else { unreachable!() };
         assert!((conservative - none - 0.7).abs() < 0.05, "{conservative} vs {none}");
+    }
+
+    /// Windows of long haplotypes give the likelihoods of whole haplotypes: haplotypes of 3,000 bases with SNVs, an MNV
+    /// and a deletion, some sharing their bases in some windows, and reads from them with a few errors
+    #[test]
+    fn windows_give_the_likelihoods_of_whole_haplotypes() {
+        let mut random = fastrand::Rng::with_seed(17);
+        let length = 3_000;
+        let reference: Vec<u8> = (0..length).map(|_| b"ACGT"[random.usize(..4)]).collect();
+        let location = Interval::new(0, 1, length as i64);
+        let substituted = |positions: &[usize]| {
+            let mut bases = reference.clone();
+            positions.iter().for_each(|&p| bases[p] = if bases[p] == b'A' { b'C' } else { b'A' });
+            bases
+        };
+        let whole = |bases: Vec<u8>, cigar: &str, is_reference: bool| {
+            Haplotype::new(bases, is_reference, location, &cigar.parse().unwrap(), 0)
+        };
+        let mut deleted = reference.clone();
+        deleted.drain(1_500..1_505);
+        let haplotypes = vec![
+            whole(reference.clone(), "3000M", true),
+            whole(substituted(&[400]), "3000M", false),
+            whole(substituted(&[400, 2_200]), "3000M", false),
+            whole(substituted(&[1_000, 1_001, 2_700]), "3000M", false),
+            whole(deleted, "1500M5D1495M", false),
+        ];
+        // reads of 150 bases, at random starts, from the haplotypes without the deletion, with an error in some
+        let reads: Vec<Arc<Read>> = (0..400)
+            .map(|n| {
+                let start = random.usize(..length - 150);
+                let mut bases = haplotypes[n % 4].bases[start..start + 150].to_vec();
+                if n % 3 == 0 {
+                    let p = random.usize(..150);
+                    bases[p] = if bases[p] == b'G' { b'T' } else { b'G' };
+                }
+                Arc::new(read(&format!("r{n}"), start as i64 + 1, "150M", &bases))
+            })
+            .collect();
+        let compute = |windows: Option<HaplotypeWindows>| {
+            let mut likelihood_args = args(&[]);
+            likelihood_args.haplotype_windows = windows;
+            let mut engine = ReadLikelihoodEngine::new(&likelihood_args);
+            engine.compute_read_likelihoods(haplotypes.clone(), vec![reads.clone()], None)
+        };
+        let (expected, windowed) = (compute(None), compute(Some(HaplotypeWindows { padding: 50, tile: 200 })));
+        assert_eq!(expected.evidence_count(0), reads.len());
+        assert_eq!(windowed.evidence_count(0), reads.len());
+        for haplotype in 0..haplotypes.len() {
+            for (read, (&expected, &windowed)) in
+                expected.allele_values(0, haplotype).iter().zip(windowed.allele_values(0, haplotype)).enumerate()
+            {
+                assert!(
+                    (expected - windowed).abs() < 1e-4,
+                    "read {read}, haplotype {haplotype}: {expected} vs {windowed}"
+                );
+            }
+        }
     }
 }

@@ -113,3 +113,83 @@ def test_vcf_without_format_dp_header(tmp_path):
         str(input_vcf), HG38_CHR20_REFERENCE, ("--" + constants.NO_HAIRPIN_FILTER_NAME,)
     )
     assert sum(1 for _ in cyvcf2.VCF(output_vcf.name)) == num_input_records
+
+
+def test_mitochondria_mode_without_strand_counts():
+    # Mutect2's VCF has no ADF or ADR: mitochondria mode applies neither the hairpin nor the multiallelic indel filter,
+    # and the strand bias filter, which needs ADF and ADR, filters nothing
+    output_vcf = run_pre_permutect_filtering(MUTECT2_SEQC2_WES_VCF, HG38_CHR20_REFERENCE, ("--mitochondria-mode",))
+    records = list(cyvcf2.VCF(output_vcf.name))
+    assert records
+    mitochondria_mode_skips = {
+        pre_permutect_filtering.HAIRPIN_FILTER,
+        pre_permutect_filtering.MULTIALLELIC_INDEL_FILTER,
+        pre_permutect_filtering.STRAND_BIAS_FILTER,
+    }
+    assert not any(record_filters(v) & mitochondria_mode_skips for v in records)
+
+
+def write_vcf_with_strand_counts(path, records):
+    # records of (position, alt alleles, ADF, ADR) on chr20, with the reference base A, the same for every sample
+    with open(MUTECT2_SEQC2_WES_VCF) as file:
+        header = [line for line in file if line.startswith("#")]
+    strand_lines = [
+        '##FORMAT=<ID=ADF,Number=R,Type=Integer,Description="Allelic depths on the forward strand">\n',
+        '##FORMAT=<ID=ADR,Number=R,Type=Integer,Description="Allelic depths on the reverse strand">\n',
+    ]
+    header = header[:-1] + strand_lines + header[-1:]
+    num_samples = len(header[-1].rstrip("\n").split("\t")) - 9
+    with open(path, "w") as file:
+        file.writelines(header)
+        for position, alts, adf, adr in records:
+            ad = ",".join(str(forward + reverse) for forward, reverse in zip(adf, adr))
+            sample = f"0/1:{ad}:{','.join(map(str, adf))}:{','.join(map(str, adr))}"
+            samples = "\t".join([sample] * num_samples)
+            file.write(f"chr20\t{position}\t.\tA\t{alts}\t.\tPASS\tTLOD=20.0\tGT:AD:ADF:ADR\t{samples}\n")
+
+
+def strand_biased_records(input_vcf, extra_args: tuple[str, ...]) -> set[tuple[int, tuple[str, ...]]]:
+    output_vcf = run_pre_permutect_filtering(str(input_vcf), HG38_CHR20_REFERENCE, extra_args)
+    return {
+        (v.POS, tuple(v.ALT))
+        for v in cyvcf2.VCF(output_vcf.name)
+        if pre_permutect_filtering.STRAND_BIAS_FILTER in record_filters(v)
+    }
+
+
+def test_strand_bias_filter(tmp_path):
+    # (position, alt, ADF, ADR), the ref and alt reads on the forward and on the reverse strand:
+    #   1000000: all 20 alt reads forward at an otherwise balanced site -> filtered
+    #   2000000: 9 alt reads, too few to judge
+    #   3000000: 10 forward and 5 reverse alt reads -> not biased enough
+    #   4000000: the alt reads all reverse, but so are all the site's reads -> not filtered
+    #   5000000: 1 of 20 alt reads forward at an otherwise balanced site -> filtered
+    records = [
+        (1000000, "G", (100, 20), (100, 0)),
+        (2000000, "G", (100, 9), (100, 0)),
+        (3000000, "G", (100, 10), (100, 5)),
+        (4000000, "G", (0, 0), (100, 20)),
+        (5000000, "G", (100, 1), (100, 19)),
+    ]
+    input_vcf = tmp_path / "strand.vcf"
+    write_vcf_with_strand_counts(input_vcf, records)
+    assert strand_biased_records(input_vcf, ("--mitochondria-mode",)) == {(1000000, ("G",)), (5000000, ("G",))}
+    # the strand bias filter is for mitochondria mode only
+    assert strand_biased_records(input_vcf, ("--" + constants.NO_HAIRPIN_FILTER_NAME,)) == set()
+
+
+def test_strand_bias_filter_at_multiallelic_sites(tmp_path):
+    # like chrM 8557 in HG002 on a HiSeq 2500: a homoplasmic alt with reads on both strands, and an artifact whose 89
+    # reads are all on the reverse strand.  At 6000000 the site's alleles are split into biallelic records, as in
+    # permutect.wdl, each repeating the reference's reads (none here); the site's strand balance comes from both, so the
+    # artifact is filtered.  At 7000000 they share a record, which isn't filtered since not every alt is biased.  At
+    # 8000000 both alts are biased, so their record is.
+    records = [
+        (6000000, "G", (0, 1136), (0, 159)),
+        (6000000, "C", (0, 0), (0, 89)),
+        (7000000, "G,C", (0, 1136, 0), (0, 159, 89)),
+        (8000000, "G,C", (100, 20, 15), (100, 0, 0)),
+    ]
+    input_vcf = tmp_path / "multiallelic_strand.vcf"
+    write_vcf_with_strand_counts(input_vcf, records)
+    assert strand_biased_records(input_vcf, ("--mitochondria-mode",)) == {(6000000, ("C",)), (8000000, ("G", "C"))}

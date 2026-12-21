@@ -14,8 +14,10 @@
 //! 4. Haplotypes are chosen so that every recurring fragment pattern is consistent with one and every allele is on one,
 //!    most frequent patterns first.  Sites no pattern decides take the site's most frequent allele.
 //!
-//! Allele sets are bit masks, so a site keeps at most [`MAX_ALLELES_PER_SITE`] alleles.
+//! Allele sets are bit masks, so a site keeps at most [`MAX_ALLELES_PER_SITE`] alleles: the reference and those that
+//! the most fragments carry.
 
+use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::ops::Range;
 
@@ -30,6 +32,12 @@ use super::read::PositionalRead;
 use crate::utils::math::log_likelihood_ratio;
 
 pub const MAX_ALLELES_PER_SITE: usize = 63;
+
+/// Per read, the sequence it carries across a site, if it spans the site
+type ReadKeys = Vec<Option<Vec<u8>>>;
+
+/// Pruning substitutions by their own error rates estimates no rate below this
+const MIN_SUBSTITUTION_ERROR_RATE: f64 = 1e-4;
 
 /// The log odds that `alt_count` of `ref_count + alt_count` reads carry real variation rather than errors, by Mutect2's
 /// log likelihood ratio, with the reads' quality the error rate rounded to a phred quality from 1 to 93
@@ -75,6 +83,33 @@ struct DanglingEnd {
     tail: bool,
     anchor_offset: usize,
     anchor_reference: usize,
+}
+
+/// The natural log odds that `alt_count` of `ref_count + alt_count` reads carry real variation rather than errors at
+/// `error_rate`: the binomial likelihood at the reads' allele fraction over that at the error rate.  Unlike
+/// [`log_odds_against_errors`] it puts no prior on the allele fraction, whose cost grows with the depth.
+fn binomial_log_odds_against_errors(ref_count: usize, alt_count: usize, error_rate: f64) -> f64 {
+    let n = (ref_count + alt_count) as f64;
+    let (alt, reference) = (alt_count as f64, ref_count as f64);
+    let fraction = alt / n.max(1.0);
+    if fraction <= error_rate {
+        return 0.0;
+    }
+    let ref_term = if ref_count == 0 { 0.0 } else { reference * ((-fraction).ln_1p() - (-error_rate).ln_1p()) };
+    alt * (fraction / error_rate).ln() + ref_term
+}
+
+/// An event's reference and alt bases as indices in ACGT, if it is a substitution of one base
+fn substitution(event: &PositionalEvent) -> Option<(usize, usize)> {
+    Some((base_index(&event.ref_bases)?, base_index(&event.alt_bases)?))
+}
+
+/// The index in ACGT of a single base
+fn base_index(bases: &[u8]) -> Option<usize> {
+    match bases {
+        [base] => b"ACGT".iter().position(|b| b.eq_ignore_ascii_case(base)),
+        _ => None,
+    }
 }
 
 /// The read depths that a de Bruijn graph's branch vertices see.  `left[p]` counts the reads with usable bases at window
@@ -310,9 +345,9 @@ impl Finder<'_, '_> {
         // per site, the allele each read carries across it, if the read spans the site and that sequence is an allele
         let mut carried_alleles: Vec<Vec<Option<usize>>> = Vec::with_capacity(n_sites);
         for site in &sites {
-            let (mut alleles, read_keys) = self.site_alleles(site, &on_path, &anchors);
+            let (mut alleles, supports, read_keys) = self.site_alleles(site, &on_path, &anchors);
             if alleles.len() > MAX_ALLELES_PER_SITE {
-                alleles.truncate(MAX_ALLELES_PER_SITE);
+                alleles = most_supported(alleles, &supports, MAX_ALLELES_PER_SITE);
                 self.statistics.truncated_sites += 1;
             }
             let mut allele_index: FxHashMap<&[u8], usize> = FxHashMap::default();
@@ -447,20 +482,73 @@ impl Finder<'_, '_> {
         let steps: usize =
             self.reads.iter().flat_map(|read| &read.segments).map(|segment| segment.len() - self.k).sum();
         let error_rate = (errors as f64 / steps.max(1) as f64).min(1.0);
+        let substitution_error_rates = parameters
+            .substitution_log_odds_threshold
+            .map(|threshold| (threshold, self.substitution_error_rates(support, &depths, steps)));
         support
             .iter()
             .filter(enough)
-            .filter(|&(event, &count)| self.passes_pruning(event, count, &depths, error_rate))
+            .filter(|&(event, &count)| match (&substitution_error_rates, substitution(event)) {
+                (Some((threshold, rates)), Some((reference, alt))) => {
+                    let rate = rates[reference][alt];
+                    let (left, right) = self.flanking_depths(event, count, &depths);
+                    binomial_log_odds_against_errors(left - count, count, rate).max(binomial_log_odds_against_errors(
+                        right - count,
+                        count,
+                        rate,
+                    )) >= *threshold
+                }
+                _ => self.passes_pruning(event, count, &depths, error_rate),
+            })
             .map(|(event, _)| event.clone())
             .collect()
     }
 
-    fn passes_pruning(&self, event: &PositionalEvent, count: usize, depths: &KmerDepths, error_rate: f64) -> bool {
+    /// The error rate of each substitution, by reference and alt base, for pruning as in mitochondria mode: the reads
+    /// of the substitutions of that kind that fail the test at the initial error rate, over the reads' steps at its
+    /// reference base.  Substitutions are tested against these rates by the
+    /// [binomial](binomial_log_odds_against_errors) log odds: at thousands of reads, one error rate for every kind of
+    /// event and Mutect2's prior on the allele fraction would prune heteroplasmies below about 1%.  Indels keep the
+    /// region's error rate, since theirs concentrate in tandem repeats.
+    fn substitution_error_rates(
+        &self,
+        support: &FxHashMap<PositionalEvent, usize>,
+        depths: &KmerDepths,
+        steps: usize,
+    ) -> [[f64; 4]; 4] {
+        let mut errors = [[0usize; 4]; 4];
+        for (event, &count) in support {
+            if let Some((reference, alt)) = substitution(event)
+                && !self.passes_pruning(event, count, depths, self.parameters.initial_error_rate)
+            {
+                errors[reference][alt] += count;
+            }
+        }
+        let mut base_counts = [0usize; 4];
+        for base in self.window {
+            if let Some(index) = base_index(std::slice::from_ref(base)) {
+                base_counts[index] += 1;
+            }
+        }
+        let mut rates = [[0.0; 4]; 4];
+        for (reference, row) in rates.iter_mut().enumerate() {
+            let opportunities = steps as f64 * base_counts[reference] as f64 / self.window.len().max(1) as f64;
+            for (alt, rate) in row.iter_mut().enumerate() {
+                *rate =
+                    (errors[reference][alt] as f64 / opportunities.max(1.0)).clamp(MIN_SUBSTITUTION_ERROR_RATE, 1.0);
+            }
+        }
+        rates
+    }
+
+    /// The depths of the kmers before and after an event, at least its count
+    fn flanking_depths(&self, event: &PositionalEvent, count: usize, depths: &KmerDepths) -> (usize, usize) {
         let last = self.window.len() - 1;
-        let start = event.position.min(last);
-        let end = event.end().min(last);
-        let left = count.max(depths.left[start]);
-        let right = count.max(depths.right[end]);
+        (count.max(depths.left[event.position.min(last)]), count.max(depths.right[event.end().min(last)]))
+    }
+
+    fn passes_pruning(&self, event: &PositionalEvent, count: usize, depths: &KmerDepths, error_rate: f64) -> bool {
+        let (left, right) = self.flanking_depths(event, count, depths);
         let log_odds = log_odds_against_errors(left - count, count, error_rate).max(log_odds_against_errors(
             right - count,
             count,
@@ -529,19 +617,21 @@ impl Finder<'_, '_> {
     /// The alleles of a site: the reference, then the sequences that at least the minimum support of fragments
     /// anchored on both sides carry across it (as the reference edited by the read's supported events at the site),
     /// most frequent first, then each event in the context of the site's events that most of its reads carry, and each
-    /// event no allele carries yet.  Also the sequence each read spanning the site carries across it.
+    /// event no allele carries yet.  Also each allele's support, for keeping it at a site of too many alleles: the
+    /// fragments that carry it across the site or, if more, that carry an event whose allele in context or alone it is
+    /// (0 for the reference); and the sequence each read spanning the site carries across it.
     fn site_alleles(
         &self,
         site: &Site,
         on_path: &[FxHashSet<PositionalEvent>],
         anchors: &[Anchors],
-    ) -> (Vec<Vec<u8>>, Vec<Option<Vec<u8>>>) {
+    ) -> (Vec<Vec<u8>>, Vec<usize>, ReadKeys) {
         let (s, t) = (site.start, site.end);
         let site_events: Vec<&PositionalEvent> = site.events.iter().collect::<BTreeSet<_>>().into_iter().collect();
         let ref_key = &self.window[s..t];
         let mut fragments_by_key: FxHashMap<Vec<u8>, FxHashSet<usize>> = FxHashMap::default();
         let mut carried: FxHashMap<Vec<u8>, FxHashSet<&PositionalEvent>> = FxHashMap::default();
-        let mut read_keys: Vec<Option<Vec<u8>>> = vec![None; self.reads.len()];
+        let mut read_keys: ReadKeys = vec![None; self.reads.len()];
         for (r, (read, flat)) in self.reads.iter().zip(anchors).enumerate() {
             let mut left = None;
             let mut right = None;
@@ -575,6 +665,7 @@ impl Finder<'_, '_> {
             .map(|(key, fragments)| (key, fragments.len()))
             .collect();
         frequent.sort_by(|(a, a_count), (b, b_count)| b_count.cmp(a_count).then_with(|| a.cmp(b)));
+        let mut supports: Vec<usize> = std::iter::once(0).chain(frequent.iter().map(|&(_, count)| count)).collect();
         let mut keys: Vec<Vec<u8>> =
             std::iter::once(ref_key.to_vec()).chain(frequent.into_iter().map(|(key, _)| key.clone())).collect();
         let mut covered: FxHashSet<&PositionalEvent> =
@@ -584,9 +675,11 @@ impl Finder<'_, '_> {
             // the event in the context of the site's events that most of its reads carry, so that it keeps its phase
             // with nearby events when the reads' full patterns are too fragmented (e.g. by stutter) to recur
             let mut carriers = 0;
+            let mut carrier_fragments: FxHashSet<usize> = FxHashSet::default();
             let mut shared: FxHashMap<&PositionalEvent, usize> = FxHashMap::default();
-            for read_events in on_path.iter().filter(|read_events| read_events.contains(event)) {
+            for (r, read_events) in on_path.iter().enumerate().filter(|(_, read_events)| read_events.contains(event)) {
                 carriers += 1;
+                carrier_fragments.insert(self.reads[r].fragment);
                 for &other in &site_events {
                     if other != event && read_events.contains(other) {
                         *shared.entry(other).or_default() += 1;
@@ -596,21 +689,38 @@ impl Finder<'_, '_> {
             let context: BTreeSet<&PositionalEvent> = std::iter::once(event)
                 .chain(shared.into_iter().filter(|&(_, count)| 2 * count > carriers).map(|(other, _)| other))
                 .collect();
-            if let Some(in_context) = apply(ref_key, s, context.iter().copied())
-                && !keys.contains(&in_context)
-            {
-                keys.push(in_context);
-                covered.extend(context);
+            if let Some(in_context) = apply(ref_key, s, context.iter().copied()) {
+                match keys.iter().position(|key| *key == in_context) {
+                    Some(index) => supports[index] = supports[index].max(carrier_fragments.len()),
+                    None => {
+                        keys.push(in_context);
+                        supports.push(carrier_fragments.len());
+                        covered.extend(context);
+                    }
+                }
             }
             if !covered.contains(event)
                 && let Some(alone) = apply(ref_key, s, [event])
                 && !keys.contains(&alone)
             {
                 keys.push(alone);
+                supports.push(carrier_fragments.len());
             }
         }
-        (keys, read_keys)
+        (keys, supports, read_keys)
     }
+}
+
+/// A site's first allele, the reference, and the `max - 1` others of the most support, in their order.  Ties keep the
+/// earlier allele.
+fn most_supported(alleles: Vec<Vec<u8>>, supports: &[usize], max: usize) -> Vec<Vec<u8>> {
+    let mut others: Vec<usize> = (1..alleles.len()).collect();
+    others.sort_by_key(|&index| Reverse(supports[index]));
+    let mut kept = vec![false; alleles.len()];
+    for index in std::iter::once(0).chain(others.into_iter().take(max - 1)) {
+        kept[index] = true;
+    }
+    alleles.into_iter().zip(kept).filter_map(|(allele, kept)| kept.then_some(allele)).collect()
 }
 
 fn any_clipped(read: &PositionalRead, from: usize, to: usize) -> bool {
@@ -629,5 +739,43 @@ fn add_range(difference: &mut [i64], from: i64, to: i64) {
     if a <= b {
         difference[a as usize] += 1;
         difference[b as usize + 1] -= 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binomial_log_odds_against_errors_are_those_of_the_reads_allele_fraction() {
+        // reads at or below the error rate are no evidence
+        assert_eq!(binomial_log_odds_against_errors(999, 1, 0.001), 0.0);
+        // 12 of 1,800 reads at an error rate of 0.137%
+        let (fraction, rate) = (12.0 / 1_800.0, 0.00137f64);
+        let expected = 12.0 * (fraction / rate).ln() + 1_788.0 * ((1.0 - fraction) / (1.0 - rate)).ln();
+        assert!((binomial_log_odds_against_errors(1_788, 12, rate) - expected).abs() < 1e-9);
+        // a homoplasmic event has no reference reads
+        assert!((binomial_log_odds_against_errors(0, 50, 0.01) - 50.0 * 100f64.ln()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_truncated_site_keeps_the_reference_and_the_most_supported_alleles_in_order() {
+        let alleles: Vec<Vec<u8>> = [b"A", b"C", b"G", b"T", b"N"].iter().map(|allele| allele.to_vec()).collect();
+        let kept = most_supported(alleles, &[0, 3, 9, 3, 5], 3);
+        assert_eq!(kept, vec![b"A".to_vec(), b"G".to_vec(), b"N".to_vec()]);
+        let alleles: Vec<Vec<u8>> = [b"A", b"C", b"G", b"T"].iter().map(|allele| allele.to_vec()).collect();
+        // ties keep the earlier allele
+        assert_eq!(most_supported(alleles, &[0, 3, 1, 3], 3), vec![b"A".to_vec(), b"C".to_vec(), b"T".to_vec()]);
+    }
+
+    #[test]
+    fn substitutions_are_by_reference_and_alt_base() {
+        let of = |ref_bases: &[u8], alt_bases: &[u8]| substitution(&PositionalEvent::new(10, ref_bases, alt_bases));
+        assert_eq!(of(b"G", b"A"), Some((2, 0)));
+        assert_eq!(of(b"t", b"c"), Some((3, 1)));
+        assert_eq!(of(b"C", b"CA"), None);
+        assert_eq!(of(b"CA", b"C"), None);
+        assert_eq!(of(b"GA", b"TC"), None);
+        assert_eq!(of(b"N", b"A"), None);
     }
 }
