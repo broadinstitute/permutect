@@ -38,8 +38,9 @@ workflow Permutect {
         # the file.
         File ref_fasta
         # The number of scatters of the intervals that propose_variants calls, with nearly equal numbers of bases, by
-        # default 5 for an exome and 20 for a genome.  Starting a scatter's VM, pulling the docker image and copying the reference take a few minutes, more than
-        # calling a twentieth of an exome.
+        # default 4 for an exome and 20 for a genome.  Starting a scatter's VM, pulling the docker image and copying the
+        # reference take a few minutes, more than calling a twentieth of an exome: on four exome pairs in December 2026,
+        # 4 scatters rather than 20 cost half as much, in the same time.
         Int? scatter_count
         Int? num_spectrum_iterations
         Float? spectrum_learning_rate
@@ -238,7 +239,7 @@ workflow Permutect {
     String? cache_to_use = if make_training_dataset then cached_plain_text_dataset_hack else cached_proposals_to_use
 
     if (!defined(cache_to_use)) {
-        Int scatters = select_first([scatter_count, if is_exome then 5 else 20])
+        Int scatters = select_first([scatter_count, if is_exome then 4 else 20])
         scatter (scatter_index in range(scatters)) {
             call ProposeVariants {
                 input:
@@ -930,9 +931,9 @@ task ProposeVariants {
         Int? max_retries
         Int disk_space
         Int? cpu
-        # Intel Ice Lake gives an N2 machine, with at least 2 CPUs, and the AVX-512 instructions of propose_variants'
-        # PairHMM
-        String cpu_platform = "Intel Ice Lake"
+        # AMD Rome gives an N2D machine.  In December 2026 propose_variants cost 11 to 18% less on it than on an N2 (Intel
+        # Ice Lake), whose AVX-512 PairHMM doesn't make up for its higher price, with identical outputs.
+        String cpu_platform = "AMD Rome"
     }
 
     # Memory in MB (mem is in GB).  On Terra in November 2026 propose_variants peaked at 0.2 GB on genomes, against 1 to
