@@ -19,9 +19,12 @@ pub const MIN_MAPPING_QUALITY: u8 = 20;
 /// Reads with fewer bases are filtered out
 pub const MIN_READ_LENGTH: usize = 30;
 const MAPPING_QUALITY_UNAVAILABLE: u8 = 255;
-/// Intervals at most this far apart share one query of each file, whose reads are then matched to the intervals, since
-/// each query of a remote file is a new request, which costs far more than reading the reads between the intervals
-const QUERY_MERGE_GAP: i64 = 1_000_000;
+/// Intervals at most this far apart share one query of each file, whose reads are then matched to the intervals.  When a
+/// file is remote, each query is a new request, which costs far more than reading the reads between the intervals.
+const REMOTE_QUERY_MERGE_GAP: i64 = 1_000_000;
+/// When all files are local, a query costs only a seek, but the reads between intervals still cost decoding: about one
+/// CRAM container's span.  On an exome, the remote gap decodes 74% of a CRAM, this one 35%.
+const LOCAL_QUERY_MERGE_GAP: i64 = 30_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadGroup {
@@ -49,6 +52,9 @@ pub struct ReadsInputs {
     read_group_samples: Vec<usize>,
     /// reads with lower mapping quality are filtered out
     min_mapping_quality: u8,
+    /// intervals at most this far apart share a query: [`REMOTE_QUERY_MERGE_GAP`] if any file is remote, else
+    /// [`LOCAL_QUERY_MERGE_GAP`]
+    query_merge_gap: i64,
 }
 
 /// Fail if htslib would copy the indices of two remote inputs to the same file of the working directory, where the
@@ -124,6 +130,8 @@ impl ReadsInputs {
             .iter()
             .map(|rg| samples.binary_search(&rg.sample).expect("every read group's sample is a sample"))
             .collect();
+        let query_merge_gap =
+            if files.iter().any(|file| is_url(&file.path)) { REMOTE_QUERY_MERGE_GAP } else { LOCAL_QUERY_MERGE_GAP };
         Ok(Self {
             files,
             contigs: contigs.expect("at least one input"),
@@ -131,6 +139,7 @@ impl ReadsInputs {
             read_groups,
             read_group_samples,
             min_mapping_quality: MIN_MAPPING_QUALITY,
+            query_merge_gap,
         })
     }
 
@@ -180,8 +189,8 @@ impl ReadsInputs {
             intervals.windows(2).all(|pair| pair[0].contig == pair[1].contig && pair[0].end < pair[1].start),
             "intervals must be sorted and disjoint on one contig"
         );
-        let Self { files, contigs, read_group_samples, min_mapping_quality, .. } = self;
-        let queries = queries_of(intervals);
+        let Self { files, contigs, read_group_samples, min_mapping_quality, query_merge_gap, .. } = self;
+        let queries = queries_of(intervals, *query_merge_gap);
         let mut cursors = files
             .iter_mut()
             .map(|file| FileCursor {
@@ -275,13 +284,13 @@ fn cram_cut_short(reader: &bam::IndexedReader) -> bool {
     unsafe { (*file).format.format == htslib::htsExactFormat_cram && htslib::cram_eof((*file).fp.cram) == 2 }
 }
 
-/// Runs of sorted, disjoint intervals at most QUERY_MERGE_GAP apart, each queried at once: the span of each run and the
-/// indices of its intervals
-fn queries_of(intervals: &[Interval]) -> Vec<(Interval, Range<usize>)> {
+/// Runs of sorted, disjoint intervals at most `gap` apart, each queried at once: the span of each run and the indices of
+/// its intervals
+fn queries_of(intervals: &[Interval], gap: i64) -> Vec<(Interval, Range<usize>)> {
     let mut queries: Vec<(Interval, Range<usize>)> = Vec::new();
     for (index, interval) in intervals.iter().enumerate() {
         match queries.last_mut() {
-            Some((span, members)) if interval.start - span.end <= QUERY_MERGE_GAP => {
+            Some((span, members)) if interval.start - span.end <= gap => {
                 span.end = interval.end;
                 members.end = index + 1;
             }
@@ -859,14 +868,49 @@ mod tests {
         let intervals = [
             Interval::new(0, 100, 200),
             Interval::new(0, 5_000, 5_100),
-            Interval::new(0, 1_005_101, 1_005_200), // just over QUERY_MERGE_GAP after the last
-            Interval::new(0, 2_005_200, 2_005_300), // exactly QUERY_MERGE_GAP after the last
+            Interval::new(0, 1_005_101, 1_005_200), // just over REMOTE_QUERY_MERGE_GAP after the last
+            Interval::new(0, 2_005_200, 2_005_300), // exactly REMOTE_QUERY_MERGE_GAP after the last
         ];
         assert_eq!(
-            queries_of(&intervals),
+            queries_of(&intervals, REMOTE_QUERY_MERGE_GAP),
             vec![(Interval::new(0, 100, 5_100), 0..2), (Interval::new(0, 1_005_101, 2_005_300), 2..4)]
         );
-        assert!(queries_of(&[]).is_empty());
+        assert!(queries_of(&[], REMOTE_QUERY_MERGE_GAP).is_empty());
+        // locally, intervals more than 30 kb apart get queries of their own
+        assert_eq!(
+            queries_of(&intervals, LOCAL_QUERY_MERGE_GAP),
+            vec![
+                (Interval::new(0, 100, 5_100), 0..2),
+                (Interval::new(0, 1_005_101, 1_005_200), 2..3),
+                (Interval::new(0, 2_005_200, 2_005_300), 3..4)
+            ]
+        );
+    }
+
+    #[test]
+    fn local_files_query_closer_runs_of_intervals_for_the_same_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_bam(
+            dir.path(),
+            &[
+                ("a", 1_000, 50),
+                ("between", 20_000, 50),
+                ("b", 60_000, 50),
+                ("far", 1_500_000, 50),
+                ("c", 1_600_020, 50),
+            ],
+        );
+        let mut inputs = ReadsInputs::open(&[path], &[], Path::new("unused.fasta")).unwrap();
+        assert_eq!(inputs.query_merge_gap, LOCAL_QUERY_MERGE_GAP);
+        // the local gap queries the three intervals apart, the remote gap the first two at once
+        let intervals =
+            [Interval::new(0, 1_000, 1_100), Interval::new(0, 60_000, 60_100), Interval::new(0, 1_600_000, 1_600_100)];
+        let names = |inputs: &mut ReadsInputs| -> Vec<String> {
+            inputs.query(&intervals).unwrap().map(|read| read.unwrap().name).collect()
+        };
+        assert_eq!(names(&mut inputs), ["a", "b", "c"]);
+        inputs.query_merge_gap = REMOTE_QUERY_MERGE_GAP;
+        assert_eq!(names(&mut inputs), ["a", "b", "c"]);
     }
 
     #[test]
@@ -1178,6 +1222,7 @@ mod tests {
         let url = serve_failing_once(std::fs::read(&path).unwrap(), 1);
         let index = dir.path().join("reads.cram.crai");
         let mut remote = ReadsInputs::open(&[PathBuf::from(url)], &[index], &reference).unwrap();
+        assert_eq!((local.query_merge_gap, remote.query_merge_gap), (LOCAL_QUERY_MERGE_GAP, REMOTE_QUERY_MERGE_GAP));
         for (&interval, expected) in queries.iter().zip(&expected) {
             assert_eq!(&names_of(&mut remote, interval), expected);
         }
