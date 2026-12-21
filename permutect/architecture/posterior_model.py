@@ -42,6 +42,8 @@ from permutect.utils.enums import Label
 from permutect.utils.enums import Variation
 from permutect.utils.math_utils import LOGIT_EPS
 from permutect.utils.math_utils import f_score
+from permutect.utils.math_utils import hash_sample_b
+from permutect.utils.math_utils import hashes_of_keys
 from permutect.utils.math_utils import prob_to_logit
 
 # Fitting the spectra and priors: Adam steps at a high learning rate warm-start a full-batch EM, which stops when an
@@ -76,6 +78,9 @@ DEFAULT_MIN_GERMLINE_HETS = 100
 # shifts below this are raised to it.  By default the hets only lower the logits: raising them where the hets' median is
 # below the reference, as in exomes, whose hets are deep, called more real variants artifacts.
 DEFAULT_MIN_GERMLINE_HET_LOGIT_SHIFT = 0.0
+# the fields that identify a variant, whose hash (hashes_of_keys) samples variants reproducibly, whatever their order: the
+# calibration may take the hets of a sample of the variants only (germline_het_logit_shifts_v)
+VARIANT_KEY_FIELDS = (Data.CONTIG, Data.POSITION, Data.ALLELE_KEY_HIGH, Data.ALLELE_KEY_LOW)
 # the median comes from a histogram of the hets' logits, which stays on the device
 LOGIT_HISTOGRAM_RANGE = (-30.0, 30.0)
 LOGIT_HISTOGRAM_BINS = 6000
@@ -282,6 +287,20 @@ class FullPassCache:
         return total
 
 
+def germline_het_candidates_b(batch: Batch) -> Tensor:
+    """
+    Whether each variant of a batch is common in the population, with a tumor allele fraction near 1/2: a germline het
+    if the posteriors also find it germline (GERMLINE_HET_*)
+    """
+    min_fraction, max_fraction = GERMLINE_HET_ALLELE_FRACTION_RANGE
+    allele_fractions_b = batch.get(Data.ORIGINAL_ALT_COUNT) / torch.clamp(batch.get(Data.ORIGINAL_DEPTH), min=1)
+    return (
+        (batch.get(Data.LOG_ALLELE_FREQUENCY) > GERMLINE_HET_LOG_MIN_POPULATION_ALLELE_FREQUENCY)
+        & (allele_fractions_b > min_fraction)
+        & (allele_fractions_b < max_fraction)
+    )
+
+
 class PosteriorModel(torch.nn.Module):
     """ """
 
@@ -443,11 +462,13 @@ class PosteriorModel(torch.nn.Module):
         min_germline_hets: int = DEFAULT_MIN_GERMLINE_HETS,
         min_germline_het_logit_shift: float = DEFAULT_MIN_GERMLINE_HET_LOGIT_SHIFT,
         sparsity_threshold: float = DEFAULT_SPECTRUM_SPARSITY_THRESHOLD,
+        germline_het_sample_rate: float = 1.0,
     ) -> tuple[int, bool]:
         """
         Fit the spectra and priors (fit_priors_and_spectra, whose arguments these are) with unshifted artifact logits,
-        then calibrate the logits with the germline hets (germline_het_logit_shifts_v) and, if that shifts any, fit
-        again from there with the shifted logits.  The two fits share a FullPassCache.
+        then calibrate the logits with the germline hets (germline_het_logit_shifts_v, with germline_het_sample_rate its
+        sample_rate) and, if that shifts any, fit again from there with the shifted logits.  The two fits share a
+        FullPassCache.
 
         :return: the number of EM iterations of the last fit and whether it converged
         """
@@ -469,11 +490,14 @@ class PosteriorModel(torch.nn.Module):
             germline_het_logit_reference,
             min_germline_hets,
             min_germline_het_logit_shift,
+            sample_rate=germline_het_sample_rate,
         )
         snv_shift, other_shift = shifts_v[Variation.SNV].item(), shifts_v[Variation.INSERTION].item()
+        rate = germline_het_sample_rate
+        sampled = "" if rate >= 1 else f", in a sample of the variants at a rate of {rate:.3g}"
         print(
             f"Germline het calibration: artifact logits of SNVs shifted by {snv_shift:+.2f} ({num_hets_g[0]} hets), of "
-            f"other variants by {other_shift:+.2f} ({num_hets_g[1]} hets)"
+            f"other variants by {other_shift:+.2f} ({num_hets_g[1]} hets){sampled}"
         )
         if summary_writer is not None:
             summary_writer.add_scalar("germline het artifact logit shift, SNVs", snv_shift)
@@ -486,7 +510,12 @@ class PosteriorModel(torch.nn.Module):
 
     @torch.no_grad()
     def germline_het_logit_shifts_v(
-        self, loader, reference: float, min_hets: int, min_shift: float = DEFAULT_MIN_GERMLINE_HET_LOGIT_SHIFT
+        self,
+        loader,
+        reference: float,
+        min_hets: int,
+        min_shift: float = DEFAULT_MIN_GERMLINE_HET_LOGIT_SHIFT,
+        sample_rate: float = 1.0,
     ) -> tuple[Tensor, list[int]]:
         """
         The germline het calibration of the artifact logits, given the current posteriors: the shift of the logits of
@@ -494,25 +523,23 @@ class PosteriorModel(torch.nn.Module):
         least min_shift, or 0 with fewer than min_hets hets.  Germline hets are variants that the posteriors find
         germline and that are common in the population, with tumor allele fractions near 1/2 (GERMLINE_HET_*).
 
+        :param sample_rate: below 1, the hets are only those in the sample of variants at this rate by the hash of their
+            VARIANT_KEY_FIELDS, eg the sample whose artifact logits all come from the independent reads model
         :return: the shift of each variant type, and the numbers of SNV and other hets
         """
         low, high = LOGIT_HISTOGRAM_RANGE
         bin_width = (high - low) / LOGIT_HISTOGRAM_BINS
-        min_fraction, max_fraction = GERMLINE_HET_ALLELE_FRACTION_RANGE
         # histograms of the logits of SNV hets (row 0) and other hets (row 1)
         histograms_gl = torch.zeros((2, LOGIT_HISTOGRAM_BINS), device=self._device)
         for batch in batches_on_device(loader, device=self._device):
             logits_b = batch.get(Data.CACHED_ARTIFACT_LOGIT)
             finite_b = torch.isfinite(logits_b)
-            allele_fractions_b = batch.get(Data.ORIGINAL_ALT_COUNT) / torch.clamp(batch.get(Data.ORIGINAL_DEPTH), min=1)
             germline_b = self.posterior_probabilities_bc(batch)[:, Call.GERMLINE]
-            hets_b = (
-                finite_b
-                & (batch.get(Data.LOG_ALLELE_FREQUENCY) > GERMLINE_HET_LOG_MIN_POPULATION_ALLELE_FREQUENCY)
-                & (allele_fractions_b > min_fraction)
-                & (allele_fractions_b < max_fraction)
-                & (germline_b > GERMLINE_HET_MIN_GERMLINE_POSTERIOR)
-            )
+            hets_b = finite_b & germline_het_candidates_b(batch) & (germline_b > GERMLINE_HET_MIN_GERMLINE_POSTERIOR)
+            if sample_rate < 1:
+                hets_b &= hash_sample_b(
+                    hashes_of_keys(*(batch.get(field) for field in VARIANT_KEY_FIELDS)), sample_rate
+                )
             bins_b = torch.clamp(
                 ((torch.where(finite_b, logits_b, 0) - low) / bin_width).long(), 0, LOGIT_HISTOGRAM_BINS - 1
             )

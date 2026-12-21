@@ -5,6 +5,8 @@ HYPERPARAMS_NAME = "hyperparams"
 NUM_READ_FEATURES_NAME = "num_read_features"
 NUM_INFO_FEATURES_NAME = "num_info_features"
 REF_SEQUENCE_LENGTH_NAME = "ref_sequence_length"
+# an artifact model file's optional independent reads model (architecture/independent_reads_model.py)
+INDEPENDENT_READS_MODEL_NAME = "independent_reads_model"
 
 # basic arguments
 INPUT_NAME = "input"
@@ -67,6 +69,7 @@ HAPLOGROUP_TREE_NAME = "haplogroup_tree"
 HAPLOGROUP_WEIGHTS_NAME = "haplogroup_weights"
 MITOCHONDRIA_CONTAMINATION_TABLE_NAME = "mitochondria_contamination_table"
 NO_CONTAMINATION_FILTER_NAME = "no_contamination_filter"
+NO_INDEPENDENT_READS_MODEL_NAME = "no_independent_reads_model"
 # also an output of segment_pileups
 GERMLINE_MODEL_NAME = "germline_model"
 # also the output of learn_read_orientation_model

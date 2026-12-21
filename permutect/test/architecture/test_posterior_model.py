@@ -7,6 +7,7 @@ from scipy.stats import betabinom
 
 from permutect import constants
 from permutect.architecture import posterior_model
+from permutect.architecture.posterior_model import VARIANT_KEY_FIELDS
 from permutect.architecture.posterior_model import FullPassCache
 from permutect.architecture.posterior_model import PosteriorModel
 from permutect.architecture.posterior_model import best_error_probability_threshold
@@ -18,6 +19,7 @@ from permutect.data.count_binning import COUNT_BIN_SKIP
 from permutect.data.count_binning import NUM_ALT_COUNT_BINS
 from permutect.data.count_binning import alt_count_bin_name
 from permutect.data.datum import Data
+from permutect.data.datum import set_data_field_column
 from permutect.read_orientation.f1r2_counts_reader import BASES
 from permutect.read_orientation.read_orientation_model import CONTEXT_INDICES
 from permutect.read_orientation.read_orientation_model import NUM_BASES
@@ -43,6 +45,8 @@ from permutect.test.host_reads import permutect_device_tensors
 from permutect.test.segmentation.test_germline_model import sample_segmentation
 from permutect.utils.enums import Call
 from permutect.utils.enums import Variation
+from permutect.utils.math_utils import hash_sample_b
+from permutect.utils.math_utils import hashes_of_keys
 
 # a device other than the default one, which on a machine without a GPU is the CPU
 META = torch.device("meta")
@@ -730,6 +734,24 @@ def test_germline_het_logit_shifts_are_the_hets_median_minus_the_reference():
     # a floor on the shift
     shifts_v, _ = model.germline_het_logit_shifts_v(loader, reference=2.0, min_hets=3, min_shift=0)
     assert shifts_v[Variation.SNV].item() == 0
+
+
+def test_germline_het_logit_shifts_of_a_sample_take_only_its_hets():
+    model = make_posterior_model("cpu")
+    logits = np.linspace(-3.0, 3.0, 400)
+    hets = germline_het_batch(logits.tolist())
+    int_array_be, float_array_be = hets.get_int_array_be().copy(), hets.get_float_array_be().copy()
+    set_data_field_column(int_array_be, float_array_be, Data.POSITION, np.arange(1000, 1400))
+    hets = Batch.without_reads(torch.from_numpy(int_array_be), torch.from_numpy(float_array_be))
+    in_sample = hash_sample_b(hashes_of_keys(*(hets.get(field) for field in VARIANT_KEY_FIELDS)), 0.25).numpy()
+    assert 60 < in_sample.sum() < 140
+
+    shifts_v, num_hets_g = model.germline_het_logit_shifts_v([hets], reference=-2.5, min_hets=3, sample_rate=0.25)
+    assert num_hets_g == [int(in_sample.sum()), 0]
+    assert shifts_v[Variation.SNV].item() == pytest.approx(np.median(logits[in_sample]) + 2.5, abs=0.03)
+    # by default, all of them
+    shifts_v, num_hets_g = model.germline_het_logit_shifts_v([hets], reference=-2.5, min_hets=3)
+    assert num_hets_g == [400, 0] and shifts_v[Variation.SNV].item() == pytest.approx(2.5, abs=0.03)
 
 
 def test_learning_fits_again_only_if_the_germline_hets_shift_the_logits(monkeypatch):

@@ -516,8 +516,10 @@ task PermutectFiltering {
     #   1.8 GB per GB of the bgzipped dataset plus 0.15 GB per DataLoader worker, which stop before the VCF.  The data
     #   loader's chunks are at most an eighth of the memory, so this overestimates for a smaller machine.  The batch size
     #   and the number of GPUs don't matter.
+    # - the independent reads model in the artifact model's file, if any, is scored in that pass by a spawned process per
+    #   CPU, which raised the peak by 0.6 and 1.2 GB with 4 CPUs in two genomes (December 2026)
     Float preprocessing_gb = 1.7 + 0.45 * num_cpus
-    Float filtering_gb = 2.4 + 1.8 * size(test_dataset, "GB") + 0.15 * num_dataloader_workers
+    Float filtering_gb = 2.4 + 1.8 * size(test_dataset, "GB") + 0.15 * num_dataloader_workers + 0.3 * num_cpus
     Float peak_gb = if preprocessing_gb > filtering_gb then preprocessing_gb else filtering_gb
     # in MB as Cromwell counts them, 2^20 bytes, since size counts a GB as 2^30 bytes
     Int machine_mem = if defined(mem) then mem * 1000 else ceil((peak_gb + 1.0) * 1024)
@@ -534,7 +536,7 @@ task PermutectFiltering {
         pre_permutect_filtering --input ~{proposed_vcf} --reference ~{reference[0]} --output pre-filtered.vcf \
             ~{if hairpin_filter then "" else "--no_hairpin_filter"}
 
-        # one process per CPU reads and normalizes chunks of the test dataset
+        # a process per CPU reads and normalizes chunks of the test dataset, and later scores the independent reads model
         filter_variants --input pre-filtered.vcf --test_dataset ~{test_dataset} \
             --artifact_model ~{artifact_model} \
             --contigs_table ~{contigs_table} \

@@ -1,4 +1,5 @@
 import argparse
+import collections
 import math
 
 import cyvcf2
@@ -11,6 +12,9 @@ from permutect import constants
 from permutect.architecture.artifact_model import ArtifactModel
 from permutect.architecture.artifact_model import load_model
 from permutect.architecture.feature_clustering import component_name
+from permutect.architecture.independent_reads_model import load_independent_reads_model
+from permutect.architecture.independent_reads_scoring import IN_FLIGHT
+from permutect.architecture.independent_reads_scoring import IndependentReadsScorer
 from permutect.architecture.posterior_model import DEFAULT_GERMLINE_HET_LOGIT_REFERENCE
 from permutect.architecture.posterior_model import DEFAULT_MIN_GERMLINE_HET_LOGIT_SHIFT
 from permutect.architecture.posterior_model import DEFAULT_MIN_GERMLINE_HETS
@@ -309,7 +313,19 @@ def parse_arguments(argv=None):
         help="b >= 1 of the somatic background's Beta(1, b) allele fraction density: 1 is flat, and a larger b lowers the "
         "background toward allele fraction 1, where novel homozygous germline variants are",
     )
-    add_num_processes_to_parser(parser)
+    parser.add_argument(
+        "--" + constants.NO_INDEPENDENT_READS_MODEL_NAME,
+        action="store_true",
+        help="flag for the artifact model's logits alone, even if the artifact model's file has an independent reads "
+        "model, whose logits are otherwise combined with them, with its weights for tumor-normal or tumor-only input "
+        "(see permutect.architecture.independent_reads_scoring).  Germline mode never uses it.",
+    )
+    add_num_processes_to_parser(
+        parser,
+        help="number of processes that read and normalize chunks of the plain text test dataset at once, and that "
+        "score the independent reads model, if any, which takes most of the time of filtering on a CPU: at most the "
+        "number of CPUs",
+    )
     return parser.parse_args(argv)
 
 
@@ -404,6 +420,7 @@ def main_without_parsing(args):
         seq_error_dispersion=load_seq_error_dispersion(getattr(args, constants.PROPOSAL_STATS_NAME)),
         replication_timing_track=load_replication_timing_track(getattr(args, constants.REPLICATION_TIMING_NAME)),
         num_processes=getattr(args, constants.NUM_PROCESSES_NAME),
+        use_independent_reads_model=not getattr(args, constants.NO_INDEPENDENT_READS_MODEL_NAME),
     )
 
 
@@ -439,9 +456,11 @@ def make_filtered_vcf(
     germline_het_logit_reference: float = DEFAULT_GERMLINE_HET_LOGIT_REFERENCE,
     min_germline_hets: int = DEFAULT_MIN_GERMLINE_HETS,
     min_germline_het_logit_shift: float = DEFAULT_MIN_GERMLINE_HET_LOGIT_SHIFT,
+    use_independent_reads_model: bool = True,
 ):
     """
-    :param num_processes: the number of processes that read and normalize chunks of the plain text test dataset at once
+    :param num_processes: the number of processes that read and normalize chunks of the plain text test dataset at once,
+        and that score the independent reads model
     :param spectrum_batch_size: the batch size for the warm start of fitting the spectra, by default
         default_spectrum_batch_size's
     :param num_spectrum_iterations, spectrum_learning_rate, num_spectrum_warmup_steps, spectrum_convergence_threshold,
@@ -452,6 +471,8 @@ def make_filtered_vcf(
         PosteriorModel.learn_priors_and_spectra
     :param somatic_background_weight: the weight of the somatic spectrum's background component
     :param somatic_background_beta: the b of the somatic background's Beta(1, b) allele fraction density (1 is flat)
+    :param use_independent_reads_model: whether to combine the artifact model's logits with those of the independent
+        reads model in the artifact model's file, if any, except in germline mode
     """
     # the same random choices in every run, such as the order of the data in fitting the spectra
     seed_random_number_generators()
@@ -531,12 +552,25 @@ def make_filtered_vcf(
         )
         summary_writer.close()
 
+    independent_reads_model = None
+    if use_independent_reads_model and not germline_mode:
+        independent_reads_model = load_independent_reads_model(artifact_model_path)
+    scorer = None
+    if independent_reads_model is not None:
+        scorer = IndependentReadsScorer(
+            independent_reads_model,
+            annotated_dataset.memory_mapped_data,
+            tumor_only=is_tumor_only(input_vcf),
+            num_processes=num_processes,
+        )
+
     posterior_model = make_posterior_model()
     posterior_data = make_posterior_data(
         annotated_dataset=annotated_dataset,
         model=model,
         batch_size=training_params.batch_size,
         num_workers=training_params.num_workers,
+        scorer=scorer,
     )
     # the fields that fitting the spectra and finding the thresholds read, as tensors on the GPU if they fit, so that
     # those passes don't build a Datum and a Batch of every variant each time.  Writing the VCF needs the other fields.
@@ -567,6 +601,7 @@ def make_filtered_vcf(
         germline_het_logit_reference=germline_het_logit_reference,
         min_germline_hets=min_germline_hets,
         min_germline_het_logit_shift=min_germline_het_logit_shift,
+        germline_het_sample_rate=1.0 if scorer is None else scorer.het_sample_rate,
     )
     if posterior_model.priors.replication_timing is not None:
         print(posterior_model.priors.replication_timing.summary())
@@ -637,31 +672,61 @@ def split_posterior_info_be(info_be: torch.Tensor) -> tuple[torch.Tensor, torch.
     return info_be[:, :embedding_dim], info_be[:, embedding_dim : 2 * embedding_dim], info_be[:, -1].round().long()
 
 
+def is_tumor_only(input_vcf) -> bool:
+    """whether a VCF is of tumor-only calls: with one sample, the tumor"""
+    vcf = cyvcf2.VCF(input_vcf)
+    num_samples = len(vcf.samples)
+    vcf.close()
+    return num_samples == 1
+
+
 @torch.inference_mode()
-def generate_posterior_data(dataset, model: ArtifactModel, batch_size: int, num_workers: int):
+def generate_posterior_data(
+    dataset, model: ArtifactModel, batch_size: int, num_workers: int, scorer: IndependentReadsScorer = None
+):
     # pass through the dataset, running the artifact model, and yield the data of the posterior model a batch at a time:
     # the data without their reads, with the artifact logits cached and, as their INFO vectors, the artifact model's
-    # features and those of twins simulated from the model
+    # features and those of twins simulated from the model.  With an independent reads model, the artifact logits are
+    # combined with its logits, which the scorer computes for a few batches ahead of the one whose data are yielded.
     loader = dataset.make_data_loader(batch_size, pin_memory=model._device.type == "cuda", num_workers=num_workers)
 
     # test-time adaptation leaves the model in training mode, which would turn on dropout and batch norm updates
     model.train(False)
+    if scorer is not None:
+        scorer.fit_stand_ins(dataset.memory_mapped_data, model, batch_size)
 
-    print("creating posterior data...")
-    batch: Batch
-    for batch in tqdm(batches_on_device(loader, device=model._device), mininterval=60, total=len(loader)):
-        output = model.compute_batch_output(batch)
+    def finish(batch: Batch, output, int_array_be: np.ndarray, float_array_be: np.ndarray, job) -> StackedData:
+        logits_b = output.logits_b
+        if job is not None:
+            combined_b = scorer.finish(job, logits_b.float().cpu().numpy())
+            logits_b = torch.from_numpy(combined_b).to(device=logits_b.device, dtype=logits_b.dtype)
 
         # each datum's twin, with the same number of alt reads, which the posterior data don't keep.  With a truth VCF,
         # labels say whether a variant should be filtered, not whether it's an artifact, so the twin is an artifact with
         # the probability that the model assigns to the datum.
         clustering = model.feature_clustering
-        simulated_components_b = clustering.sample_components_b(torch.sigmoid(output.logits_b))
+        simulated_components_b = clustering.sample_components_b(torch.sigmoid(logits_b))
         simulated_be = clustering.sample_mean_embeddings_be(simulated_components_b, batch.get(Data.ALT_COUNT))
         info_be = posterior_info_be(output.features_be, simulated_be, simulated_components_b)
-        yield posterior_stacked_data(
-            batch.get_int_array_be(), batch.get_float_array_be(), output.logits_b.cpu().numpy(), info_be.cpu().numpy()
-        )
+        return posterior_stacked_data(int_array_be, float_array_be, logits_b.cpu().numpy(), info_be.cpu().numpy())
+
+    print("creating posterior data...")
+    in_flight = 0 if scorer is None else IN_FLIGHT
+    pending = collections.deque()
+    batch: Batch
+    try:
+        for batch in tqdm(batches_on_device(loader, device=model._device), mininterval=60, total=len(loader)):
+            output = model.compute_batch_output(batch)
+            int_array_be, float_array_be = batch.get_int_array_be(), batch.get_float_array_be()
+            job = None if scorer is None else scorer.submit(batch, int_array_be, float_array_be)
+            pending.append((batch, output, int_array_be, float_array_be, job))
+            while len(pending) > in_flight:
+                yield finish(*pending.popleft())
+        while pending:
+            yield finish(*pending.popleft())
+    finally:
+        if scorer is not None:
+            scorer.close()
 
 
 def make_annotated_dataset(
@@ -698,10 +763,11 @@ def make_posterior_data(
     model: ArtifactModel,
     batch_size: int,
     num_workers: int,
+    scorer: IndependentReadsScorer = None,
 ) -> MemoryMappedData:
     # data without reads, a batch at a time, whose INFO arrays hold the embedding and that of a simulated twin, and with
-    # the cached artifact logits computed from the model
-    posterior_chunks = generate_posterior_data(annotated_dataset, model, batch_size, num_workers)
+    # the cached artifact logits computed from the model, combined with the independent reads model's given a scorer
+    posterior_chunks = generate_posterior_data(annotated_dataset, model, batch_size, num_workers, scorer=scorer)
     posterior_mmap = MemoryMappedData.from_chunks(
         posterior_chunks, estimated_num_data=len(annotated_dataset), estimated_num_reads=0
     )

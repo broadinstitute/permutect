@@ -16,6 +16,9 @@ from torch.utils.tensorboard import SummaryWriter
 from permutect import constants
 from permutect.architecture.artifact_model import ArtifactModel
 from permutect.architecture.artifact_model import load_model
+from permutect.architecture.independent_reads_model import TUMOR_NORMAL
+from permutect.architecture.independent_reads_model import save_with_independent_reads_model
+from permutect.architecture.independent_reads_scoring import IndependentReadsScorer
 from permutect.architecture.posterior_model import PosteriorModel
 from permutect.architecture.posterior_model_priors import NUM_PRIOR_STRATA
 from permutect.data.batch import Batch
@@ -47,6 +50,7 @@ from permutect.slippage.slip_rates import SLIPS
 from permutect.slippage.slippage_counts import RepeatSettings
 from permutect.slippage.slippage_model import MIN_SLIPPAGE_STR_LENGTH
 from permutect.slippage.slippage_model import SlippageModel
+from permutect.test.architecture.test_independent_reads_model import small_model
 from permutect.test.architecture.test_posterior_model import make_read_orientation_model
 from permutect.test.architecture.test_posterior_model_priors import make_batch
 from permutect.test.architecture.test_seq_error_dispersion import expected_tallies
@@ -95,7 +99,8 @@ def seqc2_filtering(tmp_path_factory) -> SimpleNamespace:
     """
     filter_variants on SEQC2's WES chr20 data after pre_permutect_filtering, with a germline model, a read orientation
     model and the release's slippage model, run twice.  The first run records what it prints and the
-    CompactPosteriorData, PosteriorResults and SummaryWriters that it makes.
+    CompactPosteriorData, PosteriorResults and SummaryWriters that it makes.  The second has a small independent reads
+    model in the artifact model's file, whose logits get weights of 0, and records what it prints.
     """
     directory = tmp_path_factory.mktemp("seqc2_filtering")
     pre_filtered_vcf = run_pre_permutect_filtering(MUTECT2_SEQC2_WES_VCF, HG38_CHR20_REFERENCE)
@@ -108,9 +113,10 @@ def seqc2_filtering(tmp_path_factory) -> SimpleNamespace:
         germline_model=germline_model,
     )
 
-    def run(name: str) -> str:
+    def run(name: str, artifact_model=RELEASE_ARTIFACT_MODEL) -> str:
         output_vcf = str(directory / f"{name}.vcf")
         filtering_args = {
+            constants.ARTIFACT_MODEL_NAME: str(artifact_model),
             constants.INPUT_NAME: pre_filtered_vcf.name,
             constants.TEST_DATASET_NAME: SEQC2_WES_PLAIN_TEXT_DATA,
             constants.CONTIGS_TABLE_NAME: HG38_CONTIGS_TABLE,
@@ -120,7 +126,7 @@ def seqc2_filtering(tmp_path_factory) -> SimpleNamespace:
             constants.OUTPUT_NAME: output_vcf,
             constants.TENSORBOARD_DIR_NAME: str(directory / f"{name}-tensorboard"),
             constants.SPECTRUM_BATCH_SIZE_NAME: "256",
-            # normalizing the test dataset in a process of its own
+            # normalizing the test dataset, and scoring an independent reads model, in processes of their own
             constants.NUM_PROCESSES_NAME: "2",
         }
         filter_variants.main_without_parsing(parse_filtering_arguments(filtering_args))
@@ -153,11 +159,16 @@ def seqc2_filtering(tmp_path_factory) -> SimpleNamespace:
         monkeypatch.setattr(filter_variants, "EmbeddingMetrics", RecordedEmbeddingMetrics)
         monkeypatch.setattr(filter_variants, "SummaryWriter", RecordedSummaryWriter)
         first_vcf = run("first")
+    zero_weights_model = directory / "zero-weights-model.pt"
+    save_with_independent_reads_model(RELEASE_ARTIFACT_MODEL, small_model(), zero_weights_model)
+    with contextlib.redirect_stdout(io.StringIO()) as second_output:
+        second_vcf = run("second", zero_weights_model)
     return SimpleNamespace(
         pre_filtered_vcf=pre_filtered_vcf,
         first_vcf=first_vcf,
-        second_vcf=run("second"),
+        second_vcf=second_vcf,
         output=output.getvalue(),
+        second_output=second_output.getvalue(),
         **vars(recorded),
     )
 
@@ -258,24 +269,47 @@ def test_filtering_on_seqc2_wes_chr20(seqc2_filtering):
     assert num_slippage_calls > 0
 
 
+def vcf_records(vcf: str) -> list[str]:
+    with open(vcf) as file:
+        return [line for line in file if not line.startswith("#")]
+
+
 def test_filtering_is_deterministic(seqc2_filtering):
     """
     Two runs on the same inputs write the same records, since their random choices, such as the order of the data in
-    test-time adaptation and in fitting the spectra, are seeded.  Each record's filters are sorted, rather than in the
-    order of a set, which changes from run to run with Python's hash randomization and so would be the same in both runs
-    of this one process.
+    test-time adaptation and in fitting the spectra, are seeded, and since the second run's independent reads model,
+    whose logits get no weight, changes nothing, including the random choices, which scoring mustn't consume.  Each
+    record's filters are sorted, rather than in the order of a set, which changes from run to run with Python's hash
+    randomization and so would be the same in both runs of this one process.
     """
-
-    def records(vcf: str) -> list[str]:
-        with open(vcf) as file:
-            return [line for line in file if not line.startswith("#")]
-
-    first_records = records(seqc2_filtering.first_vcf)
-    assert records(seqc2_filtering.second_vcf) == first_records
+    first_records = vcf_records(seqc2_filtering.first_vcf)
+    assert vcf_records(seqc2_filtering.second_vcf) == first_records
 
     filters = [record.split("\t")[6].split(";") for record in first_records]
     assert any(len(names) > 1 for names in filters)
     assert all(names == sorted(names) for names in filters)
+
+
+def test_the_second_filtering_run_scores_its_independent_reads_model(seqc2_filtering):
+    output = seqc2_filtering.second_output
+    assert "Independent reads model, tumor-normal weights" in output
+    num_scored, num_data = map(int, re.search(r"Independent reads model: scored (\d+) of (\d+) data", output).groups())
+    assert 0 < num_scored <= num_data
+
+
+def test_an_independent_reads_model_is_optional():
+    assert not getattr(parse_filtering_arguments(REQUIRED_FILTERING_ARGS), constants.NO_INDEPENDENT_READS_MODEL_NAME)
+    args = parse_filtering_arguments(REQUIRED_FILTERING_ARGS, flags=[constants.NO_INDEPENDENT_READS_MODEL_NAME])
+    assert getattr(args, constants.NO_INDEPENDENT_READS_MODEL_NAME)
+
+
+def test_tumor_only_vcfs_have_one_sample(tmp_path):
+    tumor_only, tumor_normal = tmp_path / "tumor-only.vcf", tmp_path / "tumor-normal.vcf"
+    tumor_only.write_text(VCF_HEADER.replace("\tINFO\n", "\tINFO\tFORMAT\ttumor\n"))
+    tumor_normal.write_text(TUMOR_NORMAL_VCF_HEADER)
+    assert filter_variants.is_tumor_only(str(tumor_only))
+    assert not filter_variants.is_tumor_only(str(tumor_normal))
+    assert not filter_variants.is_tumor_only(MUTECT2_SEQC2_WES_VCF)
 
 
 FILTER_NAMES_OF_CALLS = filter_variants.FILTER_NAMES
@@ -892,3 +926,41 @@ def test_posterior_data_artifact_logits_are_deterministic(tmp_path):
     model.train(True)
     second_logits = artifact_logits()
     assert np.array_equal(first_logits, second_logits)
+
+
+def test_posterior_data_cache_the_combined_logits_of_an_independent_reads_model():
+    model = load_model(RELEASE_ARTIFACT_MODEL, device=torch.device("cpu"))
+    dataset = filter_variants.make_annotated_dataset(
+        SEQC2_WES_PLAIN_TEXT_DATA, MUTECT2_SEQC2_WES_VCF, contig_index_to_name_map(HG38_CONTIGS_TABLE)
+    )
+    independent_reads_model = small_model()
+    independent_reads_model.set_combination_weights(TUMOR_NORMAL, [0.5] * len(Variation), [1.0] * len(Variation))
+    memory_mapped_data = dataset.memory_mapped_data
+    scorer = IndependentReadsScorer(independent_reads_model, memory_mapped_data, tumor_only=False, num_processes=0)
+    finished = []  # each batch's logits from the artifact model and the combined logits
+    finish = scorer.finish
+
+    def recorded_finish(job, logits_b):
+        combined_b = finish(job, logits_b)
+        finished.append((logits_b.copy(), combined_b))
+        return combined_b
+
+    scorer.finish = recorded_finish
+
+    def cached_logits(scorer):
+        random.seed(0)  # the dataset shuffles its data
+        chunks = filter_variants.generate_posterior_data(dataset, model, batch_size=64, num_workers=0, scorer=scorer)
+        return np.concatenate(
+            [get_data_field(chunk.int_array_ve, chunk.float_array_ve, Data.CACHED_ARTIFACT_LOGIT) for chunk in chunks]
+        )
+
+    combined, plain = cached_logits(scorer), cached_logits(None)
+    logits_b, combined_b = (np.concatenate(arrays) for arrays in zip(*finished))
+    assert scorer.counts["scored"] > 0
+    # the posterior data hold the combined logits, in float16, but for the infinite logits of known artifacts, and
+    # without the scorer the same artifact model's logits
+    known = np.isposinf(plain)
+    assert np.array_equal(combined[known], plain[known])
+    assert np.array_equal(combined[~known], combined_b[~known].astype(np.float16))
+    assert np.array_equal(plain[~known], logits_b[~known].astype(np.float16))
+    assert np.mean(combined[~known] != plain[~known]) > 0.5
