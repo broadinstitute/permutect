@@ -33,6 +33,13 @@ pub struct ProposeVariantsArgs {
     #[arg(long = "read-index")]
     pub read_indices: Vec<PathBuf>,
 
+    /// Decode CRAM inputs' records with none of their tags but RG, which saves the time of decoding the others (about
+    /// an eighth of propose_variants' time on DRAGMAP CRAMs).  Only for inputs whose reads have none of the other tags
+    /// that propose_variants reads, which it would miss: BI and BD (base insertion and deletion qualities, as from
+    /// GATK's BQSR) and OA and XM (original alignments).
+    #[arg(long)]
+    pub cram_read_group_tag_only: bool,
+
     /// The Google Cloud project to bill for reading inputs from requester-pays buckets.  htslib bills it only along
     /// with an access token in GCS_OAUTH_TOKEN, which it never rereads, not one from HTS_AUTH_LOCATION.
     #[arg(long)]

@@ -50,6 +50,9 @@ use traversal::Traversal;
 pub fn run(args: ProposeVariantsArgs) -> Result<()> {
     let mut inputs = ReadsInputs::open(&args.inputs, &args.read_indices, &args.reference)?;
     inputs.set_min_mapping_quality(args.min_mapping_quality());
+    if args.cram_read_group_tag_only {
+        inputs.decode_only_read_group_tag()?;
+    }
     let contigs = inputs.contigs().clone();
     let reference = Reference::open(&args.reference, &contigs)?;
     let intervals =

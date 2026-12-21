@@ -37,6 +37,8 @@ struct InputFile {
     index: Option<PathBuf>,
     reference: PathBuf,
     reader: bam::IndexedReader,
+    /// whether a CRAM's records are decoded with only their RG tag ([`ReadsInputs::decode_only_read_group_tag`])
+    read_group_tag_only: bool,
     /// the index among all read groups of each of this file's read groups, by ID
     read_groups: HashMap<Vec<u8>, usize>,
 }
@@ -98,7 +100,7 @@ impl ReadsInputs {
         let mut read_groups = Vec::new();
         for (n, path) in paths.iter().enumerate() {
             let index = indices.get(n).cloned();
-            let reader = retrying(path, |_| open_input(path, index.as_deref(), reference))?;
+            let reader = retrying(path, |_| open_input(path, index.as_deref(), reference, false))?;
             let header = reader.header();
             let file_contigs = Contigs::new((0..header.target_count()).map(|tid| {
                 (String::from_utf8_lossy(header.tid2name(tid)).into_owned(), header.target_len(tid).unwrap_or(0) as i64)
@@ -120,6 +122,7 @@ impl ReadsInputs {
                 index,
                 reference: reference.to_path_buf(),
                 reader,
+                read_group_tag_only: false,
                 read_groups: file_read_groups,
             });
         }
@@ -146,6 +149,18 @@ impl ReadsInputs {
     /// Filter out reads of mapping quality below this rather than [`MIN_MAPPING_QUALITY`]
     pub fn set_min_mapping_quality(&mut self, min_mapping_quality: u8) {
         self.min_mapping_quality = min_mapping_quality;
+    }
+
+    /// Decode the CRAM inputs' records with none of their tags but RG, which saves the time of decoding the others
+    /// (about an eighth of propose_variants' time on DRAGMAP CRAMs, whose reads also have AS, MC, MD, MQ, ms, NM, XQ and
+    /// XS tags), but leaves the reads without the BI, BD, OA and XM tags that conversion and filtering read.  BAM inputs
+    /// are decoded whole, as before.
+    pub fn decode_only_read_group_tag(&mut self) -> Result<()> {
+        for file in &mut self.files {
+            file.read_group_tag_only = true;
+            decode_only_read_group_tag(&mut file.reader)?;
+        }
+        Ok(())
     }
 
     pub fn contigs(&self) -> &Contigs {
@@ -215,17 +230,49 @@ impl ReadsInputs {
     }
 }
 
-/// An indexed BAM or CRAM, whose CRAM records are decoded with the reference, and which, if it's a remote CRAM, has made
-/// its first seek ([`seek_remote_cram_now`])
-fn open_input(path: &Path, index: Option<&Path>, reference: &Path) -> Result<bam::IndexedReader> {
+/// An indexed BAM or CRAM, whose CRAM records are decoded with the reference, with only their RG tag if
+/// read_group_tag_only, and which, if it's a remote CRAM, has made its first seek ([`seek_remote_cram_now`])
+fn open_input(
+    path: &Path,
+    index: Option<&Path>,
+    reference: &Path,
+    read_group_tag_only: bool,
+) -> Result<bam::IndexedReader> {
     let mut reader = open_indexed_reads(path, index)?;
     if path.extension().is_some_and(|extension| extension == "cram") {
         reader.set_reference(reference)?;
+        if read_group_tag_only {
+            decode_only_read_group_tag(&mut reader)?;
+        }
     }
     if is_url(path) {
         seek_remote_cram_now(&mut reader)?;
     }
     Ok(reader)
+}
+
+/// Have htslib decode a CRAM's records with every fixed field but only the RG tag of their auxiliary data, which CRAM
+/// keeps apart from the other tags.  Nothing changes for a BAM, whose records htslib always decodes whole.
+fn decode_only_read_group_tag(reader: &mut bam::IndexedReader) -> Result<()> {
+    let fields = htslib::sam_fields_SAM_QNAME
+        | htslib::sam_fields_SAM_FLAG
+        | htslib::sam_fields_SAM_RNAME
+        | htslib::sam_fields_SAM_POS
+        | htslib::sam_fields_SAM_MAPQ
+        | htslib::sam_fields_SAM_CIGAR
+        | htslib::sam_fields_SAM_RNEXT
+        | htslib::sam_fields_SAM_PNEXT
+        | htslib::sam_fields_SAM_TLEN
+        | htslib::sam_fields_SAM_SEQ
+        | htslib::sam_fields_SAM_QUAL
+        | htslib::sam_fields_SAM_RGAUX;
+    // SAFETY: the reader's htsFile is open for its lifetime; CRAM_OPT_REQUIRED_FIELDS takes one int, and hts_set_opt
+    // ignores CRAM options for other formats
+    let status = unsafe {
+        htslib::hts_set_opt(reader.htsfile(), htslib::hts_fmt_option_CRAM_OPT_REQUIRED_FIELDS, fields as i32)
+    };
+    ensure!(status == 0, "htslib couldn't limit the CRAM fields it decodes");
+    Ok(())
 }
 
 /// Make the first seek of htslib's reader of a remote CRAM, and fail if it fails, so that the file is reopened.
@@ -428,7 +475,7 @@ impl FileCursor<'_> {
     /// Reopen the file and query it again, skipping the records that the current query has read
     fn resume(&mut self) -> Result<()> {
         let file = &mut *self.file;
-        file.reader = open_input(&file.path, file.index.as_deref(), &file.reference)?;
+        file.reader = open_input(&file.path, file.index.as_deref(), &file.reference, file.read_group_tag_only)?;
         if let Some(query) = self.next_query.checked_sub(1) {
             let span = self.queries[query].0;
             file.reader.fetch((span.contig as i32, span.start - 1, span.end))?;
@@ -1100,6 +1147,44 @@ mod tests {
         let all: Vec<Result<Read>> = inputs.query(&[Interval::new(0, 1, 3_000_000)]).unwrap().collect();
         assert_eq!(all.len(), 25_000);
         assert!(all.iter().all(Result::is_ok));
+    }
+
+    #[test]
+    fn a_cram_decoded_with_only_its_read_group_tag_gives_the_same_reads_without_the_other_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, reference) = write_cram(dir.path(), &[("first", 1_000, 50), ("second", 1_010, 50)]);
+        // the same CRAM with each read's base indel qualities (BI and BD) beside its RG tag
+        let tagged = dir.path().join("tagged.cram");
+        {
+            use rust_htslib::bam::Read as _;
+            let mut reader = bam::Reader::from_path(&path).unwrap();
+            reader.set_reference(&reference).unwrap();
+            let header = bam::Header::from_template(reader.header());
+            let mut writer = bam::Writer::from_path(&tagged, &header, bam::Format::Cram).unwrap();
+            writer.set_reference(&reference).unwrap();
+            for record in reader.records() {
+                let mut record = record.unwrap();
+                record.push_aux(b"BI", Aux::String(&"I".repeat(50))).unwrap();
+                record.push_aux(b"BD", Aux::String(&"J".repeat(50))).unwrap();
+                writer.write(&record).unwrap();
+            }
+        }
+        bam::index::build(&tagged, None, bam::index::Type::Bai, 1).unwrap();
+        let read_all = |only_read_group: bool| {
+            let mut inputs = ReadsInputs::open(std::slice::from_ref(&tagged), &[], &reference).unwrap();
+            if only_read_group {
+                inputs.decode_only_read_group_tag().unwrap();
+            }
+            inputs.query(&[Interval::new(0, 1, 3_000_000)]).unwrap().map(Result::unwrap).collect::<Vec<Read>>()
+        };
+        let (whole, read_group_only) = (read_all(false), read_all(true));
+        assert_eq!(whole.len(), 2);
+        assert!(whole.iter().all(|read| read.indel_quals.is_some()));
+        // the same reads, with their read group, but without the tags that weren't decoded
+        assert!(read_group_only.iter().all(|read| read.indel_quals.is_none()));
+        let without_indel_quals =
+            |reads: &[Read]| reads.iter().map(|read| Read { indel_quals: None, ..read.clone() }).collect::<Vec<Read>>();
+        assert_eq!(without_indel_quals(&whole), read_group_only);
     }
 
     #[test]
