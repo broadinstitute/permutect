@@ -78,8 +78,9 @@ impl LocusEvaluator {
     fn evaluate_evidence(&mut self, evidence: &mut LocusEvidence, locus: Interval) -> Result<(f64, ActivityKind)> {
         let position = locus.start;
 
-        // before any early return, so that the pileup summaries include every site
+        // before any early return, so that the pileup summaries include every site and the base counts every locus
         evidence.write_pileup_summaries(position)?;
+        evidence.write_base_counts(position)?;
 
         let tumor_depth = evidence.depth(position, false);
         let depth = tumor_depth + evidence.depth(position, true);

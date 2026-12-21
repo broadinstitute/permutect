@@ -11,6 +11,8 @@ from permutect.misc_utils import VcfEditor
 from permutect.misc_utils import declare_format_dp
 from permutect.misc_utils import get_tumor_sample_index
 from permutect.misc_utils import tumor_depths
+from permutect.utils import mitochondrial_contamination
+from permutect.utils.mitochondrial_contamination import ContaminationEstimate
 from permutect.utils.sequence_utils import StemLoop
 from permutect.utils.sequence_utils import find_near_stem_loop
 
@@ -36,6 +38,13 @@ FORWARD_DEPTHS_FORMAT_KEY = "ADF"
 REVERSE_DEPTHS_FORMAT_KEY = "ADR"
 STRAND_BIAS_MIN_ALT_READS = 10
 STRAND_BIAS_FOLD = 5
+
+# Mitochondria mode's contamination filter: the contaminants (PhyloTree haplogroups and their fractions) are estimated
+# from propose_variants' base counts, and an alt allele is filtered if its reads are more likely contamination alone than
+# sequencing error or a heteroplasmy (see permutect.utils.mitochondrial_contamination)
+CONTAMINATION_FILTER = "contamination"
+CONTAMINATION_LOG_ODDS_INFO_KEY = "CONTLOD"
+ALLELE_DEPTHS_FORMAT_KEY = "AD"
 
 
 def parse_arguments(argv=None):
@@ -67,11 +76,56 @@ def parse_arguments(argv=None):
         "--mitochondria-mode",
         dest=constants.MITOCHONDRIA_MODE_NAME,
         action="store_true",
-        help="filter a VCF of propose_variants --mitochondria-mode: apply the strand bias filter, and neither the "
-        "hairpin filter, which filters true heteroplasmies near the stem loops of mitochondrial tRNAs and rRNAs, nor "
-        "the multiallelic indel filter, since length heteroplasmy gives true multiallelic indels",
+        help="filter a VCF of propose_variants --mitochondria-mode: apply the strand bias filter and, given "
+        "--mitochondria-base-counts, the contamination filter, and neither the hairpin filter, which filters true "
+        "heteroplasmies near the stem loops of mitochondrial tRNAs and rRNAs, nor the multiallelic indel filter, since "
+        "length heteroplasmy gives true multiallelic indels",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--mitochondria-base-counts",
+        dest=constants.MITOCHONDRIA_BASE_COUNTS_NAME,
+        help="in mitochondria mode, the table of propose_variants --mitochondria-base-counts, from which to estimate "
+        "contamination by other people's mtDNA and filter the alleles that it explains.  Requires --haplogroup-tree and "
+        "--haplogroup-weights",
+    )
+    parser.add_argument(
+        "--haplogroup-tree",
+        dest=constants.HAPLOGROUP_TREE_NAME,
+        help="PhyloTree's mtDNA haplogroups as haplogrep's XML tree, such as phylotree17_FU1a.xml",
+    )
+    parser.add_argument(
+        "--haplogroup-weights",
+        dest=constants.HAPLOGROUP_WEIGHTS_NAME,
+        help="the weights of PhyloTree's mutations that come with haplogrep's tree, such as weights17_FU1a.txt, whose "
+        "low weights mark the hotspots",
+    )
+    parser.add_argument(
+        "--mitochondria-contamination-table",
+        dest=constants.MITOCHONDRIA_CONTAMINATION_TABLE_NAME,
+        help="if specified, write the sample's haplogroup and the estimated contaminants' haplogroups and fractions to "
+        "this table",
+    )
+    parser.add_argument(
+        "--no-contamination-filter",
+        dest=constants.NO_CONTAMINATION_FILTER_NAME,
+        action="store_true",
+        help="estimate contamination and annotate each allele's log odds of being contamination, but don't filter, as "
+        "for a mixture of samples, whose minor sample is indistinguishable from contamination",
+    )
+    args = parser.parse_args(argv)
+    contamination_args = (
+        constants.MITOCHONDRIA_BASE_COUNTS_NAME,
+        constants.HAPLOGROUP_TREE_NAME,
+        constants.HAPLOGROUP_WEIGHTS_NAME,
+    )
+    given = [getattr(args, name) is not None for name in contamination_args]
+    if any(given) and not all(given):
+        parser.error("--mitochondria-base-counts, --haplogroup-tree and --haplogroup-weights go together")
+    if any(given) and not getattr(args, constants.MITOCHONDRIA_MODE_NAME):
+        parser.error("the contamination filter is for --mitochondria-mode")
+    if getattr(args, constants.MITOCHONDRIA_CONTAMINATION_TABLE_NAME) is not None and not any(given):
+        parser.error("--mitochondria-contamination-table requires --mitochondria-base-counts")
+    return args
 
 
 def main_without_parsing(args):
@@ -82,6 +136,11 @@ def main_without_parsing(args):
         stem_loop_max_energy=getattr(args, constants.STEM_LOOP_MAX_ENERGY_NAME),
         hairpin_filter=not getattr(args, constants.NO_HAIRPIN_FILTER_NAME),
         mitochondria_mode=getattr(args, constants.MITOCHONDRIA_MODE_NAME),
+        mitochondria_base_counts=getattr(args, constants.MITOCHONDRIA_BASE_COUNTS_NAME),
+        haplogroup_tree=getattr(args, constants.HAPLOGROUP_TREE_NAME),
+        haplogroup_weights=getattr(args, constants.HAPLOGROUP_WEIGHTS_NAME),
+        contamination_table=getattr(args, constants.MITOCHONDRIA_CONTAMINATION_TABLE_NAME),
+        contamination_filter=not getattr(args, constants.NO_CONTAMINATION_FILTER_NAME),
     )
 
 
@@ -196,6 +255,37 @@ def has_strand_bias(
     )
 
 
+def estimate_mitochondrial_contamination(base_counts, tree, weights, table=None) -> tuple[str, ContaminationEstimate]:
+    """The mitochondrial contig and the estimate of its contamination, which is also written to a table if given"""
+    contig, reference, counts = mitochondrial_contamination.read_base_counts(base_counts)
+    haplogroups = mitochondrial_contamination.read_haplogroup_tree(tree, weights, reference)
+    estimate = mitochondrial_contamination.estimate_contamination(counts, haplogroups)
+    if table is not None:
+        mitochondrial_contamination.write_contamination_table(table, estimate)
+    return contig, estimate
+
+
+def contamination_log_odds(v: cyvcf2.Variant, tumor_sample_index: int, estimate: ContaminationEstimate) -> list:
+    """
+    Each alt allele's log odds of being contamination, from the tumor's AD, or None if contamination can't explain it:
+    if it isn't a substitution, if no contaminant carries it, or if the record lacks AD
+    """
+    try:
+        depths = v.format(ALLELE_DEPTHS_FORMAT_KEY)
+    except KeyError:  # the header doesn't declare AD
+        depths = None
+    if depths is None or (depths[tumor_sample_index] < 0).any():
+        return [None] * len(v.ALT)
+    depths = depths[tumor_sample_index]
+    depth = int(depths.sum())
+    return [
+        mitochondrial_contamination.contamination_log_odds(estimate, v.POS, alt, int(alt_count), depth)
+        if len(v.REF) == 1 and len(alt) == 1
+        else None
+        for alt, alt_count in zip(v.ALT, depths[1:])
+    ]
+
+
 def add_filter(v: cyvcf2.Variant, filter_name: str):
     v.FILTER = filter_name if v.FILTER is None else v.FILTER + ";" + filter_name
 
@@ -207,8 +297,20 @@ def apply_pre_permutect_filters(
     stem_loop_max_energy: float = 1.5,
     hairpin_filter: bool = True,
     mitochondria_mode: bool = False,
+    mitochondria_base_counts=None,
+    haplogroup_tree=None,
+    haplogroup_weights=None,
+    contamination_table=None,
+    contamination_filter: bool = True,
 ):
     hairpin_filter = hairpin_filter and not mitochondria_mode
+    mitochondrial_contig, estimate = (
+        estimate_mitochondrial_contamination(
+            mitochondria_base_counts, haplogroup_tree, haplogroup_weights, contamination_table
+        )
+        if mitochondria_mode and mitochondria_base_counts is not None
+        else (None, None)
+    )
     multiallelic_sites = set() if mitochondria_mode else find_multiallelic_sites(input_vcf)
     site_strand_depths = find_site_strand_depths(input_vcf) if mitochondria_mode else {}
     reference = pysam.FastaFile(ref_fasta)
@@ -216,6 +318,13 @@ def apply_pre_permutect_filters(
         STEM_LOOP_FREE_ENERGY_INFO_KEY: ("Float", 1, "Total free energy of the selected nearby stem loop"),
         STEM_LOOP_DISTANCE_INFO_KEY: ("Integer", 1, "Distance in bases from variant start to the selected stem"),
     }
+    if estimate is not None:
+        info_fields[CONTAMINATION_LOG_ODDS_INFO_KEY] = (
+            "Float",
+            "A",
+            "Natural log odds that each alt allele's reads are other people's mtDNA rather than sequencing error or a "
+            "heteroplasmy, where a contaminant can carry it",
+        )
     filter_descriptions = {
         HAIRPIN_FILTER: "near low-alt-fraction stem-loop",
         MULTIALLELIC_INDEL_FILTER: "indel at a site with more than one alt allele, as for Mutect2's multiallelic filter",
@@ -224,6 +333,10 @@ def apply_pre_permutect_filters(
         filter_descriptions[STRAND_BIAS_FILTER] = (
             f"alt alleles of at least {STRAND_BIAS_MIN_ALT_READS} reads, each with a share of reads on one strand less "
             f"than 1/{STRAND_BIAS_FOLD} of that strand's share of all the site's reads"
+        )
+    if estimate is not None and contamination_filter:
+        filter_descriptions[CONTAMINATION_FILTER] = (
+            "alt alleles whose reads are more likely other people's mtDNA than sequencing error or a heteroplasmy"
         )
     editor = VcfEditor(input_vcf, output_vcf, info_fields, filter_descriptions)
 
@@ -239,6 +352,15 @@ def apply_pre_permutect_filters(
             add_filter(v, MULTIALLELIC_INDEL_FILTER)
         if mitochondria_mode and has_strand_bias(v, editor.tumor_sample_index, site_strand_depths):
             add_filter(v, STRAND_BIAS_FILTER)
+        if estimate is not None and v.CHROM == mitochondrial_contig:
+            log_odds = contamination_log_odds(v, editor.tumor_sample_index, estimate)
+            if any(lod is not None for lod in log_odds):
+                v.INFO[CONTAMINATION_LOG_ODDS_INFO_KEY] = ",".join(
+                    "." if lod is None else f"{lod:.2f}" for lod in log_odds
+                )
+            # as for the strand bias filter, a record is filtered only if all of its alt alleles are
+            if contamination_filter and all(lod is not None and lod > 0 for lod in log_odds):
+                add_filter(v, CONTAMINATION_FILTER)
     reference.close()
 
 

@@ -110,6 +110,17 @@ filter, which filters true heteroplasmies near the stem loops of mitochondrial t
 indel filter.  Split multiallelic records first, as `scripts/permutect.wdl` does, so that each allele is filtered on its
 own.
 
+`--mitochondria-base-counts` writes a table of the counts of A, C, G and T at every locus, in the tumor's bases of at
+least Q20 in reads of mapping quality at least 20 (leaving out most NUMT reads), from which
+`pre_permutect_filtering --mitochondria-mode --mitochondria-base-counts` estimates contamination by other people's
+mtDNA: the haplogroups of PhyloTree (`--haplogroup-tree` and `--haplogroup-weights`, haplogrep's files, in
+gs://permutect/mitochondria) whose alleles show together, at one fraction, over the sequencing errors.  It filters the
+alleles that the contaminants explain better than sequencing error or a heteroplasmy, annotating each allele that a
+contaminant could carry with its log odds of being contamination (`CONTLOD`), and
+`--mitochondria-contamination-table` writes the sample's haplogroup and the contaminants' haplogroups and fractions.  A
+mixture of samples, whose minor sample looks just like contamination, takes `--no-contamination-filter`, which keeps
+the annotation.
+
 ## What isn't ported
 
 De Bruijn graph assembly, plain or linked, pileup calling, GVCF output, bamouts, flow mode, DRAGEN mode (but
