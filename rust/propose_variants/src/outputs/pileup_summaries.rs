@@ -24,7 +24,7 @@ use rust_htslib::bcf::Read as _;
 use super::table;
 use crate::features::{Variant, VariantSource};
 use crate::genome::{Contigs, Interval};
-use crate::io::location::open_vcf;
+use crate::io::location::{open_vcf, retrying};
 use crate::read::Read;
 use crate::read::cigar::CigarOp;
 use crate::utils::bases::base_index;
@@ -214,7 +214,7 @@ impl PileupSummaryCollector {
 
 /// Fail if a VCF's header lacks an allele frequency (AF) INFO field
 fn validate_header(path: &Path) -> Result<()> {
-    let reader = open_vcf(path)?;
+    let reader = retrying(path, |_| open_vcf(path))?;
     ensure!(
         reader.header().info_type(b"AF").is_ok(),
         "Population vcf {} does not have an allele frequency (AF) info field in its header.",

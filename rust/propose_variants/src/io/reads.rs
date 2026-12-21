@@ -837,6 +837,23 @@ mod tests {
         path
     }
 
+    /// htslib reads a BAM's header apart from its index, and rust-htslib's reader doesn't check that it read the header,
+    /// so reads whose header couldn't be read, as when the request for it failed, opened without one, and reading their
+    /// sequence dictionary panicked
+    #[test]
+    fn reads_whose_header_cant_be_read_are_an_error() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let index = write_bam(dir.path(), &[("read", 100, 50)]).with_extension("bam.bai");
+        let path = dir.path().join("truncated.bam");
+        let mut writer = rust_htslib::bgzf::Writer::from_path(&path).unwrap();
+        writer.write_all(b"BAM\x01").unwrap(); // a BAM's magic number, and then the file ends
+        drop(writer);
+        std::fs::copy(index, dir.path().join("truncated.bam.bai")).unwrap();
+        let Err(error) = open_indexed_reads(&path, None) else { panic!("opened reads without a header") };
+        assert!(format!("{error:#}").contains("header"), "{error:#}");
+    }
+
     #[test]
     fn nearby_intervals_share_a_query() {
         let intervals = [

@@ -9,6 +9,7 @@ use log::debug;
 use rust_htslib::bcf::{self, Read as _, record::Numeric};
 
 use crate::genome::{Contigs, Interval};
+use crate::io::indexed_vcf::IndexedVcf;
 use crate::io::location::{is_url, open_indexed_vcf, open_vcf, retrying};
 
 /// A query that starts at most this far past the last variant read from an indexed VCF, on the same contig and not
@@ -107,7 +108,7 @@ impl VariantSource {
 
 /// An indexed VCF, read forward from a query through its index while later queries move along the contig
 struct ForwardReader {
-    reader: bcf::IndexedReader,
+    reader: IndexedVcf,
     record: bcf::Record,
     /// the contig and start of the previous query, while the reader reads forward from a query through the index
     previous: Option<(usize, i64)>,
@@ -131,7 +132,7 @@ impl ForwardReader {
             contig == interval.contig && start <= interval.start && interval.start <= self.read_to + FORWARD_GAP
         });
         if !forward {
-            self.query_index(path, contigs, interval)?;
+            self.query_index(path, contigs, interval);
         }
         self.previous = Some((interval.contig, interval.start));
         // later queries start no earlier than this one
@@ -152,23 +153,13 @@ impl ForwardReader {
     }
 
     /// Start reading the variants that overlap the interval and come after it on its contig
-    fn query_index(&mut self, path: &Path, contigs: &Contigs, interval: &Interval) -> Result<()> {
+    fn query_index(&mut self, path: &Path, contigs: &Contigs, interval: &Interval) {
         self.previous = None;
         self.variants.clear();
         self.read_to = interval.start - 1;
         let name = contigs.name(interval.contig);
-        let Ok(rid) = self.reader.header().name2rid(name.as_bytes()) else {
-            self.exhausted = true; // the VCF has no variants on this contig
-            return Ok(());
-        };
         debug!("querying {} from {name}:{}", path.display(), interval.start);
-        match self.reader.fetch(rid, (interval.start - 1) as u64, None) {
-            Ok(()) => self.exhausted = false,
-            // htslib seeks only to the contigs of the index, which lacks those of the header without variants
-            Err(rust_htslib::errors::Error::GenomicSeek { .. }) => self.exhausted = true,
-            Err(error) => return Err(error.into()),
-        }
-        Ok(())
+        self.exhausted = !self.reader.fetch(name, interval.start - 1); // or the VCF has no variants on this contig
     }
 }
 
