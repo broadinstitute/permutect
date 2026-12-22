@@ -36,7 +36,8 @@ pub struct ProposeVariantsArgs {
     /// Decode CRAM inputs' records with none of their tags but RG, which saves the time of decoding the others (about
     /// an eighth of propose_variants' time on DRAGMAP CRAMs).  Only for inputs whose reads have none of the other tags
     /// that propose_variants reads, which it would miss: BI and BD (base insertion and deletion qualities, as from
-    /// GATK's BQSR) and OA and XM (original alignments).
+    /// GATK's BQSR) and OA and XM (original alignments).  Not for CRAMs that keep the RG tag among the reads' other
+    /// tags, as DRAGEN writes them, rather than in CRAM's RG data series: propose_variants stops at their first read.
     #[arg(long)]
     pub cram_read_group_tag_only: bool,
 

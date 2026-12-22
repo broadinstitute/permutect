@@ -141,9 +141,11 @@ class Status:
 class StepFailed(Exception):
     """A step of a sample's calling failed: a tool's exit code, or an error that names no file"""
 
-    def __init__(self, step: str, detail: str):
+    def __init__(self, step: str, detail: str, retry: bool = True):
         super().__init__(f"{step}: {detail}")
         self.step = step
+        # whether another attempt might succeed: not when it would call the same reads the same way
+        self.retry = retry
 
 
 def log(message: str):
@@ -641,6 +643,10 @@ class Caller:
         run("merge", "bcftools concat --no-version -Oz -o merged.vcf.gz output.vcf.gz")
         run("merge", "bcftools index -t merged.vcf.gz")
         merge_stats([os.path.join(directory, "output.vcf.gz.stats")], os.path.join(directory, PROPOSAL_STATS))
+        # no callable site means propose_variants used none of the reads, as when --cram-read-group-tag-only meets a
+        # CRAM that keeps its read groups among its tags: a failure, not a VCF without records
+        if float(genomic_span(os.path.join(directory, PROPOSAL_STATS))) == 0:
+            raise StepFailed("propose_variants", "no callable sites: none of the reads could be used", retry=False)
         # MergeProposals' tumor pileups and ConcatenateDatasets' dataset are the one scatter's, as they are
 
         # SplitMultiallelics
@@ -757,6 +763,8 @@ class Caller:
             except Exception as exception:  # noqa: BLE001 -- recorded, and the other samples go on
                 status.status = FAILED
                 self.record_failure(sample, directory, status, exception)
+                if isinstance(exception, StepFailed) and not exception.retry:
+                    break
                 if isinstance(exception, StepFailed) and exception.step == "download":
                     fetched = None
                 # a fresh start for the next attempt, but for the downloaded reads and the sample's log
