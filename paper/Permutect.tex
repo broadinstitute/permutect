@@ -196,7 +196,7 @@ We compared the cost and the memory of each caller's complete Terra workflow, pe
 We compared Permutect's mitochondria mode (\permutectmitoversion) with five mitochondrial variant callers, each run with default settings on the chrM reads of each dataset: GATK's MitochondriaPipeline\cite{gnomad-mito} (GATK \gatkversion), which made gnomAD's mitochondrial calls; MitoHPC\cite{mitohpc} (\mitohpcversion); mtDNA-Server 2\cite{mtdna-server-2} (\mtdnaserverversion); mity\cite{mity} (\mityversion); and LoFreq\cite{lofreq} (\lofreqversion).  Calls were split into single alleles, left-aligned, and matched to the truth by allele, ignoring difficult regions such as homopolymers.  Each dataset has an allele-fraction floor set by how its DNA relates to the truth's: a truth allele at or above the floor is a true positive if called at any allele fraction and a false negative otherwise, and a call of no truth allele is a false positive if called at or above the floor.  Alleles at 95\% or more are homoplasmies, the rest heteroplasmies.  We scored each caller's PASS calls, except MitoHPC's, whose FILTER column is only annotation, so all its records were scored.  [TODO: the preceding paragraph is AI-generated and needs to be rewritten.]
 
 \subsection*{GIAB and CEPH 1463}
-We built chrM truth for eight GIAB samples (HG001--HG008-N-D) and 23 members of the CEPH 1463 pedigree from PacBio HiFi and Element AVITI reads, neither of them Illumina, and scored 54 Illumina datasets against it: the samples' own whole genomes, some of them downsampled to about 3,000x and 1,000x chrM depth, and in-silico mixtures of two GIAB samples (Figure~\ref{fig:mito-giab-ceph}).  Permutect's mitochondria mode was developed on these datasets.
+We built chrM truth for eight GIAB samples\cite{giab} (HG001--HG008-N-D) and 23 members of the CEPH 1463 pedigree\cite{platinum-pedigree} from PacBio HiFi and Element AVITI reads, neither of them Illumina, and scored 54 Illumina datasets against it: the samples' own whole genomes, some of them downsampled to about 3,000x and 1,000x chrM depth, and in-silico mixtures of two GIAB samples (Figure~\ref{fig:mito-giab-ceph}).  Permutect's mitochondria mode was developed on these datasets.
 
 \begin{figure*}[tbp]
   \centering
@@ -206,7 +206,7 @@ We built chrM truth for eight GIAB samples (HG001--HG008-N-D) and 23 members of 
 \end{figure*}
 
 \subsection*{Held-out datasets}
-Before scoring any of them, we set aside 35 datasets that played no part in developing Permutect's mitochondria mode (Figure~\ref{fig:mito-heldout}): other HiSeq 2500 genomes of GIAB samples (A); SMaHT's HAPMAP6, a mixture of six cell lines sequenced 11 times, scored against SMaHT's own truth (B); and Illumina and Ultima genomes of GIAB samples from DNA other than the truth's, scored from 50\% (C).
+Before scoring any of them, we set aside 35 datasets that played no part in developing Permutect's mitochondria mode (Figure~\ref{fig:mito-heldout}): other HiSeq 2500 genomes of GIAB samples (A); SMaHT's HAPMAP6\cite{smaht-network}, a mixture of six cell lines sequenced 11 times, scored against SMaHT's own truth (B); and Illumina and Ultima genomes of GIAB samples from DNA other than the truth's, scored from 50\% (C).
 
 \begin{figure*}[tbp]
   \centering
@@ -216,7 +216,7 @@ Before scoring any of them, we set aside 35 datasets that played no part in deve
 \end{figure*}
 
 \subsection*{MitoHPC's simulated benchmark}
-MitoHPC's authors ship a simulated benchmark with it: 30 samples of 2$\times$151 bp reads at about 100x chrM depth, with heteroplasmies at 16\% (Figure~\ref{fig:mito-simulated}).  Every simulated base has quality 20, below the minimum of 24 that mity requires, so mity calls nothing.
+MitoHPC's authors\cite{mitohpc} ship a simulated benchmark with it: 30 samples of 2$\times$151 bp reads at about 100x chrM depth, with heteroplasmies at 16\% (Figure~\ref{fig:mito-simulated}).  Every simulated base has quality 20, below the minimum of 24 that mity requires, so mity calls nothing.
 
 \begin{figure*}[tbp]
   \centering
@@ -226,7 +226,7 @@ MitoHPC's authors ship a simulated benchmark with it: 30 samples of 2$\times$151
 \end{figure*}
 
 \subsection*{1000 Genomes 30x}
-For truth across many haplogroups, we used the 221 people of HPRC release 2 who also have a 1000 Genomes 30x genome: the chrM of each person's HPRC assembly gives their homoplasmies, which we scored from 50\% (Figure~\ref{fig:mito-kgp30x}).  The assemblies come from other DNA of the same cell lines and a few have errors, so we also checked them against each person's 1000 Genomes reads; the figure shows the truth both with and without that check.  [TODO: the preceding paragraph is AI-generated and needs to be rewritten.]
+For truth across many haplogroups, we used the 221 people of HPRC release 2\cite{hprc-release2} who also have a 1000 Genomes 30x genome\cite{kgp30x}: the chrM of each person's HPRC assembly gives their homoplasmies, which we scored from 50\% (Figure~\ref{fig:mito-kgp30x}).  The assemblies come from other DNA of the same cell lines and a few have errors, so we also checked them against each person's 1000 Genomes reads; the figure shows the truth both with and without that check.  [TODO: the preceding paragraph is AI-generated and needs to be rewritten.]
 
 \begin{figure*}[tbp]
   \centering
