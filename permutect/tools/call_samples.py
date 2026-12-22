@@ -162,6 +162,21 @@ def memory_in_use_gb(meminfo: str = "/proc/meminfo") -> float | None:
         return None
 
 
+def machine_description(directory: str, cpuinfo: str = "/proc/cpuinfo") -> str:
+    """the CPU model and count and the size of the disk holding the directory, logged at the start so that runs on
+    different machines can be compared (a minimum CPU platform such as AMD Rome may also give a newer, faster one)"""
+    try:
+        with open(cpuinfo) as file:
+            model = next((line.split(":", 1)[1].strip() for line in file if line.startswith("model name")), None)
+    except OSError:
+        model = None
+    disk = shutil.disk_usage(directory)
+    return (
+        f"{model or 'unknown CPU'}, {os.cpu_count()} CPUs, "
+        f"disk {disk.total / 1e9:.0f} GB ({disk.free / 1e9:.0f} GB free)"
+    )
+
+
 def read_sample_list(path: str, first_sample: int = 0, num_samples: int | None = None) -> list[Sample]:
     """
     The samples of a sample list from first_sample (counted from 0) on, num_samples of them or all.  Blank lines don't
@@ -836,6 +851,7 @@ class Caller:
         ]
         os.makedirs(args.work_dir, exist_ok=True)
         os.makedirs(args.output_dir, exist_ok=True)
+        log(f"machine: {machine_description(args.work_dir)}")
         to_call = []
         for sample in samples:
             if args.checkpoint_dir and self.checkpoints.exists(self.checkpoint_prefix(sample) + DONE_MARKER):
