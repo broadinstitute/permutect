@@ -7,19 +7,23 @@ import hashlib
 import io
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
 import urllib.error
 from collections import defaultdict
+from functools import partial
 
 import pytest
 
+from permutect.test.utils.test_cram_slices import write_cram
 from permutect.test.wdl.test_wdl_scripts import PERMUTECT_WDL
 from permutect.test.wdl.test_wdl_scripts import fill_placeholders
 from permutect.test.wdl.test_wdl_scripts import run_bash
 from permutect.test.wdl.test_wdl_scripts import task_command
 from permutect.tools import call_samples
+from permutect.utils import cram_slices
 
 # The fake tools: each records its call in $FAKE_CALLS as JSON, writes its outputs, whose contents depend on the tool and
 # the output's argument, and exits with 1 if $FAKE_FAIL names the tool, optionally with the sample's directory as in
@@ -570,6 +574,53 @@ def test_download_mode_fails_a_sample_without_an_index(tmp_path, monkeypatch, fa
     assert fake_tools() == []
 
 
+def test_slices_mode_calls_a_local_slice_of_the_reads(tmp_path, monkeypatch, fake_tools, capsys):
+    reads, _ = write_cram(tmp_path)
+    (tmp_path / "intervals.bed").write_text("chr1\t10000\t10500\n")
+    sample_list = write_sample_list(tmp_path / "samples.tsv", [{"sample_id": "SECRET", "reads": reads}])
+    monkeypatch.chdir(tmp_path)
+    arguments = minimal_arguments(tmp_path, sample_list) + ["--intervals", str(tmp_path / "intervals.bed")]
+    [status] = run_call_samples(*arguments, "--reads_mode", "slices", "--slice_merge_gap_mb", "0")
+    assert status.status == "done"
+
+    # the slice that cram_slices makes, by its contents
+    expected = tmp_path / "expected.cram"
+    with open(reads + ".crai", "rb") as index:
+        cram_slices.slice_cram(
+            os.path.getsize(reads),
+            index.read(),
+            partial(call_samples.Files().fetch_range, reads),
+            [str(tmp_path / "intervals.bed")],
+            str(expected),
+            padding=call_samples.SLICE_PADDING,
+            merge_gap=0,
+        )
+    [propose_variants] = [call for call in fake_tools() if call["tool"] == "propose_variants"]
+    arguments = propose_variants["args"]
+    assert arguments[arguments.index("-I") + 1] == "file:" + hashlib.md5(expected.read_bytes()).hexdigest()
+    assert arguments[arguments.index("--read-index") + 1].startswith("file:")
+    assert os.path.getsize(expected) < os.path.getsize(reads) / 4
+    log = capsys.readouterr().err
+    assert re.search(r"sample 1: sliced \d+% of the reads' bytes in \d+ requests", log) and "SECRET" not in log
+
+
+def test_slices_mode_fails_a_sample_whose_reads_are_not_a_cram(tmp_path, monkeypatch, fake_tools):
+    reads, index = make_files(tmp_path, "reads/S1.bam", "reads/S1.bam.bai")
+    sample_list = write_sample_list(
+        tmp_path / "samples.tsv", [{"sample_id": "S1", "reads": reads, "reads_index": index}]
+    )
+    monkeypatch.chdir(tmp_path)
+    arguments = minimal_arguments(tmp_path, sample_list) + ["--intervals", "chr1"]
+    [status] = run_call_samples(*arguments, "--reads_mode", "slices")
+    assert (status.status, status.failed_step) == ("failed", "download")
+    assert fake_tools() == []
+
+
+def test_slices_mode_needs_intervals(tmp_path):
+    with pytest.raises(SystemExit):
+        call_samples.parse_arguments(minimal_arguments(tmp_path, "samples.tsv") + ["--reads_mode", "slices"])
+
+
 def test_samples_at_once_share_the_cpus(tmp_path, monkeypatch, fake_tools):
     sample_list, _ = make_samples(tmp_path, ("A", "B", "C", "D"))
     monkeypatch.chdir(tmp_path)
@@ -690,6 +741,43 @@ def test_files_test_and_write_objects_with_the_json_api(tmp_path, monkeypatch):
         ("POST", b"contents"),
     ]
     assert all(headers["Authorization"] == "Bearer token-1" for _, _, headers, _ in opener.requests)
+
+
+class RangeOpener:
+    """answers requests for an object's size and its byte ranges from data, the first range short"""
+
+    def __init__(self, data: bytes):
+        self.data, self.requests, self.short_once = data, [], True
+
+    def __call__(self, request, timeout=None):
+        headers = dict(request.header_items())
+        self.requests.append((request.full_url, headers))
+        if "fields=size" in request.full_url:
+            return FakeResponse(json.dumps({"size": str(len(self.data))}).encode())
+        start, end = map(int, headers["Range"].removeprefix("bytes=").split("-"))
+        body = self.data[start : end + 1]
+        if self.short_once:
+            self.short_once = False
+            body = body[:-1]
+        return FakeResponse(body)
+
+
+def test_files_fetch_byte_ranges_billed_to_the_project_and_try_again_after_a_short_one(monkeypatch):
+    monkeypatch.setattr(call_samples.time, "sleep", lambda seconds: None)
+    data = bytes(range(256)) * 4
+    opener = RangeOpener(data)
+    files = call_samples.Files(billing_project="billed", metadata=FakeMetadataServer(), opener=opener)
+    assert files.size("gs://bucket/dir/reads.cram") == len(data)
+    received = bytearray(100)
+
+    def write(offset, chunk):
+        received[offset : offset + len(chunk)] = chunk
+
+    files.fetch_range("gs://bucket/dir/reads.cram", 300, 400, write)
+    assert bytes(received) == data[300:400]
+    ranged = [(url, headers) for url, headers in opener.requests if "Range" in headers]
+    assert [headers["Range"] for _, headers in ranged] == ["bytes=300-399", "bytes=300-399"]
+    assert all(url.endswith("dir%2Freads.cram?alt=media&userProject=billed") for url, _ in ranged)
 
 
 def test_access_tokens_are_cached_until_they_near_expiry():

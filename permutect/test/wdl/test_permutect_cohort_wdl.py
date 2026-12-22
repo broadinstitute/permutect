@@ -174,9 +174,12 @@ def test_call_samples_task_outputs_are_the_files_that_call_samples_keeps():
     assert "--output_dir outputs" in task and "--status_table status.tsv" in task
 
 
-def count_samples(working_dir, sample_list_text: str, max_samples: int = 100, reads_mode: str = "download"):
+def count_samples(
+    working_dir, sample_list_text: str, max_samples: int = 100, reads_mode: str = "download", num_intervals: int = 1
+):
     (working_dir / "samples.tsv").write_text(sample_list_text)
     inputs = {"sample_list": "samples.tsv", "max_samples": max_samples, "reads_mode": reads_mode}
+    inputs["num_intervals"] = num_intervals
     command = fill_placeholders(task_command(COHORT_WDL, "CountSamples"), inputs)
     # the image's python, with Permutect
     fake_python = f'#!/bin/bash\nexec {shlex.quote(sys.executable)} "$@"\n'
@@ -195,6 +198,7 @@ def test_count_samples_counts_as_call_samples_reads():
         ("sample_id\treads\n\n", 100, "download", "no samples"),
         ("sample_id\treads\nSECRET\ta.cram\nSECRET\tb.cram\n", 100, "download", "row 2's sample_id"),
         ("sample_id\treads\nS1\ta.cram\n", 100, "fast", "reads_mode must be"),
+        ("sample_id\treads\nS1\ta.cram\nS2\tb.cram\nS3\tc.cram\n", 100, "slices", None),
     ],
 )
 def test_count_samples(tmp_path, text, max_samples, reads_mode, error):
@@ -205,6 +209,21 @@ def test_count_samples(tmp_path, text, max_samples, reads_mode, error):
     else:
         assert result.returncode != 0
         assert error in result.stderr.decode() and "SECRET" not in result.stderr.decode()
+
+
+def test_slices_mode_needs_intervals(tmp_path):
+    result = count_samples(tmp_path, "sample_id\treads\nS1\ta.cram\n", reads_mode="slices", num_intervals=0)
+    assert result.returncode != 0 and "needs intervals" in result.stderr.decode()
+
+
+def test_call_samples_task_in_slices_mode(tmp_path):
+    args = call_samples_task_arguments(tmp_path, reads_mode="slices", intervals=["territory.bed"])
+    assert (args.reads_mode, args.intervals, args.slice_merge_gap_mb) == ("slices", ["territory.bed"], 1.0)
+    # the disk holds samples_at_once + 1 samples' slices, by default 0.6 of the largest sample's reads
+    with open(COHORT_WDL) as file:
+        wdl = file.read()
+    assert 'else if reads_mode == "slices" then (samples_at_once + 1) * ceil(reads_gb * slice_fraction) else 0' in wdl
+    assert "Float slice_fraction = 0.6" in wdl
 
 
 def test_the_chunks_cover_the_sample_list_once(tmp_path):
