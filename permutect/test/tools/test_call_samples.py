@@ -617,7 +617,7 @@ def test_slices_mode_calls_a_local_slice_of_the_reads(tmp_path, monkeypatch, fak
     assert re.search(r"sample 1: sliced \d+% of the reads' bytes in \d+ requests", log) and "SECRET" not in log
 
 
-def test_slices_mode_fails_a_sample_whose_reads_are_not_a_cram(tmp_path, monkeypatch, fake_tools):
+def test_slices_mode_downloads_a_bam_whole(tmp_path, monkeypatch, fake_tools, capsys):
     reads, index = make_files(tmp_path, "reads/S1.bam", "reads/S1.bam.bai")
     sample_list = write_sample_list(
         tmp_path / "samples.tsv", [{"sample_id": "S1", "reads": reads, "reads_index": index}]
@@ -625,8 +625,25 @@ def test_slices_mode_fails_a_sample_whose_reads_are_not_a_cram(tmp_path, monkeyp
     monkeypatch.chdir(tmp_path)
     arguments = minimal_arguments(tmp_path, sample_list) + ["--intervals", "chr1"]
     [status] = run_call_samples(*arguments, "--reads_mode", "slices")
-    assert (status.status, status.failed_step) == ("failed", "download")
-    assert fake_tools() == []
+    assert status.status == "done"
+    [propose_variants] = [call for call in fake_tools() if call["tool"] == "propose_variants"]
+    arguments = propose_variants["args"]
+    assert arguments[arguments.index("-I") + 1] == "file:" + hashlib.md5(b"reads/S1.bam\n").hexdigest()
+    assert "sample 1: downloading the reads whole" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "reads, num_intervals, expected",
+    [
+        ([("a.cram", None), ("b.cram", "b.cram.crai")], 1, "slices"),
+        ([("a.cram", None), ("b.bam", None)], 1, "download"),
+        ([("a.cram", "a.csi")], 1, "download"),
+        ([("a.cram", None)], 0, "download"),
+    ],
+)
+def test_the_cohort_wdl_slices_crams_with_intervals_by_default(reads, num_intervals, expected):
+    samples = [call_samples.Sample(n + 1, f"S{n}", path, index) for n, (path, index) in enumerate(reads)]
+    assert call_samples.default_reads_mode(samples, num_intervals) == expected
 
 
 def test_slices_mode_needs_intervals(tmp_path):

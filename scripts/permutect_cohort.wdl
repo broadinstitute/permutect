@@ -35,9 +35,11 @@ workflow PermutectCohort {
         Int samples_at_once = 2
         # "download": each sample's reads are downloaded whole to the VM's disk, the next sample's while this one is
         # called, and propose_variants reads them from the disk.  "slices": the same, but only the containers of a CRAM
-        # that the intervals need (permutect/utils/cram_slices.py), on a smaller disk.  "stream": htslib streams them
-        # from the bucket.
-        String reads_mode = "download"
+        # that the intervals need (permutect/utils/cram_slices.py), on a smaller disk, and a BAM whole.  "stream":
+        # htslib streams them from the bucket.  By default slices if there are intervals and every sample's reads are a
+        # CRAM, otherwise download.  In December 2026 slices gave All of Us the same calls as download with a third
+        # less disk.
+        String? reads_mode
         # a gs:// directory, not in a requester-pays bucket, for each finished sample's outputs, eg a folder of the
         # workspace bucket.  Strongly recommended with preemptible VMs.
         String? checkpoint_dir
@@ -157,7 +159,7 @@ workflow PermutectCohort {
                 sample_list = sample_list,
                 first_sample = vm * vm_samples,
                 num_samples = vm_samples,
-                reads_mode = reads_mode,
+                reads_mode = CountSamples.chosen_reads_mode,
                 checkpoint_dir = checkpoint_dir_hack,
                 attempts = attempts,
                 reference = reference,
@@ -228,7 +230,7 @@ task CountSamples {
     input {
         File sample_list
         Int max_samples
-        String reads_mode
+        String? reads_mode
         Int num_intervals
 
         String permutect_docker
@@ -249,14 +251,21 @@ task CountSamples {
             echo "the sample list has $num_samples samples, more than max_samples, ~{max_samples}" >&2
             exit 1
         fi
-        if [[ "~{reads_mode}" != stream && "~{reads_mode}" != download && "~{reads_mode}" != slices ]]; then
+        # the given reads_mode, or by default slices if there are intervals and slices mode slices every sample's reads
+        reads_mode="~{default="" reads_mode}"
+        if [[ -z $reads_mode ]]; then
+            reads_mode=$(python -c 'import sys; from permutect.tools.call_samples import default_reads_mode, read_sample_list; print(default_reads_mode(read_sample_list(sys.argv[1]), int(sys.argv[2])))' \
+                ~{sample_list} ~{num_intervals})
+        fi
+        if [[ $reads_mode != stream && $reads_mode != download && $reads_mode != slices ]]; then
             echo "reads_mode must be stream, download or slices" >&2
             exit 1
         fi
-        if [[ "~{reads_mode}" == slices && ~{num_intervals} -eq 0 ]]; then
+        if [[ $reads_mode == slices && ~{num_intervals} -eq 0 ]]; then
             echo "reads_mode slices needs intervals" >&2
             exit 1
         fi
+        echo "$reads_mode" > reads_mode.txt
     >>>
 
     runtime {
@@ -271,6 +280,7 @@ task CountSamples {
 
     output {
         Int num_samples = read_int("num_samples.txt")
+        String chosen_reads_mode = read_string("reads_mode.txt")
     }
 }
 

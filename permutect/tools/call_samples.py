@@ -10,7 +10,7 @@ resources localized once for all of the chunk's samples, which saves the start-u
 
 - The reads are streamed by htslib (--reads_mode stream), downloaded whole first (download), or downloaded only where the
   intervals need them (slices: a CRAM's containers within SLICE_PADDING bases of the intervals, as
-  permutect.utils.cram_slices describes), the next sample's download overlapping this sample's calling.
+  permutect.utils.cram_slices describes, and a BAM whole), the next sample's download overlapping this sample's calling.
 - Several samples may run at once (--samples_at_once), each with its share of the CPUs.
 - With --checkpoint_dir, each finished sample's outputs and then a .done marker go there at once, and a sample that has
   a marker is skipped, so that a rerun after a preemption resumes where the last run stopped.
@@ -435,6 +435,20 @@ def index_candidates(reads: str) -> list[str]:
     raise ValueError("reads must be a .bam or .cram file")
 
 
+def sliceable(reads: str, index: str | None) -> bool:
+    """whether slices mode slices these reads, a CRAM with a .crai (or no index given, so found beside it), rather than
+    downloading them whole"""
+    return reads.endswith(".cram") and (index is None or index.endswith(".crai"))
+
+
+def default_reads_mode(samples: list[Sample], num_intervals: int) -> str:
+    """scripts/permutect_cohort.wdl's reads_mode if none is given: slices if there are intervals and slices mode slices
+    every sample's reads, otherwise download, whose disk holds whole reads"""
+    if num_intervals > 0 and all(sliceable(sample.reads, sample.reads_index) for sample in samples):
+        return SLICES
+    return DOWNLOAD
+
+
 def vcf_index(vcf: str) -> str:
     # as permutect.wdl derives a VCF's index: plus .tbi if it's bgzipped, otherwise plus .idx
     return vcf + (".tbi" if re.search(r"\.b?gz$", vcf) else ".idx")
@@ -616,9 +630,7 @@ class Caller:
             given_index = found[0]
         # beside the local reads, under the name of its kind: .crai, .bai or .csi
         index = reads + os.path.splitext(given_index)[1]
-        if self.args.reads_mode == SLICES:
-            if not (sample.reads.endswith(".cram") and index.endswith(".crai")):
-                raise StepFailed("download", "slices mode needs a CRAM and its .crai")
+        if self.args.reads_mode == SLICES and sliceable(sample.reads, given_index):
             try:
                 stats = cram_slices.slice_cram(
                     self.files.size(sample.reads),
@@ -635,6 +647,8 @@ class Caller:
                 raise StepFailed("download", f"slicing the reads failed: {type(error).__name__}") from error
             log(f"{sample.label}: sliced {stats.fraction:.0%} of the reads' bytes in {stats.requests} requests")
             return reads, index
+        if self.args.reads_mode == SLICES:
+            log(f"{sample.label}: downloading the reads whole: slices mode slices only a CRAM with a .crai")
         self.files.fetch(sample.reads, reads)
         self.files.fetch(given_index, index)
         return reads, index

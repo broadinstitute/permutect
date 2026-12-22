@@ -175,7 +175,11 @@ def test_call_samples_task_outputs_are_the_files_that_call_samples_keeps():
 
 
 def count_samples(
-    working_dir, sample_list_text: str, max_samples: int = 100, reads_mode: str = "download", num_intervals: int = 1
+    working_dir,
+    sample_list_text: str,
+    max_samples: int = 100,
+    reads_mode: str | None = "download",
+    num_intervals: int = 1,
 ):
     (working_dir / "samples.tsv").write_text(sample_list_text)
     inputs = {"sample_list": "samples.tsv", "max_samples": max_samples, "reads_mode": reads_mode}
@@ -214,6 +218,26 @@ def test_count_samples(tmp_path, text, max_samples, reads_mode, error):
 def test_slices_mode_needs_intervals(tmp_path):
     result = count_samples(tmp_path, "sample_id\treads\nS1\ta.cram\n", reads_mode="slices", num_intervals=0)
     assert result.returncode != 0 and "needs intervals" in result.stderr.decode()
+
+
+@pytest.mark.parametrize(
+    "rows, reads_mode, num_intervals, expected",
+    [
+        ("S1\ta.cram\nS2\tb.cram\n", None, 1, "slices"),
+        ("S1\ta.cram\nS2\tb.bam\n", None, 1, "download"),
+        ("S1\ta.cram\n", None, 0, "download"),
+        ("S1\ta.cram\n", "stream", 1, "stream"),
+        ("S1\ta.cram\n", "download", 1, "download"),
+    ],
+)
+def test_count_samples_chooses_the_reads_mode(tmp_path, rows, reads_mode, num_intervals, expected):
+    # by default slices, if there are intervals and every sample's reads are a CRAM, and otherwise download
+    result = count_samples(tmp_path, "sample_id\treads\n" + rows, reads_mode=reads_mode, num_intervals=num_intervals)
+    assert result.returncode == 0, result.stderr.decode()
+    assert (tmp_path / "reads_mode.txt").read_text() == expected + "\n"
+    assert 'String chosen_reads_mode = read_string("reads_mode.txt")' in task_text(COHORT_WDL, "CountSamples")
+    with open(COHORT_WDL) as file:
+        assert "reads_mode = CountSamples.chosen_reads_mode," in file.read()
 
 
 def test_call_samples_task_in_slices_mode(tmp_path):
