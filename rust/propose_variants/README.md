@@ -73,6 +73,20 @@ can't make this change, so there a stalled read still hangs.  A remote CRAM make
 reopened if the seek fails: htslib makes a remote file's first seek at once, not at the next read as it makes later
 ones, and its CRAM reader, left unable to seek, would read later queries from the wrong place.
 
+### Tumor log odds
+
+An alt allele's tumor log odds (`TLOD`) come from genotyping the region's haplotypes rather than, as in Mutect2, its
+alleles.  Mutect2 gives each fragment, for each allele of a site, the likelihood of its likeliest haplotype with the
+allele, fits the tumor's allele fractions by variational Bayes, and compares the log evidence given every allele with
+that given all but the alt.  propose_variants fits the tumor's fractions of the haplotypes themselves, with the same
+model and the fragments relevant to the site, and compares the log evidence given every haplotype with that given the
+haplotypes without the allele.  A Dirichlet prior over haplotypes isn't robust to ones that the reads don't need, such
+as the assembler's recombinations of real events, which would take fractions from the real ones, so each set of
+haplotypes is pruned first: in one pass, in order of increasing support in the tumor, each haplotype but the reference
+and those with alleles to force-call is dropped if its leave-one-out log10 evidence ratio is below
+`--haplotype-pruning-lod` (3, the emission threshold, so that pruning drops no haplotype that an emitted allele needs).
+Most candidates are decided by closed-form bounds on their ratios, without refitting the fractions without them.
+
 ### Workflow
 
 Permutect's workflow, `scripts/permutect.wdl`, runs propose_variants, on the `PATH` of its docker image, on scatters of
@@ -99,6 +113,9 @@ porting GATK's mitochondria mode:
 - Reads are scored against, and realigned to, windows of the haplotypes: each read's span widened by 50 bases and out
   to multiples of 200, with each distinct window of bases scored once.  This gives the whole haplotypes' likelihoods
   at a small fraction of the cost.
+- The tumor log odds are the alleles', as Mutect2's are, unless `--haplotype-pruning-lod` is given: genotyping
+  haplotypes (above), pruning hundreds of whole-genome haplotypes, took up to 200 times as long on NovaSeq chrM data
+  and lowered F1 on the evaluation datasets it finished.
 - In Permutect datasets, a pair of reads more than half the genome apart is a fragment through the origin, whose
   length and distances from a call are measured around the circle from the reads' positions: aligners give such a
   pair about 16 kb, the length of its linear span or, as BWA does, the distance between its reads' 5' ends.
@@ -129,10 +146,11 @@ modes, and Permutect's ULTIMA dataset mode.
 
 ## Differences from GATK
 
-The port has GATK Mutect2's model but not its arbitrary choices, so its output differs from GATK's in details.  Random
-choices, such as which reads are downsampled, which reads go into Permutect datasets and which germline regions are
-kept, come from generators with fixed seeds; ties, as between equally supported haplotypes or alleles,
-go whichever way is simplest; reads of several files merge by their starts; and numbers are written as Rust writes them.
+The port has GATK Mutect2's model, apart from its tumor log odds (above), but not its arbitrary choices, so its output
+differs from GATK's in details.  Random choices, such as which reads are downsampled, which reads go into Permutect
+datasets and which germline regions are kept, come from generators with fixed seeds; ties, as between equally
+supported haplotypes or alleles, go whichever way is simplest; reads of several files merge by their starts; and
+numbers are written as Rust writes them.
 The output is deterministic and doesn't depend on the number of threads.  DRAGstr counts the copies of a repeat at the
 start of a read in full, where DRAGEN and GATK count one fewer.  Permutect datasets number read groups in the order of
 the inputs, where GATK uses the order of htsjdk's merged header.  In force-calling, an allele is forced only if a given
