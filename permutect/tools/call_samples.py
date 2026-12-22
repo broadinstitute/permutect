@@ -8,8 +8,9 @@ filter_variants; bcftools to normalize and index the calls; and concordance if t
 scripts/permutect_cohort.wdl runs it on each of its machines, on a chunk of the sample list, with the reference and the
 resources localized once for all of the chunk's samples, which saves the start-up of a machine per task per sample.
 
-- The reads are streamed by htslib (--reads_mode stream) or downloaded whole first (download), the next sample's download
-  overlapping this sample's calling.
+- The reads are streamed by htslib (--reads_mode stream), downloaded whole first (download), or downloaded only where the
+  intervals need them (slices: a CRAM's containers within SLICE_PADDING bases of the intervals, as
+  permutect.utils.cram_slices describes), the next sample's download overlapping this sample's calling.
 - Several samples may run at once (--samples_at_once), each with its share of the CPUs.
 - With --checkpoint_dir, each finished sample's outputs and then a .done marker go there at once, and a sample that has
   a marker is skipped, so that a rerun after a preemption resumes where the last run stopped.
@@ -21,6 +22,7 @@ resources localized once for all of the chunk's samples, which saves the start-u
 import argparse
 import csv
 import dataclasses
+import http.client
 import json
 import os
 import queue
@@ -37,6 +39,9 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from dataclasses import field
+from functools import partial
+
+from permutect.utils import cram_slices
 
 # the sample list: a tab-separated table with a header line naming its columns, in any order
 SAMPLE_ID_COLUMN = "sample_id"
@@ -47,7 +52,13 @@ REQUIRED_COLUMNS = (SAMPLE_ID_COLUMN, READS_COLUMN)
 # A sample's ID names its directory of outputs under --checkpoint_dir
 SAMPLE_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
-STREAM, DOWNLOAD = "stream", "download"
+STREAM, DOWNLOAD, SLICES = "stream", "download", "slices"
+# slices mode keeps a CRAM's containers within this many bases of the intervals, more than propose_variants'
+# --assembly-region-padding (100 by default): it reads the reads overlapping the intervals padded by that much
+SLICE_PADDING = 1000
+SLICE_REQUESTS_AT_ONCE = 8
+# the size of the pieces in which a byte range is read and written
+CHUNK_BYTES = 8 << 20
 
 # The files that each finished sample keeps, in its directory under --checkpoint_dir or, prefixed by its ordinal, eg
 # 000012.permutect-filtered.vcf.gz, in --output_dir.  Cromwell's glob outputs gather files into one directory, where files
@@ -291,6 +302,52 @@ class Files:
                 data.seek(0)
         raise AssertionError("unreachable")
 
+    def size(self, location: str) -> int:
+        if is_gcs(location):
+            status, body = self._request(self._json_api(location, {"fields": "size"}))
+            if status == 404:
+                raise StepFailed("download", "the reads aren't there")
+            return int(json.loads(body)["size"])
+        return os.path.getsize(location)
+
+    def read(self, location: str) -> bytes:
+        """the bytes of a small file, such as an index"""
+        if is_gcs(location):
+            status, body = self._request(self._json_api(location, {"alt": "media"}))
+            if status == 404:
+                raise StepFailed("download", "the reads' index isn't there")
+            return body
+        with open(location, "rb") as file:
+            return file.read()
+
+    def fetch_range(self, location: str, start: int, end: int, write):
+        """fetch the bytes [start, end) of a file, passing each piece to write(its offset from start, its bytes)"""
+        if not is_gcs(location):
+            with open(location, "rb") as file:
+                file.seek(start)
+                for offset in range(0, end - start, CHUNK_BYTES):
+                    write(offset, file.read(min(CHUNK_BYTES, end - start - offset)))
+            return
+        url = self._json_api(location, {"alt": "media"})
+        for attempt in range(5):
+            headers = {"Authorization": "Bearer " + self.metadata.access_token(), "Range": f"bytes={start}-{end - 1}"}
+            received = 0
+            try:
+                with self.opener(urllib.request.Request(url, headers=headers), timeout=300) as response:
+                    while data := response.read(CHUNK_BYTES):
+                        write(received, data)
+                        received += len(data)
+                if received == end - start:
+                    return
+            except urllib.error.HTTPError as error:
+                if error.code < 500 and error.code != 429 or attempt == 4:
+                    raise
+            except (urllib.error.URLError, http.client.HTTPException, OSError):
+                if attempt == 4:
+                    raise
+            time.sleep(2**attempt)
+        raise StepFailed("download", "a byte range of the reads came short")
+
     def exists(self, location: str) -> bool:
         if is_gcs(location):
             status, _ = self._request(self._json_api(location, {"fields": "name"}))
@@ -531,7 +588,7 @@ class Caller:
             raise StepFailed(step, f"{command[0]} exited with {result.returncode}")
 
     def fetch_reads(self, sample: Sample, directory: str) -> tuple[str, str]:
-        """download a sample's reads and their index into its directory"""
+        """download a sample's reads and their index into its directory: whole, or in slices mode the slices"""
         candidates = index_candidates(sample.reads)
         reads = os.path.join(directory, "reads" + (".cram" if sample.reads.endswith(".cram") else ".bam"))
         given_index = sample.reads_index
@@ -542,6 +599,25 @@ class Caller:
             given_index = found[0]
         # beside the local reads, under the name of its kind: .crai, .bai or .csi
         index = reads + os.path.splitext(given_index)[1]
+        if self.args.reads_mode == SLICES:
+            if not (sample.reads.endswith(".cram") and index.endswith(".crai")):
+                raise StepFailed("download", "slices mode needs a CRAM and its .crai")
+            try:
+                stats = cram_slices.slice_cram(
+                    self.files.size(sample.reads),
+                    self.files.read(given_index),
+                    partial(self.files.fetch_range, sample.reads),
+                    self.args.intervals,
+                    reads,
+                    padding=SLICE_PADDING,
+                    merge_gap=round(self.args.slice_merge_gap_mb * 1e6),
+                    requests_at_once=SLICE_REQUESTS_AT_ONCE,
+                )
+            except (ValueError, OSError, http.client.HTTPException) as error:
+                # the error, in the sample's log; its message may name the reads, so not in the step's detail
+                raise StepFailed("download", f"slicing the reads failed: {type(error).__name__}") from error
+            log(f"{sample.label}: sliced {stats.fraction:.0%} of the reads' bytes in {stats.requests} requests")
+            return reads, index
         self.files.fetch(sample.reads, reads)
         self.files.fetch(given_index, index)
         return reads, index
@@ -650,9 +726,9 @@ class Caller:
 
     def process(self, sample: Sample, fetched: tuple | None, fetch_error: Exception | None):
         """
-        Call a sample, trying again after a failure, and record its status.  In download mode, fetched is its reads,
-        their index and the seconds the download took, or None after fetch_error, a failed download that counts as the
-        first attempt.
+        Call a sample, trying again after a failure, and record its status.  In download and slices modes, fetched is
+        its reads, their index and the seconds the download took, or None after fetch_error, a failed download that
+        counts as the first attempt.
         """
         status = Status(sample, FAILED)
         directory = os.path.join(self.args.work_dir, f"{sample.ordinal:06d}")
@@ -665,7 +741,7 @@ class Caller:
         while status.attempts < self.args.attempts:
             status.attempts += 1
             try:
-                if self.args.reads_mode == DOWNLOAD:
+                if self.args.reads_mode != STREAM:
                     if fetched is None:
                         start = time.monotonic()
                         reads, index = self.fetch_reads(sample, directory)
@@ -773,7 +849,7 @@ class Caller:
         def download_all():
             try:
                 for sample in to_call:
-                    if args.reads_mode != DOWNLOAD:
+                    if args.reads_mode == STREAM:
                         ready.put((sample, None, None))
                         continue
                     slots.acquire()
@@ -801,7 +877,7 @@ class Caller:
                         self.statuses[item[0].ordinal] = Status(item[0], FAILED, failed_step="unexpected error")
                         self.write_status_table()
                 finally:
-                    if args.reads_mode == DOWNLOAD:
+                    if args.reads_mode != STREAM:
                         slots.release()
 
         self.start_memory_monitor()
@@ -834,7 +910,14 @@ def parse_arguments(argv=None):
     )
     samples.add_argument("--first_sample", type=int, default=0, help="the first sample to call, counted from 0")
     samples.add_argument("--num_samples", type=int, help="how many samples to call from the first, by default all")
-    samples.add_argument("--reads_mode", choices=(STREAM, DOWNLOAD), default=STREAM)
+    samples.add_argument("--reads_mode", choices=(STREAM, DOWNLOAD, SLICES), default=STREAM)
+    samples.add_argument(
+        "--slice_merge_gap_mb",
+        type=float,
+        default=1.0,
+        help="slices mode: runs of needed containers at most this many MB apart come in one request, which costs bytes "
+        "but saves requests, each of which has a price",
+    )
     samples.add_argument(
         "--gcs_project_for_requester_pays", help="the Google Cloud project to bill for reading requester-pays buckets"
     )
@@ -894,6 +977,8 @@ def parse_arguments(argv=None):
     args = parser.parse_args(argv)
     if args.samples_at_once < 1 or args.attempts < 1:
         parser.error("--samples_at_once and --attempts must be positive")
+    if args.reads_mode == SLICES and not args.intervals:
+        parser.error("--reads_mode slices needs --intervals")
     return args
 
 

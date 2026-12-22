@@ -34,7 +34,9 @@ workflow PermutectCohort {
         # Two samples at once on 2 CPUs use the second hyperthread of the physical core: 1.35x the throughput.
         Int samples_at_once = 2
         # "download": each sample's reads are downloaded whole to the VM's disk, the next sample's while this one is
-        # called, and propose_variants reads them from the disk.  "stream": htslib streams them from the bucket.
+        # called, and propose_variants reads them from the disk.  "slices": the same, but only the containers of a CRAM
+        # that the intervals need (permutect/utils/cram_slices.py), on a smaller disk.  "stream": htslib streams them
+        # from the bucket.
         String reads_mode = "download"
         # a gs:// directory, not in a requester-pays bucket, for each finished sample's outputs, eg a folder of the
         # workspace bucket.  Strongly recommended with preemptible VMs.
@@ -90,6 +92,9 @@ workflow PermutectCohort {
         # In download mode, the size in GB of the largest sample's reads, for the disk, which holds the reads of the
         # samples being called and of the next, downloading: samples_at_once + 1 samples' reads.
         Int reads_gb = 40
+        # In slices mode, the largest fraction of a sample's reads that the intervals need, for the disk.  In December
+        # 2026 the All of Us exome + drivers territory (73 Mb) needed 0.49 of 50x genomes' CRAMs.
+        Float slice_fraction = 0.6
         Int? disk_space
         Int preemptible = 3
         Int? max_retries
@@ -140,6 +145,7 @@ workflow PermutectCohort {
             sample_list = sample_list,
             max_samples = max_samples,
             reads_mode = reads_mode,
+            num_intervals = length(given_intervals),
             permutect_docker = permutect_docker,
             max_retries = max_retries
     }
@@ -187,6 +193,7 @@ workflow PermutectCohort {
                 mem_per_sample = mem_per_sample,
                 mem = mem,
                 reads_gb = reads_gb,
+                slice_fraction = slice_fraction,
                 disk_space = disk_space,
                 preemptible = preemptible,
                 max_retries = max_retries
@@ -222,6 +229,7 @@ task CountSamples {
         File sample_list
         Int max_samples
         String reads_mode
+        Int num_intervals
 
         String permutect_docker
         Int preemptible = 3
@@ -241,8 +249,12 @@ task CountSamples {
             echo "the sample list has $num_samples samples, more than max_samples, ~{max_samples}" >&2
             exit 1
         fi
-        if [[ "~{reads_mode}" != stream && "~{reads_mode}" != download ]]; then
-            echo "reads_mode must be stream or download" >&2
+        if [[ "~{reads_mode}" != stream && "~{reads_mode}" != download && "~{reads_mode}" != slices ]]; then
+            echo "reads_mode must be stream, download or slices" >&2
+            exit 1
+        fi
+        if [[ "~{reads_mode}" == slices && ~{num_intervals} -eq 0 ]]; then
+            echo "reads_mode slices needs intervals" >&2
             exit 1
         fi
     >>>
@@ -307,6 +319,7 @@ task CallSamples {
         Float mem_per_sample
         Int? mem
         Int reads_gb
+        Float slice_fraction
         Int? disk_space
         Int preemptible
         Int? max_retries
@@ -314,13 +327,14 @@ task CallSamples {
 
     # memory in MB, as Cromwell counts it (mem and mem_per_sample are in GB)
     Int machine_mem = if defined(mem) then select_first([mem, 0]) * 1000 else ceil((1 + mem_per_sample * samples_at_once) * 1000)
-    # the localized inputs, then the reads of samples_at_once + 1 samples in download mode, then each sample's work:
-    # its truth VCF, propose_variants' outputs and filter_variants' (tens of MB for targeted calling)
+    # the localized inputs, then the reads of samples_at_once + 1 samples in download or slices mode, then each
+    # sample's work: its truth VCF, propose_variants' outputs and filter_variants' (tens of MB for targeted calling)
     Float inputs_gb = size(reference, "GB") + size(intervals, "GB") + size(masks, "GB") + size(germline_resource, "GB")
         + size(common_variants_vcf, "GB") + size(blacklist_vcf, "GB") + size(force_call_vcf, "GB")
         + size(dragstr_model, "GB") + size(artifact_model, "GB") + size(slippage_model, "GB")
         + size(replication_timing, "GB")
-    Int reads_disk = if reads_mode == "download" then (samples_at_once + 1) * reads_gb else 0
+    Int reads_disk = if reads_mode == "download" then (samples_at_once + 1) * reads_gb
+        else if reads_mode == "slices" then (samples_at_once + 1) * ceil(reads_gb * slice_fraction) else 0
     Int default_disk_space = ceil(inputs_gb) + reads_disk + 5 * samples_at_once + 10
 
     command <<<
