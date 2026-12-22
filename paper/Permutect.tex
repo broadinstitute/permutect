@@ -215,6 +215,16 @@ Before scoring any of them, we set aside 35 datasets that played no part in deve
   \label{fig:mito-heldout}
 \end{figure*}
 
+\subsection*{MitoHPC's simulated benchmark}
+MitoHPC's authors ship a simulated benchmark with it: 30 samples of 2$\times$151 bp reads at about 100x chrM depth, with heteroplasmies at 16\% (Figure~\ref{fig:mito-simulated}).  Every simulated base has quality 20, below the minimum of 24 that mity requires, so mity calls nothing.
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/mito-simulated.pdf}
+  \caption{\textbf{\reporttitle{mito-simulated}.} \reportcaption{mito-simulated} \reportmissing{mito-simulated}}
+  \label{fig:mito-simulated}
+\end{figure*}
+
 \section*{Methods}
 \subsection*{Labeling training data} 
 One creates a Permutect training dataset by running \texttt{propose\_variants}\footnote{\texttt{propose\_variants} is our port of Mutect2 from the GATK, written in Java, to a Rust tool in the Permutect repository.  In addition to greater speed, the Rust version has several algorithmic improvements.} in training dataset mode.  If a germline truth VCF is available, any variant contained in that VCF is considered to be a non-artifact example\footnote{Recall that the Permutect neural network is responsible for classifying artifacts vs non-artifacts, not somatic vs germline variants.} while any call missing from that VCF is considered an artifact if it is supported by fewer than 30\% of reads, and is otherwise unlabeled.  Otherwise, any variant that is common in the population (population allele frequency above 10\%) and is supported by a sufficient fraction of reads (above 35\% in the tumor and, if there is one, the normal) is considered a non-artifact\footnote{Because germline variants are plentiful these thresholds can be fairly strict without sacrificing too much training data.} and anything called (without running any subsequent artifact filtering such as FilterMutectCalls) that is supported by fewer than 20\% of reads and is absent from the germline resource is considered an artifact, as is any call at a site in the panel of normals.  One of each region's germline non-artifacts, chosen at random, is reverted as described in the Introduction and the region is called again; the reverted variant is the non-artifact datum, and the region's other germline variants are not used.  Any remaining call supported by fewer than 30\% of reads is unlabeled data, used in semi-supervised learning, and everything else is discarded.
