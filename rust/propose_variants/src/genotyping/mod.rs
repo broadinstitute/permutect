@@ -1,6 +1,7 @@
 //! Somatic genotyping: from the likelihoods of a region's reads given its haplotypes, the variant sites, the tumor and
 //! normal log odds of their alt alleles, and the calls to emit.
 
+pub mod haplotype_evidence;
 pub mod phasing;
 pub mod population_af;
 pub mod sites;
@@ -20,8 +21,13 @@ use crate::read::Read;
 use crate::read::fragment::Fragment;
 use crate::utils::math::{log_sum_exp, log_to_log10, log10_to_log, qual_to_log_error_prob};
 use crate::variant::{Genotype, SiteAllele, Value, VariantCall};
+use haplotype_evidence::{HaplotypeEvidence, Pruned};
 use sites::{Site, events_starting_at, haplotypes_of_alleles};
 use somatic_likelihoods::{LikelihoodMatrix, log_evidence};
+
+/// The default log10 threshold of haplotype pruning, outside mitochondria mode: that of emission, so that pruning drops
+/// no haplotype that an emitted allele needs
+pub const DEFAULT_HAPLOTYPE_PRUNING_LOD: f64 = 3.0;
 
 /// The default population allele frequency of alleles missing from the germline resource, in tumor-only mode
 const DEFAULT_AF_FOR_TUMOR_ONLY_CALLING: f64 = 5e-8;
@@ -60,6 +66,37 @@ pub struct GenotypingArgs {
     /// Fragments within this distance of a variant are evidence for it
     #[arg(long, default_value_t = 2)]
     pub informative_read_overlap_margin: i64,
+
+    /// Genotype haplotypes rather than alleles for the tumor log odds, pruning them at this log10 threshold: an alt
+    /// allele's tumor log odds are the log evidence of the tumor's fragments relevant to its site given the haplotypes
+    /// left after pruning all of them, minus that given those left after pruning the haplotypes without the allele, with
+    /// each of the site's alleles' prior pseudocount split evenly among its haplotypes.  Pruning drops, in one pass in
+    /// order of increasing support in the tumor, each haplotype but the reference, and those with alleles to force-call,
+    /// whose leave-one-out log10 evidence ratio in the tumor is below this.  By default 3; in --mitochondria-mode off
+    /// unless given, for the alleles' log odds: on chrM it took up to 200 times as long and lowered F1.
+    #[arg(long)]
+    pub haplotype_pruning_lod: Option<f64>,
+}
+
+/// The allele of a site that each of a region's haplotypes supports, from the haplotypes supporting each allele
+fn allele_of_haplotypes(supporters: &[Vec<usize>], haplotype_count: usize) -> Vec<usize> {
+    let mut allele_of = vec![0; haplotype_count];
+    for (allele, haplotypes) in supporters.iter().enumerate() {
+        for &h in haplotypes {
+            allele_of[h] = allele;
+        }
+    }
+    allele_of
+}
+
+/// The prior pseudocounts of some haplotypes, in order: their alleles', each split evenly among those of the haplotypes
+/// with the allele
+fn split_pseudocounts(haplotypes: &[usize], allele_of: &[usize], allele_pseudocounts: &[f64]) -> Vec<f64> {
+    let mut counts = vec![0usize; allele_pseudocounts.len()];
+    for &h in haplotypes {
+        counts[allele_of[h]] += 1;
+    }
+    haplotypes.iter().map(|&h| allele_pseudocounts[allele_of[h]] / counts[allele_of[h]] as f64).collect()
 }
 
 /// The variants of the germline resource, the panel of normals and the Permutect truth VCFs that overlap a region, and
@@ -211,6 +248,24 @@ impl SomaticGenotyper {
         } else {
             read_likelihoods.group_evidence(|read| read.name.as_str(), Fragment::from_reads)
         };
+
+        // with haplotype genotyping (MD-59), which haplotypes pruning protects, its threshold, and the haplotypes' prior
+        // pseudocounts
+        let haplotype_pruning = self.args.haplotype_pruning_lod.map(|lod| {
+            let protected: Vec<bool> = read_likelihoods
+                .alleles()
+                .iter()
+                .map(|haplotype| haplotype.is_reference || has_allele_to_force_call(haplotype, resources))
+                .collect();
+            // those of alleles: one for the reference and the alt pseudocount for the others
+            let pseudocounts: Vec<f64> = read_likelihoods
+                .alleles()
+                .iter()
+                .map(|haplotype| if haplotype.is_reference { 1.0 } else { self.alt_pseudocount })
+                .collect();
+            (protected, log10_to_log(lod), pseudocounts)
+        });
+
         let haplotypes = read_likelihoods.alleles();
         let event_starts: BTreeSet<i64> = haplotypes
             .iter()
@@ -235,7 +290,41 @@ impl SomaticGenotyper {
             let all_alleles: Vec<usize> = (0..alleles.len()).collect();
             let tumor_matrix = combined_matrix(&site_fragment_likelihoods, &self.tumor_samples, &all_alleles);
             let normal_matrix = combined_matrix(&site_fragment_likelihoods, &self.normal_samples, &all_alleles);
-            let tumor_log_odds = self.somatic_log_odds(&tumor_matrix);
+            let tumor_log_odds = if let Some((protected, log_threshold, pseudocounts)) = &haplotype_pruning {
+                // the log evidence of the tumor's fragments relevant to the site (only those, as for alleles, lest
+                // other events on the allele's haplotypes lend it their evidence) given the haplotypes left of every
+                // haplotype minus that given those left of the haplotypes without the allele, with each allele's prior
+                // pseudocount split evenly among its haplotypes left: so a site whose alleles' haplotypes no fragment
+                // tells apart has the alleles' log odds
+                let all = all_indices(haplotypes.len());
+                let matrix = retained_matrix(&haplotype_fragment_likelihoods, &self.tumor_samples, &all, |fragment| {
+                    fragment.interval.overlaps(&relevant)
+                });
+                let evidence = HaplotypeEvidence::new(matrix, pseudocounts.clone());
+                let allele_of = allele_of_haplotypes(&supporters, haplotypes.len());
+                let prior = self.prior_pseudocounts(alleles.len());
+                let log_evidence = |pruned: &Pruned| {
+                    evidence.pruned_log_evidence(pruned, &split_pseudocounts(&pruned.haplotypes, &allele_of, &prior))
+                };
+                let pruned_all = evidence.prune(&all, protected, *log_threshold, None);
+                let with_all = log_evidence(&pruned_all);
+                (0..alleles.len())
+                    .map(|a| {
+                        let without: Vec<usize> =
+                            (0..haplotypes.len()).filter(|h| !supporters[a].contains(h)).collect();
+                        if a == 0 || without.is_empty() {
+                            0.0
+                        } else {
+                            // started from the first fit to every haplotype, which is near
+                            let start = pruned_all.first_fit_of(&without);
+                            with_all
+                                - log_evidence(&evidence.prune(&without, protected, *log_threshold, start.as_deref()))
+                        }
+                    })
+                    .collect()
+            } else {
+                self.somatic_log_odds(&tumor_matrix)
+            };
             let normal_log_odds = diploid_alt_log_odds(&normal_matrix);
             let normal_artifact_log_odds = self.somatic_log_odds(&normal_matrix);
 
@@ -411,6 +500,39 @@ fn annotate_event_counts(
             call.info.insert("ECNTH", Value::Integers(counts));
         }
     }
+}
+
+fn all_indices(count: usize) -> Vec<usize> {
+    (0..count).collect()
+}
+
+/// Whether a haplotype has an event consistent with an allele to force-call
+fn has_allele_to_force_call(haplotype: &Haplotype, resources: &RegionResources) -> bool {
+    haplotype.events().events().any(|event| {
+        resources
+            .given_alleles
+            .iter()
+            .any(|given| is_consistent(given, event.start, &event.ref_allele, &event.alt_allele))
+    })
+}
+
+/// The likelihoods matrix, given some alleles, of the evidence of some samples that `keep` accepts
+fn retained_matrix<E, A: Allele>(
+    likelihoods: &AlleleLikelihoods<E, A>,
+    samples: &[usize],
+    alleles: &[usize],
+    keep: impl Fn(&E) -> bool,
+) -> LikelihoodMatrix {
+    let mut values = Vec::new();
+    for &sample in samples {
+        let rows: Vec<&[f64]> = alleles.iter().map(|&allele| likelihoods.allele_values(sample, allele)).collect();
+        for (read, evidence) in likelihoods.evidence(sample).iter().enumerate() {
+            if keep(evidence) {
+                values.extend(rows.iter().map(|row| row[read]));
+            }
+        }
+    }
+    LikelihoodMatrix::new(alleles.len(), values)
 }
 
 /// The likelihoods of the evidence of some samples, combined, given some of the alleles

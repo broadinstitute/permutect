@@ -11,7 +11,7 @@ use log::info;
 use crate::permutect::PermutectArgs;
 
 use crate::assembly::AssemblyArgs;
-use crate::genotyping::GenotypingArgs;
+use crate::genotyping::{DEFAULT_HAPLOTYPE_PRUNING_LOD, GenotypingArgs};
 use crate::io::reads::MIN_MAPPING_QUALITY;
 use crate::likelihoods::{HaplotypeWindows, LikelihoodArgs};
 use crate::mitochondria::{self, MitochondriaArgs};
@@ -237,6 +237,9 @@ impl ProposeVariantsArgs {
         ensure!(self.regions.assembly_region_padding >= 0, "--assembly-region-padding must not be negative");
         if self.mitochondria.mitochondria_mode {
             self.apply_mitochondria_mode()?;
+        } else {
+            // the tumor log odds of haplotypes, which mitochondria mode leaves to alleles unless given
+            self.genotyping.haplotype_pruning_lod.get_or_insert(DEFAULT_HAPLOTYPE_PRUNING_LOD);
         }
         ensure!(
             self.mitochondria.mitochondria_mode || self.mitochondria.mitochondria_base_counts.is_none(),
@@ -382,6 +385,9 @@ mod tests {
         assert!(args.likelihoods.haplotype_windows.is_none());
         assert!(!args.assembly.haplotype_cigars_from_events);
         assert!(args.assembly.substitution_pruning_log_odds.is_none());
+        assert_eq!(args.genotyping.haplotype_pruning_lod, Some(DEFAULT_HAPLOTYPE_PRUNING_LOD));
+        let args = parse(&["--haplotype-pruning-lod", "2"]).unwrap();
+        assert_eq!(args.genotyping.haplotype_pruning_lod, Some(2.0));
 
         let args = parse(&["-L", "chrM", "--mitochondria-mode"]).unwrap();
         assert_eq!(args.min_mapping_quality(), 0);
@@ -392,6 +398,7 @@ mod tests {
         assert!(args.likelihoods.haplotype_windows.is_some());
         assert_eq!(args.assembly.min_event_quality(), mitochondria::MIN_EVENT_BASE_QUALITY);
         assert_eq!(args.assembly.substitution_pruning_log_odds, Some(mitochondria::SUBSTITUTION_PRUNING_LOG_ODDS));
+        assert!(args.genotyping.haplotype_pruning_lod.is_none());
 
         // what is given stands, even a default
         let given = ["-L", "chrM", "--mitochondria-mode", "--minimum-mapping-quality", "20"];
@@ -402,6 +409,8 @@ mod tests {
             (args.min_mapping_quality(), args.assembly.max_haplotypes(), args.assembly.min_event_quality()),
             (20, 128, 12)
         );
+        let args = parse(&["-L", "chrM", "--mitochondria-mode", "--haplotype-pruning-lod", "3"]).unwrap();
+        assert_eq!(args.genotyping.haplotype_pruning_lod, Some(3.0));
 
         // the mitochondrial contig must be named
         assert!(parse(&["--mitochondria-mode"]).is_err());
