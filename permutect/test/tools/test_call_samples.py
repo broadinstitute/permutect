@@ -28,7 +28,7 @@ from permutect.utils import cram_slices
 # The fake tools: each records its call in $FAKE_CALLS as JSON, writes its outputs, whose contents depend on the tool and
 # the output's argument, and exits with 1 if $FAKE_FAIL names the tool, optionally with the sample's directory as in
 # filter_variants:000002, or only on its first call in a directory if $FAKE_FAIL_ONCE does.  propose_variants sleeps
-# $FAKE_SLEEP seconds.
+# $FAKE_SLEEP seconds and writes $FAKE_CALLABLE callable sites in its stats.
 FAKE_TOOL = """#!{python}
 import hashlib, json, os, sys, time
 
@@ -76,7 +76,8 @@ for flag in outputs:
         write(value(flag), tool + " " + flag + "\\n")
 if tool == "propose_variants":
     time.sleep(float(os.environ.get("FAKE_SLEEP", "0")))
-    write(value("-O") + ".stats", "statistic\\tvalue\\ncallable\\t3000000001\\nseq_error_bases\\t0.25\\n")
+    callable_sites = os.environ.get("FAKE_CALLABLE", "3000000001")
+    write(value("-O") + ".stats", "statistic\\tvalue\\ncallable\\t" + callable_sites + "\\nseq_error_bases\\t0.25\\n")
     write("contigs.table", "contigs\\n")
     write("read-groups.table", "read groups\\n")
     if value("--tumor-pileup-summaries") is not None:
@@ -127,7 +128,7 @@ def fake_tools(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_CALLS", str(calls_file))
     monkeypatch.setenv("FAKE_STATE", str(state_dir))
     monkeypatch.setenv("FAKE_ENVIRONMENT", ",".join(RECORDED_ENVIRONMENT))
-    for variable in ("FAKE_FAIL", "FAKE_FAIL_ONCE", "FAKE_SLEEP", *RECORDED_ENVIRONMENT):
+    for variable in ("FAKE_FAIL", "FAKE_FAIL_ONCE", "FAKE_SLEEP", "FAKE_CALLABLE", *RECORDED_ENVIRONMENT):
         monkeypatch.delenv(variable, raising=False)
 
     def calls() -> list[dict]:
@@ -508,6 +509,18 @@ def test_a_failing_sample_is_tried_again_and_then_recorded(tmp_path, monkeypatch
     assert sample_1_tools.count("propose_variants") == 2
     log = capsys.readouterr().err
     assert "sample 2: attempt 2 failed in filter_variants" in log and "SECRET" not in log
+
+
+def test_a_sample_without_callable_sites_fails_without_another_attempt(tmp_path, monkeypatch, fake_tools):
+    # propose_variants used none of the reads: the sample fails before its filtering, and isn't tried again
+    sample_list, _ = make_samples(tmp_path, ("SECRET-A",))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FAKE_CALLABLE", "0")
+    statuses = run_call_samples(*minimal_arguments(tmp_path, sample_list))
+    assert [(s.status, s.attempts, s.failed_step) for s in statuses] == [("failed", 1, "propose_variants")]
+    tools = [call["tool"] for call in fake_tools()]
+    assert tools.count("propose_variants") == 1 and "filter_variants" not in tools
+    assert "no callable sites" in (tmp_path / "outputs" / "000001.failed-sample.log").read_text()
 
 
 @pytest.mark.parametrize("all_fail", [True, False])

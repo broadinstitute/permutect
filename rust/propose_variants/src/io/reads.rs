@@ -154,7 +154,8 @@ impl ReadsInputs {
     /// Decode the CRAM inputs' records with none of their tags but RG, which saves the time of decoding the others
     /// (about an eighth of propose_variants' time on DRAGMAP CRAMs, whose reads also have AS, MC, MD, MQ, ms, NM, XQ and
     /// XS tags), but leaves the reads without the BI, BD, OA and XM tags that conversion and filtering read.  BAM inputs
-    /// are decoded whole, as before.
+    /// are decoded whole, as before.  A read without a read group is then an error, not a read to skip: htslib takes
+    /// RG from CRAM's RG data series, which is empty when the writer kept RG:Z among the other tags, as DRAGEN does.
     pub fn decode_only_read_group_tag(&mut self) -> Result<()> {
         for file in &mut self.files {
             file.read_group_tag_only = true;
@@ -497,6 +498,15 @@ impl FileCursor<'_> {
         }
         let tags = RecordTags::of(record);
         let Some(read_group) = tags.read_group.and_then(|id| self.file.read_groups.get(id.as_bytes())) else {
+            // decoding only CRAM's RG data series finds no read group in a CRAM that keeps RG:Z among the reads' other
+            // tags, as DRAGEN writes them, and would skip every read
+            ensure!(
+                !self.file.read_group_tag_only || tags.read_group.is_some(),
+                "{}: a read has no read group with --cram-read-group-tag-only, which decodes only CRAM's RG data \
+                 series: this CRAM keeps its reads' RG tags among their other tags (as DRAGEN writes them), which the \
+                 option skips, so run without it",
+                self.file.path.display()
+            );
             return Ok(None); // reads must have a read group
         };
         let cigar = Cigar::from_bam(record.raw_cigar())?;
@@ -1185,6 +1195,72 @@ mod tests {
         let without_indel_quals =
             |reads: &[Read]| reads.iter().map(|read| Read { indel_quals: None, ..read.clone() }).collect::<Vec<Read>>();
         assert_eq!(without_indel_quals(&whole), read_group_only);
+    }
+
+    /// [`write_cram`]'s reads as a CRAM that keeps each read's RG:Z among its other tags, as DRAGEN writes them, not
+    /// in CRAM's RG data series, as htslib does but for a read group missing from the header: the data containers of
+    /// a CRAM written under a header without the @RG line, after the header of one written with it.  And the reference.
+    fn write_cram_with_read_group_tags(dir: &Path, reads: &[(&str, i64, u32)]) -> (PathBuf, PathBuf) {
+        use rust_htslib::bam::Read as _;
+        use rust_htslib::bam::header::HeaderRecord;
+        use std::io::{Read as _, Write as _};
+        let headed_dir = dir.join("headed");
+        std::fs::create_dir(&headed_dir).unwrap();
+        let (headed, reference) = write_cram(&headed_dir, reads);
+        let tagged = dir.join("tagged.cram");
+        {
+            let mut reader = bam::Reader::from_path(&headed).unwrap();
+            reader.set_reference(&reference).unwrap();
+            let mut header = bam::Header::new();
+            header.push_record(HeaderRecord::new(b"SQ").push_tag(b"SN", "1").push_tag(b"LN", 3_000_000));
+            let mut writer = bam::Writer::from_path(&tagged, &header, bam::Format::Cram).unwrap();
+            writer.set_reference(&reference).unwrap();
+            for record in reader.records() {
+                writer.write(&record.unwrap()).unwrap();
+            }
+        }
+        bam::index::build(&tagged, None, bam::index::Type::Bai, 1).unwrap();
+        // each index line: contig, start, span, the container's offset, the slice's offset within it, the slice's size
+        let index_lines = |cram: &Path| -> Vec<Vec<String>> {
+            let mut text = String::new();
+            let crai = std::fs::File::open(cram.with_extension("cram.crai")).unwrap();
+            flate2::read::GzDecoder::new(crai).read_to_string(&mut text).unwrap();
+            text.lines().map(|line| line.split('\t').map(str::to_string).collect()).collect()
+        };
+        let (headed_lines, tagged_lines) = (index_lines(&headed), index_lines(&tagged));
+        let headed_start: usize = headed_lines[0][3].parse().unwrap();
+        let tagged_start: usize = tagged_lines[0][3].parse().unwrap();
+        let mut bytes = std::fs::read(&headed).unwrap()[..headed_start].to_vec();
+        bytes.extend_from_slice(&std::fs::read(&tagged).unwrap()[tagged_start..]);
+        let path = dir.join("reads.cram");
+        std::fs::write(&path, bytes).unwrap();
+        // the index, each container's offset moved by the difference in the headers' lengths
+        let crai = std::fs::File::create(dir.join("reads.cram.crai")).unwrap();
+        let mut index = flate2::write::GzEncoder::new(crai, flate2::Compression::default());
+        for mut fields in tagged_lines {
+            fields[3] = (fields[3].parse::<usize>().unwrap() - tagged_start + headed_start).to_string();
+            writeln!(index, "{}", fields.join("\t")).unwrap();
+        }
+        index.finish().unwrap();
+        (path, reference)
+    }
+
+    #[test]
+    fn a_cram_that_keeps_read_groups_among_its_tags_is_an_error_decoded_with_only_its_read_group_tag() {
+        // decoded whole, its reads have their read group; decoded with only CRAM's RG data series, they have none, and
+        // the query fails rather than skip every read
+        let dir = tempfile::tempdir().unwrap();
+        let reads = [("first", 1_000, 50), ("second", 1_010, 50)];
+        let (path, reference) = write_cram_with_read_group_tags(dir.path(), &reads);
+        let mut inputs = ReadsInputs::open(std::slice::from_ref(&path), &[], &reference).unwrap();
+        assert_eq!(names_of(&mut inputs, Interval::new(0, 1, 3_000_000)), ["first", "second"]);
+        let mut inputs = ReadsInputs::open(&[path], &[], &reference).unwrap();
+        inputs.decode_only_read_group_tag().unwrap();
+        let error = match inputs.query(&[Interval::new(0, 1, 3_000_000)]) {
+            Err(error) => error,
+            Ok(reads) => reads.filter_map(Result::err).next().expect("an error, not reads skipped without one"),
+        };
+        assert!(format!("{error:#}").contains("--cram-read-group-tag-only"), "{error:#}");
     }
 
     #[test]
