@@ -213,6 +213,7 @@ workflow Sage {
         input:
             input_vcf = Pave.output_vcf,
             input_vcf_idx = Pave.output_vcf_idx,
+            ref_dict = ref_dict,
             intervals = intervals_hack,
             masks = masks_hack,
             gatk_docker = gatk_docker
@@ -690,6 +691,7 @@ task RestrictToIntervals {
     input {
         File input_vcf
         File input_vcf_idx
+        File ref_dict
         File? intervals
         File? masks
 
@@ -703,8 +705,14 @@ task RestrictToIntervals {
 
     command <<<
         set -euo pipefail
+        # The intervals may name contigs that the VCF's header lacks, such as the alt contigs among the Twist exome's
+        # targets (SAGE and PAVE write only the contigs SAGE calls: 1-22, X, Y and the mitochondrion).  SelectVariants
+        # requires every interval's contig in the VCF's own header, even when given the reference, so the VCF first takes
+        # the reference's sequence dictionary; its records are unchanged.
+        gatk --java-options "-Xmx~{mem_gb - 1}g" UpdateVCFSequenceDictionary \
+            -V ~{input_vcf} --source-dictionary ~{ref_dict} --replace true -O with-dict.vcf.gz
         gatk --java-options "-Xmx~{mem_gb - 1}g" SelectVariants \
-            -V ~{input_vcf} \
+            -V with-dict.vcf.gz \
             ~{"-L " + intervals} \
             ~{"-XL " + masks} \
             -O sage.vcf.gz
