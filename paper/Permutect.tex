@@ -235,6 +235,16 @@ For truth across many haplogroups, we used the 221 people of HPRC release 2\cite
   \label{fig:mito-kgp30x}
 \end{figure*}
 
+\subsection*{1000 Genomes trios}
+Since mtDNA comes from the mother alone, trios test the callers without truth (Figure~\ref{fig:mito-kgp-trios}).  For 121 of the previous evaluation's people, both parents also have 1000 Genomes 30x genomes: we ran every caller on the mothers and used the fathers' reads to recognize alleles that are not mtDNA.  A child's homoplasmies should match its mother's, a child's heteroplasmy found in its father's reads but not its mother's is not mtDNA, and a heteroplasmy at 2\% or more in both mother and child is real.  [TODO: the preceding paragraph is AI-generated and needs to be rewritten.]
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/mito-kgp-trios.pdf}
+  \caption{\textbf{\reporttitle{mito-kgp-trios}.} \reportcaption{mito-kgp-trios} \reportmissing{mito-kgp-trios}}
+  \label{fig:mito-kgp-trios}
+\end{figure*}
+
 \subsection*{1000 Genomes mixtures}
 To test heteroplasmies over a range of allele fractions, we mixed NA12878's chrM reads from its 1000 Genomes 30x genome in silico with those of 22 donors of L haplogroups, which differ from NA12878's haplogroup at many sites, at 1, 5, 50, 90, and 99\% donor reads (Figure~\ref{fig:mito-kgp-mixtures}).  The truth is the two components' homoplasmies at their depth-weighted fractions, scored from 0.5\%.  [TODO: the preceding paragraph is AI-generated and needs to be rewritten.]
 
