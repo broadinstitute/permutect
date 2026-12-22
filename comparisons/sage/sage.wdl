@@ -347,7 +347,9 @@ task SliceReads {
     command <<<
         set -euo pipefail
         # GATK's default read filter for PrintReads, WellformedReadFilter, is off, so that SAGE sees the reads it would
-        # see in the BAM
+        # see in the BAM, except those with no aligned bases: unmapped reads, which SAGE doesn't use, and reads whose
+        # CIGAR is all insertion (eg 101I, which BAMSurgeon writes in the DREAM BAMs), on which SAGE 5.0.2 crashes
+        # (StringIndexOutOfBoundsException in RefContextConsumer.processInsert)
         gatk --java-options "-Xmx~{mem_gb - 1}g" PrintReads \
             -R ~{ref_fasta} \
             -I ~{reads} \
@@ -355,6 +357,7 @@ task SliceReads {
             -L ~{shard} \
             -ip ~{padding} \
             --disable-tool-default-read-filters true \
+            --read-filter NonZeroReferenceLengthAlignmentReadFilter \
             -O sliced.bam \
             ~{"--gcs-project-for-requester-pays " + gcs_project_for_requester_pays}
 
