@@ -664,6 +664,15 @@ def test_memory_in_use_is_total_less_available(tmp_path):
     assert call_samples.memory_in_use_gb(str(meminfo)) is None
 
 
+def test_the_machine_description_names_the_cpu_model_and_the_disk(tmp_path):
+    cpuinfo = tmp_path / "cpuinfo"
+    cpuinfo.write_text("processor\t: 0\nmodel name\t: AMD EPYC 7B12\n\nprocessor\t: 1\nmodel name\t: AMD EPYC 7B12\n")
+    assert call_samples.machine_description(str(tmp_path), str(cpuinfo)).startswith(
+        f"AMD EPYC 7B12, {os.cpu_count()} CPUs, disk "
+    )
+    assert call_samples.machine_description(str(tmp_path), str(tmp_path / "missing")).startswith("unknown CPU, ")
+
+
 def test_the_peak_memory_in_use_is_logged(tmp_path, monkeypatch, capsys, fake_tools):
     sample_list, _ = make_samples(tmp_path, ("A",))
     monkeypatch.chdir(tmp_path)
@@ -673,7 +682,9 @@ def test_the_peak_memory_in_use_is_logged(tmp_path, monkeypatch, capsys, fake_to
     monkeypatch.setenv("FAKE_SLEEP", "0.2")
     statuses = run_call_samples(*minimal_arguments(tmp_path, sample_list))
     assert [status.status for status in statuses] == ["done"]
-    assert "peak memory in use on the machine: 3.25 GB" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "peak memory in use on the machine: 3.25 GB" in err
+    assert re.search(r"machine: .+, \d+ CPUs, disk \d+ GB \(\d+ GB free\)", err)
 
 
 class FakeMetadataServer(call_samples.MetadataServer):
