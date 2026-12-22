@@ -41,6 +41,12 @@ const FORMAT_LINES: &[(&str, &str, &str, &str)] = &[
         "Allelic depths of reads whose mate or a part of whose split (SA) alignment is on another contig",
     ),
     ("ADR", "R", "Integer", "Allelic depths on the reverse strand"),
+    (
+        "AF",
+        "A",
+        "Float",
+        "Allele fractions of alternate alleles: each alt allele's share of the reads of all alleles (AD / DP)",
+    ),
     ("DP", "1", "Integer", "Approximate read depth (reads with MQ=255 or with bad mates are filtered)"),
     ("F1R2", "R", "Integer", "Count of reads in F1R2 pair orientation supporting each allele"),
     ("F2R1", "R", "Integer", "Count of reads in F2R1 pair orientation supporting each allele"),

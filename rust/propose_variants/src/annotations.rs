@@ -1,6 +1,7 @@
 //! Mutect2's standard annotations of calls, from the likelihoods of the reads and fragments given the call's alleles:
-//! allele depths (AD, FAD), depths (DP), read orientation counts (F1R2, F2R1) and tandem repeats (STR, RU, RPA), and
-//! Permutect's: allele depths by strand (ADF, ADR) and of reads with an alignment on another contig (ADOC).
+//! allele depths (AD, FAD), allele fractions (AF), depths (DP), read orientation counts (F1R2, F2R1) and tandem repeats
+//! (STR, RU, RPA), and Permutect's: allele depths by strand (ADF, ADR) and of reads with an alignment on another contig
+//! (ADOC).
 
 use crate::genome::Interval;
 use crate::genotyping::GenotypedCall;
@@ -38,6 +39,9 @@ pub fn annotate(genotyped: &mut GenotypedCall, reference: &[u8], reference_windo
     for ((sample, genotype), (counts, other_contig)) in call.genotypes.iter_mut().enumerate().zip(sample_counts) {
         let allele_depths: Vec<i32> = counts.iter().map(|[forward, reverse]| forward + reverse).collect();
         genotype.attributes.insert("DP", Value::Integer(allele_depths.iter().sum()));
+        if let Some(fractions) = allele_fractions(&allele_depths) {
+            genotype.attributes.insert("AF", Value::Floats(fractions));
+        }
         genotype.attributes.insert("AD", Value::Integers(allele_depths));
         genotype.attributes.insert("ADF", Value::Integers(counts.iter().map(|[forward, _]| *forward).collect()));
         genotype.attributes.insert("ADR", Value::Integers(counts.iter().map(|[_, reverse]| *reverse).collect()));
@@ -64,6 +68,15 @@ pub fn annotate(genotyped: &mut GenotypedCall, reference: &[u8], reference_windo
 
 fn is_usable(read: &Read) -> bool {
     read.mapping_quality != 0 && read.mapping_quality != MAPPING_QUALITY_UNAVAILABLE
+}
+
+/// Each alt allele's share of the reads of all the alleles, given their depths (the ref allele's first), or None without
+/// reads.  Mutect2's AF is the posterior mean of a somatic allele fraction; this is the reads' own share, which, unlike
+/// AD, stays right for each alt when a multiallelic record is split (bcftools norm -m -any keeps only the ref's and that
+/// alt's depths in AD).
+fn allele_fractions(allele_depths: &[i32]) -> Option<Vec<f64>> {
+    let total: i32 = allele_depths.iter().sum();
+    (total > 0).then(|| allele_depths[1..].iter().map(|&depth| f64::from(depth) / f64::from(total)).collect())
 }
 
 /// The number of units of evidence whose best allele is each allele
@@ -120,4 +133,18 @@ fn tandem_repeats(call: &VariantCall, reference: &[u8], reference_window: Interv
         unit = alt_unit;
     }
     Some((lengths, unit))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allele_fractions_count_every_alleles_reads() {
+        // 10873 TC>CC,CT in NA19043's 1000 Genomes chrM: the minor allele beside the homoplasmy is 5 of 1,362 reads
+        let fractions = allele_fractions(&[0, 1357, 5]).unwrap();
+        assert!((fractions[0] - 1357.0 / 1362.0).abs() < 1e-12);
+        assert!((fractions[1] - 5.0 / 1362.0).abs() < 1e-12);
+        assert_eq!(allele_fractions(&[0, 0, 0]), None);
+    }
 }

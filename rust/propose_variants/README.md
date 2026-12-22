@@ -125,7 +125,9 @@ calls with `pre_permutect_filtering --mitochondria-mode`, which adds a strand bi
 annotations (each allele's reads on the forward and on the reverse strand, written in every mode) and skips the hairpin
 filter, which filters true heteroplasmies near the stem loops of mitochondrial tRNAs and rRNAs, and the multiallelic
 indel filter.  Split multiallelic records first, as `scripts/permutect.wdl` does, so that each allele is filtered on its
-own.
+own.  Each sample's `AF` (each alt allele's share of the reads of all the alleles, AD / DP, written in every mode) stays
+right in a split record, unlike `AD`, which `bcftools norm -m -any` cuts to the ref allele's and that alt's depths: a
+minor allele beside a homoplasmy has the homoplasmy's reads in its ref depth.
 
 It also adds a NUMT filter from the `ADOC` annotation (each allele's reads whose mate or a part of whose split (SA)
 alignment is on another contig, written in every mode).  The reads of a NUMT, a nuclear copy of mtDNA, that map to chrM
