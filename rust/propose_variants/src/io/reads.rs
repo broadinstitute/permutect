@@ -513,9 +513,13 @@ impl FileCursor<'_> {
         if !passes_alignment_filters(record, &cigar, &tags) {
             return Ok(None);
         }
+        let contig = record.tid() as usize;
+        let has_split_alignment_on_other_contig = tags
+            .split_alignments
+            .is_some_and(|alignments| has_alignment_on_other_contig(alignments, self.contigs.name(contig)));
         Ok(Some(Read {
             name: String::from_utf8_lossy(record.qname()).into_owned(),
-            contig: record.tid() as usize,
+            contig,
             start: record.pos() + 1,
             cigar,
             bases: decode_bases(&record.seq()),
@@ -529,6 +533,7 @@ impl FileCursor<'_> {
             sample: self.read_group_samples[*read_group],
             read_group: *read_group,
             original_alignment: None,
+            has_split_alignment_on_other_contig,
         }))
     }
 }
@@ -596,6 +601,15 @@ fn original_alignment_is_not_chimeric(tags: &RecordTags) -> bool {
     }
 }
 
+/// Does an SA tag, `contig,position,strand,CIGAR,mapping quality,edit distance;` for each of the other parts of a split
+/// alignment, have a part on a contig other than `contig`?
+fn has_alignment_on_other_contig(split_alignments: &str, contig: &str) -> bool {
+    split_alignments
+        .split(';')
+        .filter(|alignment| !alignment.is_empty())
+        .any(|alignment| alignment.split(',').next() != Some(contig))
+}
+
 /// Each pair of bases of a BAM record's sequence, by the byte that encodes them, 4 bits each, the first in the high bits
 static BASE_PAIRS: [[u8; 2]; 256] = {
     const BASES: &[u8; 16] = b"=ACMGRSVTWYHKDBN";
@@ -632,14 +646,16 @@ struct RecordTags<'a> {
     /// the original alignment (OA) and the contig of the mate's original alignment (XM)
     original_alignment: Option<&'a str>,
     mate_contig: Option<&'a str>,
+    /// the other parts of a split alignment (SA)
+    split_alignments: Option<&'a str>,
 }
 
 impl<'a> RecordTags<'a> {
-    const NAMES: [&'static [u8; 2]; 5] = [b"RG", b"BI", b"BD", b"OA", b"XM"];
+    const NAMES: [&'static [u8; 2]; 6] = [b"RG", b"BI", b"BD", b"OA", b"XM", b"SA"];
 
     fn of(record: &'a bam::Record) -> Self {
-        let mut values: [Option<&'a str>; 5] = [None; 5];
-        let mut seen = [false; 5];
+        let mut values: [Option<&'a str>; 6] = [None; 6];
+        let mut seen = [false; 6];
         let mut aux = auxiliary_data(record);
         while let Some((field, rest)) = next_aux_field(aux) {
             aux = rest;
@@ -650,8 +666,8 @@ impl<'a> RecordTags<'a> {
                 values[index] = std::str::from_utf8(field.value).ok();
             }
         }
-        let [read_group, insertion_quals, deletion_quals, original_alignment, mate_contig] = values;
-        Self { read_group, insertion_quals, deletion_quals, original_alignment, mate_contig }
+        let [read_group, insertion_quals, deletion_quals, original_alignment, mate_contig, split_alignments] = values;
+        Self { read_group, insertion_quals, deletion_quals, original_alignment, mate_contig, split_alignments }
     }
 
     /// The base insertion and deletion qualities of the BI and BD tags, if the read has both
@@ -748,7 +764,7 @@ mod tests {
     #[test]
     fn tags_are_found_as_record_aux_finds_them() {
         let mut random = fastrand::Rng::with_seed(29);
-        let names: [&[u8; 2]; 9] = [b"RG", b"BI", b"BD", b"OA", b"XM", b"MD", b"NM", b"XA", b"ZZ"];
+        let names: [&[u8; 2]; 10] = [b"RG", b"BI", b"BD", b"OA", b"XM", b"SA", b"MD", b"NM", b"XA", b"ZZ"];
         let expected = |record: &bam::Record, name: &[u8]| match record.aux(name) {
             Ok(Aux::String(text)) => Some(text.to_string()),
             _ => None,
@@ -770,8 +786,14 @@ mod tests {
                 record.push_aux(&name[..], value).unwrap();
             }
             let tags = RecordTags::of(&record);
-            let found =
-                [tags.read_group, tags.insertion_quals, tags.deletion_quals, tags.original_alignment, tags.mate_contig];
+            let found = [
+                tags.read_group,
+                tags.insertion_quals,
+                tags.deletion_quals,
+                tags.original_alignment,
+                tags.mate_contig,
+                tags.split_alignments,
+            ];
             for (name, value) in RecordTags::NAMES.iter().zip(found) {
                 assert_eq!(
                     value.map(str::to_string),
@@ -782,6 +804,17 @@ mod tests {
             }
         }
         assert_eq!(RecordTags::of(&bam::Record::new()), RecordTags::default());
+    }
+
+    #[test]
+    fn split_alignments_on_other_contigs() {
+        // a NUMT read's chrM part, with its nuclear part on chr2, and parts of a read through chrM's origin
+        assert!(has_alignment_on_other_contig("chr2,33667100,+,60S90M,60,1;", "chrM"));
+        assert!(!has_alignment_on_other_contig("chrM,1,+,80S70M,60,0;", "chrM"));
+        assert!(has_alignment_on_other_contig("chrM,1,+,100S50M,60,0;chr17,22521300,-,50S100M,3,2;", "chrM"));
+        assert!(!has_alignment_on_other_contig("", "chrM"));
+        // a contig whose name begins with the read's isn't the read's
+        assert!(has_alignment_on_other_contig("chrM_alt,100,+,50S100M,0,0;", "chrM"));
     }
 
     #[test]

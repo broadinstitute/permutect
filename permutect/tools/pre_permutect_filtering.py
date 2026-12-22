@@ -46,6 +46,21 @@ CONTAMINATION_FILTER = "contamination"
 CONTAMINATION_LOG_ODDS_INFO_KEY = "CONTLOD"
 ALLELE_DEPTHS_FORMAT_KEY = "AD"
 
+# Mitochondria mode's NUMT filter.  Nuclear copies of mtDNA (NUMTs) map to chrM, and a NUMT allele's reads have mates or
+# parts of split alignments on the nuclear chromosome around it: propose_variants' ADOC counts each allele's reads with
+# an alignment on another contig.  True alleles that a NUMT of the reference shares send reads there too (up to 30% near
+# the D-loop), and so do their sites' ref reads, so an alt allele is filtered if its share of such reads exceeds its ref
+# allele's by NUMT_MIN_EXCESS_SHARE, with at least NUMT_MIN_READS of them, and if that many would be unlikely (a binomial
+# p-value less than NUMT_MAX_P_VALUE) at the ref allele's share.  NUMT reads can't be most of a site's reads, and a
+# homoplasmy has no ref reads to compare with, so an allele of allele fraction NUMT_MAX_ALLELE_FRACTION or more isn't
+# filtered.  On 89 chrM datasets (MD-64) this filtered 91 alleles, none of them among the 3,165 true ones.
+NUMT_FILTER = "numt"
+OTHER_CONTIG_DEPTHS_FORMAT_KEY = "ADOC"
+NUMT_MIN_READS = 3
+NUMT_MIN_EXCESS_SHARE = 0.1
+NUMT_MAX_P_VALUE = 1e-3
+NUMT_MAX_ALLELE_FRACTION = 0.5
+
 
 def parse_arguments(argv=None):
     parser = argparse.ArgumentParser(
@@ -76,7 +91,7 @@ def parse_arguments(argv=None):
         "--mitochondria-mode",
         dest=constants.MITOCHONDRIA_MODE_NAME,
         action="store_true",
-        help="filter a VCF of propose_variants --mitochondria-mode: apply the strand bias filter and, given "
+        help="filter a VCF of propose_variants --mitochondria-mode: apply the strand bias and NUMT filters and, given "
         "--mitochondria-base-counts, the contamination filter, and neither the hairpin filter, which filters true "
         "heteroplasmies near the stem loops of mitochondrial tRNAs and rRNAs, nor the multiallelic indel filter, since "
         "length heteroplasmy gives true multiallelic indels",
@@ -255,6 +270,63 @@ def has_strand_bias(
     )
 
 
+def other_contig_depths(v: cyvcf2.Variant, tumor_sample_index: int) -> tuple[np.ndarray, np.ndarray] | None:
+    """The tumor's AD and ADOC, each allele's reads and those of them with an alignment on another contig, or None"""
+    try:
+        depths, other_contig = v.format(ALLELE_DEPTHS_FORMAT_KEY), v.format(OTHER_CONTIG_DEPTHS_FORMAT_KEY)
+    except KeyError:  # the header doesn't declare them
+        return None
+    if depths is None or other_contig is None:
+        return None
+    depths, other_contig = depths[tumor_sample_index], other_contig[tumor_sample_index]
+    # cyvcf2 gives a missing integer as htslib's most negative integer
+    if (depths < 0).any() or (other_contig < 0).any():
+        return None
+    return depths, other_contig
+
+
+def binomial_upper_tail(n: int, k: int, p: float) -> float:
+    """P(X >= k) for X ~ Binomial(n, p), with 0 < p < 1"""
+    log_p, log_q, log_n_factorial = math.log(p), math.log1p(-p), math.lgamma(n + 1)
+    return min(
+        1.0,
+        sum(
+            math.exp(log_n_factorial - math.lgamma(i + 1) - math.lgamma(n - i + 1) + i * log_p + (n - i) * log_q)
+            for i in range(k, n + 1)
+        ),
+    )
+
+
+def is_numt_allele(alt_reads: int, alt_other_contig: int, ref_reads: int, ref_other_contig: int, depth: int) -> bool:
+    if alt_other_contig < NUMT_MIN_READS or alt_reads >= NUMT_MAX_ALLELE_FRACTION * depth:
+        return False
+    ref_share = ref_other_contig / ref_reads if ref_reads > 0 else 0.0
+    if alt_other_contig / alt_reads - ref_share < NUMT_MIN_EXCESS_SHARE:
+        return False
+    # a pseudocount keeps the ref allele's share between 0 and 1
+    null_share = (ref_other_contig + 1) / (ref_reads + 2)
+    return binomial_upper_tail(alt_reads, alt_other_contig, null_share) < NUMT_MAX_P_VALUE
+
+
+def has_numt_alleles(v: cyvcf2.Variant, tumor_sample_index: int) -> bool:
+    """
+    Whether every alt allele of the tumor looks like a NUMT's: of allele fraction less than NUMT_MAX_ALLELE_FRACTION,
+    with at least NUMT_MIN_READS reads that have an alignment on another contig, a share of its reads at least
+    NUMT_MIN_EXCESS_SHARE more than the ref allele's and a binomial p-value at the ref allele's share less than
+    NUMT_MAX_P_VALUE.  As for the strand bias filter, a record of several alt alleles is filtered only if all of them
+    are.  False if the record lacks AD or propose_variants' ADOC.
+    """
+    depths = other_contig_depths(v, tumor_sample_index)
+    if depths is None:
+        return False
+    depths, other_contig = depths
+    depth = int(depths.sum())
+    return len(depths) > 1 and all(
+        is_numt_allele(int(alt_reads), int(alt_other_contig), int(depths[0]), int(other_contig[0]), depth)
+        for alt_reads, alt_other_contig in zip(depths[1:], other_contig[1:])
+    )
+
+
 def estimate_mitochondrial_contamination(base_counts, tree, weights, table=None) -> tuple[str, ContaminationEstimate]:
     """The mitochondrial contig and the estimate of its contamination, which is also written to a table if given"""
     contig, reference, counts = mitochondrial_contamination.read_base_counts(base_counts)
@@ -334,6 +406,12 @@ def apply_pre_permutect_filters(
             f"alt alleles of at least {STRAND_BIAS_MIN_ALT_READS} reads, each with a share of reads on one strand less "
             f"than 1/{STRAND_BIAS_FOLD} of that strand's share of all the site's reads"
         )
+        filter_descriptions[NUMT_FILTER] = (
+            f"alt alleles of allele fraction less than {NUMT_MAX_ALLELE_FRACTION}, each with at least {NUMT_MIN_READS} "
+            "reads whose mate or a part of whose split alignment is on another contig, a share at least "
+            f"{NUMT_MIN_EXCESS_SHARE} more than the ref allele's and a binomial p-value at the ref allele's share less "
+            f"than {NUMT_MAX_P_VALUE}: nuclear copies of mtDNA (NUMTs)"
+        )
     if estimate is not None and contamination_filter:
         filter_descriptions[CONTAMINATION_FILTER] = (
             "alt alleles whose reads are more likely other people's mtDNA than sequencing error or a heteroplasmy"
@@ -352,6 +430,8 @@ def apply_pre_permutect_filters(
             add_filter(v, MULTIALLELIC_INDEL_FILTER)
         if mitochondria_mode and has_strand_bias(v, editor.tumor_sample_index, site_strand_depths):
             add_filter(v, STRAND_BIAS_FILTER)
+        if mitochondria_mode and has_numt_alleles(v, editor.tumor_sample_index):
+            add_filter(v, NUMT_FILTER)
         if estimate is not None and v.CHROM == mitochondrial_contig:
             log_odds = contamination_log_odds(v, editor.tumor_sample_index, estimate)
             if any(lod is not None for lod in log_odds):

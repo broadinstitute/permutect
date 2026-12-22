@@ -1,5 +1,6 @@
 //! Mutect2's standard annotations of calls, from the likelihoods of the reads and fragments given the call's alleles:
-//! allele depths (AD, FAD), depths (DP), read orientation counts (F1R2, F2R1) and tandem repeats (STR, RU, RPA).
+//! allele depths (AD, FAD), depths (DP), read orientation counts (F1R2, F2R1) and tandem repeats (STR, RU, RPA), and
+//! Permutect's: allele depths by strand (ADF, ADR) and of reads with an alignment on another contig (ADOC).
 
 use crate::genome::Interval;
 use crate::genotyping::GenotypedCall;
@@ -16,7 +17,9 @@ const MAPPING_QUALITY_UNAVAILABLE: u8 = 255;
 /// Add Mutect2's standard annotations to a call, given the reference bases of the region's padded span, which is
 /// `reference_window`
 pub fn annotate(genotyped: &mut GenotypedCall, reference: &[u8], reference_window: Interval) {
-    let GenotypedCall { call, read_likelihoods: reads, strand_counts, fragment_likelihoods, .. } = genotyped;
+    let GenotypedCall {
+        call, read_likelihoods: reads, strand_counts, other_contig_counts, fragment_likelihoods, ..
+    } = genotyped;
     let number_of_alleles = call.alleles.len();
 
     // INFO annotations
@@ -31,12 +34,14 @@ pub fn annotate(genotyped: &mut GenotypedCall, reference: &[u8], reference_windo
 
     // FORMAT annotations
     let fragment_best = fragment_likelihoods.best_alleles();
-    for ((sample, genotype), counts) in call.genotypes.iter_mut().enumerate().zip(strand_counts.iter()) {
+    let sample_counts = strand_counts.iter().zip(other_contig_counts.iter());
+    for ((sample, genotype), (counts, other_contig)) in call.genotypes.iter_mut().enumerate().zip(sample_counts) {
         let allele_depths: Vec<i32> = counts.iter().map(|[forward, reverse]| forward + reverse).collect();
         genotype.attributes.insert("DP", Value::Integer(allele_depths.iter().sum()));
         genotype.attributes.insert("AD", Value::Integers(allele_depths));
         genotype.attributes.insert("ADF", Value::Integers(counts.iter().map(|[forward, _]| *forward).collect()));
         genotype.attributes.insert("ADR", Value::Integers(counts.iter().map(|[_, reverse]| *reverse).collect()));
+        genotype.attributes.insert("ADOC", Value::Integers(other_contig.clone()));
         let sample_fragments: Vec<&BestAllele> =
             fragment_best.iter().filter(|best| best.sample == sample && best.is_informative()).collect();
         genotype
