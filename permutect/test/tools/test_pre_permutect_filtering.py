@@ -198,6 +198,72 @@ def test_strand_bias_filter_at_multiallelic_sites(tmp_path):
     assert strand_biased_records(input_vcf, ("--mitochondria-mode",)) == {(6000000, ("C",)), (8000000, ("G", "C"))}
 
 
+def write_vcf_with_other_contig_depths(path, records):
+    # records of (position, alt alleles, AD, ADOC) on chr20, with the reference base A, the same for every sample
+    with open(MUTECT2_SEQC2_WES_VCF) as file:
+        header = [line for line in file if line.startswith("#")]
+    adoc_line = (
+        '##FORMAT=<ID=ADOC,Number=R,Type=Integer,Description="Allelic depths of reads with an alignment on another '
+        'contig">\n'
+    )
+    header = header[:-1] + [adoc_line] + header[-1:]
+    num_samples = len(header[-1].rstrip("\n").split("\t")) - 9
+    with open(path, "w") as file:
+        file.writelines(header)
+        for position, alts, ad, adoc in records:
+            sample = f"0/1:{','.join(map(str, ad))}:{','.join(map(str, adoc))}"
+            samples = "\t".join([sample] * num_samples)
+            file.write(f"chr20\t{position}\t.\tA\t{alts}\t.\tPASS\tTLOD=20.0\tGT:AD:ADOC\t{samples}\n")
+
+
+def numt_records(input_vcf, extra_args: tuple[str, ...]) -> set[tuple[int, tuple[str, ...]]]:
+    output_vcf = run_pre_permutect_filtering(str(input_vcf), HG38_CHR20_REFERENCE, extra_args)
+    return {
+        (v.POS, tuple(v.ALT))
+        for v in cyvcf2.VCF(output_vcf.name)
+        if pre_permutect_filtering.NUMT_FILTER in record_filters(v)
+    }
+
+
+def test_numt_filter(tmp_path):
+    # (position, alt, AD, ADOC), each allele's reads and those of them with an alignment on another contig:
+    #   1000000: 8 of 10 alt reads vs 20 of 1000 ref reads, like the chr2 NUMT's alleles in CEPH 1463 -> filtered
+    #   2000000: 2 of 10 alt reads, too few to judge
+    #   3000000: 7 of 20 alt reads vs 30% of the ref reads, as near a NUMT of the reference -> not filtered
+    #   4000000: a homoplasmy, 25% of whose reads go to a NUMT of the reference, with no ref reads to compare with
+    #   5000000: 6 of 20 alt reads vs 3% of the ref reads -> filtered
+    #   6000000: 300 of 400 alt reads, but an allele fraction of 0.57, more than NUMT reads can be -> not filtered
+    #   7000000: two alt alleles that both look like a NUMT's -> filtered
+    #   8000000: one alt allele that looks like a NUMT's and one that doesn't -> not filtered
+    #   9000000: 3 of 20 alt reads vs 22 of 981 ref reads, a share 0.13 more, but 3 or more of 20 happen by chance 1% of
+    #            the time at the ref allele's share (a true heteroplasmy in HAPMAP6) -> not filtered
+    records = [
+        (1000000, "G", (1000, 10), (20, 8)),
+        (2000000, "G", (1000, 10), (20, 2)),
+        (3000000, "G", (1000, 20), (300, 7)),
+        (4000000, "G", (0, 1000), (0, 250)),
+        (5000000, "G", (1000, 20), (30, 6)),
+        (6000000, "G", (300, 400), (3, 300)),
+        (7000000, "G,C", (1000, 10, 10), (20, 8, 9)),
+        (8000000, "G,C", (1000, 10, 10), (20, 8, 0)),
+        (9000000, "G", (981, 20), (22, 3)),
+    ]
+    input_vcf = tmp_path / "numt.vcf"
+    write_vcf_with_other_contig_depths(input_vcf, records)
+    expected = {(1000000, ("G",)), (5000000, ("G",)), (7000000, ("G", "C"))}
+    assert numt_records(input_vcf, ("--mitochondria-mode",)) == expected
+    # the NUMT filter is for mitochondria mode only, and needs ADOC
+    assert numt_records(input_vcf, ("--" + constants.NO_HAIRPIN_FILTER_NAME,)) == set()
+    assert numt_records(MUTECT2_SEQC2_WES_VCF, ("--mitochondria-mode",)) == set()
+
+
+def test_binomial_upper_tail():
+    assert pre_permutect_filtering.binomial_upper_tail(2, 1, 0.5) == pytest.approx(0.75)
+    assert pre_permutect_filtering.binomial_upper_tail(10, 0, 0.3) == pytest.approx(1.0)
+    # 1 - P(0) - P(1) - P(2) for Binomial(20, 0.1)
+    assert pre_permutect_filtering.binomial_upper_tail(20, 3, 0.1) == pytest.approx(0.32307, abs=1e-5)
+
+
 @pytest.fixture(scope="module")
 def contamination_inputs(tmp_path_factory) -> dict:
     """

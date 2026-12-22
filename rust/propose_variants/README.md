@@ -127,6 +127,15 @@ filter, which filters true heteroplasmies near the stem loops of mitochondrial t
 indel filter.  Split multiallelic records first, as `scripts/permutect.wdl` does, so that each allele is filtered on its
 own.
 
+It also adds a NUMT filter from the `ADOC` annotation (each allele's reads whose mate or a part of whose split (SA)
+alignment is on another contig, written in every mode).  The reads of a NUMT, a nuclear copy of mtDNA, that map to chrM
+have mates or split alignments on the nuclear chromosome around it, so an alt allele of allele fraction less than 0.5 is
+filtered if at least 3 of its reads do, their share of its reads is at least 0.1 more than the ref allele's, and that
+many would be unlikely (a binomial p-value less than 0.001) at the ref allele's share.  The ref allele is the baseline
+because the NUMTs of the reference draw some reads of the chrM alleles they carry, true ones included, and of the sites
+around them.  A NUMT's alleles more than a fragment's length from both of its ends have no such reads, so the filter
+misses those of NUMTs longer than about a kilobase.
+
 `--mitochondria-base-counts` writes a table of the counts of A, C, G and T at every locus, in the tumor's bases of at
 least Q20 in reads of mapping quality at least 20 (leaving out most NUMT reads), from which
 `pre_permutect_filtering --mitochondria-mode --mitochondria-base-counts` estimates contamination by other people's

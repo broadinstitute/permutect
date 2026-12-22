@@ -124,6 +124,8 @@ pub struct GenotypedCall {
     /// the number of informative reads of each sample whose best allele is each allele, on the forward and on the reverse
     /// strand
     pub strand_counts: Vec<Vec<[i32; 2]>>,
+    /// the number of those reads with an alignment on another contig: their mate's, or a part of a split alignment
+    pub other_contig_counts: Vec<Vec<i32>>,
     /// the likelihoods of the fragments given the call's alleles, trimmed as in the call
     pub fragment_likelihoods: AlleleLikelihoods<Fragment, SiteAllele>,
     pub statistics: CallStatistics,
@@ -150,14 +152,24 @@ impl GenotypedCall {
         statistics: CallStatistics,
     ) -> Self {
         let read_best_alleles = read_likelihoods.best_alleles();
-        let mut strand_counts =
-            vec![vec![[0; 2]; read_likelihoods.number_of_alleles()]; read_likelihoods.number_of_samples()];
+        let (alleles, samples) = (read_likelihoods.number_of_alleles(), read_likelihoods.number_of_samples());
+        let mut strand_counts = vec![vec![[0; 2]; alleles]; samples];
+        let mut other_contig_counts = vec![vec![0; alleles]; samples];
         for best in read_best_alleles.iter().filter(|best| best.is_informative()) {
             let allele = best.allele.expect("informative evidence has a best allele");
             let read = &read_likelihoods.evidence(best.sample)[best.evidence];
             strand_counts[best.sample][allele][usize::from(read.is_reverse_strand())] += 1;
+            other_contig_counts[best.sample][allele] += i32::from(read.has_alignment_on_other_contig());
         }
-        Self { call, read_likelihoods, read_best_alleles, strand_counts, fragment_likelihoods, statistics }
+        Self {
+            call,
+            read_likelihoods,
+            read_best_alleles,
+            strand_counts,
+            other_contig_counts,
+            fragment_likelihoods,
+            statistics,
+        }
     }
 }
 
@@ -630,5 +642,50 @@ mod tests {
             rows[1][read] = -0.1;
         }
         assert!(diploid_alt_log_odds(&LikelihoodMatrix::from_rows(&rows))[1] < 0.0);
+    }
+
+    #[test]
+    fn reads_with_alignments_on_other_contigs_are_counted_by_best_allele() {
+        // six reads: two ref, one of whose mates is on another contig; three alt, one with its mate and one with part of
+        // its split alignment on another contig; and an uninformative one, whose mate is on another contig
+        let mut reads: Vec<Read> = (0..6).map(|n| read(&format!("read{n}"), 1, "30M", &[b'A'; 30])).collect();
+        for n in [1, 3, 5] {
+            reads[n].flags = crate::read::flags::PAIRED;
+            reads[n].mate_contig = Some(1);
+        }
+        reads[4].has_split_alignment_on_other_contig = true;
+        let reads: Vec<Arc<Read>> = reads.into_iter().map(Arc::new).collect();
+        let fragments = reads.iter().map(|read| Fragment::from_reads(vec![read.clone()])).collect();
+        let alleles = || vec![SiteAllele::reference(b"A".to_vec()), SiteAllele::alt(b"C".to_vec())];
+        let mut read_likelihoods = AlleleLikelihoods::new(alleles(), vec![reads]);
+        let mut fragment_likelihoods = AlleleLikelihoods::new(alleles(), vec![fragments]);
+        let is_alt = [Some(false), Some(false), Some(true), Some(true), Some(true), None];
+        for (n, alt) in is_alt.into_iter().enumerate() {
+            let (ref_likelihood, alt_likelihood) = match alt {
+                Some(false) => (-1.0, -5.0),
+                Some(true) => (-5.0, -1.0),
+                None => (-1.0, -1.0),
+            };
+            for (allele, likelihood) in [(0, ref_likelihood), (1, alt_likelihood)] {
+                read_likelihoods.set(0, allele, n, likelihood);
+                fragment_likelihoods.set(0, allele, n, likelihood);
+            }
+        }
+        let call = VariantCall {
+            contig: 0,
+            start: 10,
+            alleles: vec![b"A".to_vec(), b"C".to_vec()],
+            info: BTreeMap::new(),
+            genotypes: vec![Genotype::default()],
+        };
+        let statistics = CallStatistics {
+            population_afs: vec![7.0],
+            tumor_log10_odds: vec![10.0],
+            normal_artifact_log10_odds: None,
+            in_panel_of_normals: false,
+        };
+        let genotyped = GenotypedCall::new(call, read_likelihoods, fragment_likelihoods, statistics);
+        assert_eq!(genotyped.strand_counts, vec![vec![[2, 0], [3, 0]]]);
+        assert_eq!(genotyped.other_contig_counts, vec![vec![1, 2]]);
     }
 }
