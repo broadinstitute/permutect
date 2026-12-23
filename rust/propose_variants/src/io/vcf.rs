@@ -38,7 +38,8 @@ const FORMAT_LINES: &[(&str, &str, &str, &str)] = &[
         "ADOC",
         "R",
         "Integer",
-        "Allelic depths of reads whose mate or a part of whose split (SA) alignment is on another contig",
+        "Allelic depths of reads whose mate or a part of whose split (SA) alignment is on another contig, onto reference \
+         not of low complexity",
     ),
     ("ADR", "R", "Integer", "Allelic depths on the reverse strand"),
     (

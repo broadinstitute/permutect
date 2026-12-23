@@ -22,6 +22,7 @@ use crate::likelihoods::engine::{PairHmmSkips, ReadLikelihoodEngine};
 use crate::permutect::revert::{GermlineAllele, revert_allele};
 use crate::permutect::{NonArtifacts, PermutectFeaturizer, RegionRecords};
 use crate::read::fragment::clean_overlapping_read_pairs;
+use crate::read::other_contigs::drop_low_complexity_alignments;
 use crate::reference::{CachedReference, Reference};
 use crate::traversal::regions::AssemblyRegion;
 use crate::variant::VariantCall;
@@ -206,6 +207,10 @@ impl<'a> RegionCaller<'a> {
 
         let genotyping_region = assembly.region_mut();
         genotyping_region.reads.retain(|read| read.len() >= MINIMUM_READ_LENGTH_AFTER_TRIMMING);
+        // ADOC counts the reads with an alignment on another contig, but not one onto low-complexity reference
+        for read in &mut genotyping_region.reads {
+            drop_low_complexity_alignments(read, &mut self.reference)?;
+        }
         let active_span = genotyping_region.span;
         let reads: Vec<Arc<_>> = std::mem::take(&mut genotyping_region.reads).into_iter().map(Arc::new).collect();
         let reference_start = assembly.padded_reference_loc().start;

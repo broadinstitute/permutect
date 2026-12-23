@@ -514,9 +514,7 @@ impl FileCursor<'_> {
             return Ok(None);
         }
         let contig = record.tid() as usize;
-        let has_split_alignment_on_other_contig = tags
-            .split_alignments
-            .is_some_and(|alignments| has_alignment_on_other_contig(alignments, self.contigs.name(contig)));
+        let other_contig_alignments = other_contig_alignments(record, contig, tags.split_alignments, self.contigs);
         Ok(Some(Read {
             name: String::from_utf8_lossy(record.qname()).into_owned(),
             contig,
@@ -533,7 +531,7 @@ impl FileCursor<'_> {
             sample: self.read_group_samples[*read_group],
             read_group: *read_group,
             original_alignment: None,
-            has_split_alignment_on_other_contig,
+            other_contig_alignments,
         }))
     }
 }
@@ -601,13 +599,46 @@ fn original_alignment_is_not_chimeric(tags: &RecordTags) -> bool {
     }
 }
 
-/// Does an SA tag, `contig,position,strand,CIGAR,mapping quality,edit distance;` for each of the other parts of a split
-/// alignment, have a part on a contig other than `contig`?
-fn has_alignment_on_other_contig(split_alignments: &str, contig: &str) -> bool {
-    split_alignments
-        .split(';')
-        .filter(|alignment| !alignment.is_empty())
-        .any(|alignment| alignment.split(',').next() != Some(contig))
+/// The alignments of a read's fragment on contigs other than the read's `contig`: its mate's, if the mate is mapped
+/// there, spanning as many reference bases as the read has bases (the mate's own CIGAR isn't at hand), and the other
+/// parts of its split alignment there, from its SA tag.  The reads of nuclear DNA that resembles another contig, such
+/// as a NUMT's reads mapped to chrM, often have such alignments.
+fn other_contig_alignments(
+    record: &bam::Record,
+    contig: usize,
+    split_alignments: Option<&str>,
+    contigs: &Contigs,
+) -> Box<[Interval]> {
+    let mate_is_mapped = record.flags() & flags::PAIRED != 0 && record.flags() & flags::MATE_UNMAPPED == 0;
+    let mate = (mate_is_mapped && record.mtid() >= 0 && record.mtid() as usize != contig)
+        .then(|| (record.mtid() as usize, record.mpos() + 1))
+        .filter(|&(mate_contig, start)| mate_contig < contigs.len() && start <= contigs.length(mate_contig))
+        .map(|(mate_contig, start)| {
+            Interval::new(mate_contig, start, (start + record.seq_len() as i64 - 1).min(contigs.length(mate_contig)))
+        });
+    let split = split_alignments.map(|alignments| split_alignments_on_other_contigs(alignments, contig, contigs));
+    mate.into_iter().chain(split.into_iter().flatten()).collect()
+}
+
+/// The parts of a split alignment on contigs other than `contig`, from an SA tag: `contig,position,strand,CIGAR,mapping
+/// quality,edit distance;` for each of the other parts.  A part on a contig that the header lacks, or whose position or
+/// CIGAR can't be read, is left out.
+fn split_alignments_on_other_contigs<'a>(
+    split_alignments: &'a str,
+    contig: usize,
+    contigs: &'a Contigs,
+) -> impl Iterator<Item = Interval> + 'a {
+    split_alignments.split(';').filter_map(move |alignment| {
+        let mut fields = alignment.split(',');
+        let part_contig = contigs.index(fields.next()?)?;
+        let start: i64 = fields.next()?.parse().ok()?;
+        let cigar: Cigar = fields.nth(1)?.parse().ok()?;
+        let length = contigs.length(part_contig);
+        (part_contig != contig && (1..=length).contains(&start)).then(|| {
+            let end = (start + cigar.reference_length() as i64 - 1).clamp(start, length);
+            Interval::new(part_contig, start, end)
+        })
+    })
 }
 
 /// Each pair of bases of a BAM record's sequence, by the byte that encodes them, 4 bits each, the first in the high bits
@@ -806,15 +837,53 @@ mod tests {
         assert_eq!(RecordTags::of(&bam::Record::new()), RecordTags::default());
     }
 
+    fn numt_contigs() -> Contigs {
+        let contigs = [("chrM", 16569), ("chr2", 242_193_529), ("chr17", 83_257_441), ("chrM_alt", 1000)];
+        Contigs::new(contigs.map(|(name, length)| (name.to_string(), length)))
+    }
+
     #[test]
     fn split_alignments_on_other_contigs() {
+        let contigs = numt_contigs();
+        let parts = |tag| super::split_alignments_on_other_contigs(tag, 0, &contigs).collect::<Vec<_>>();
         // a NUMT read's chrM part, with its nuclear part on chr2, and parts of a read through chrM's origin
-        assert!(has_alignment_on_other_contig("chr2,33667100,+,60S90M,60,1;", "chrM"));
-        assert!(!has_alignment_on_other_contig("chrM,1,+,80S70M,60,0;", "chrM"));
-        assert!(has_alignment_on_other_contig("chrM,1,+,100S50M,60,0;chr17,22521300,-,50S100M,3,2;", "chrM"));
-        assert!(!has_alignment_on_other_contig("", "chrM"));
-        // a contig whose name begins with the read's isn't the read's
-        assert!(has_alignment_on_other_contig("chrM_alt,100,+,50S100M,0,0;", "chrM"));
+        assert_eq!(parts("chr2,33667100,+,60S90M,60,1;"), vec![Interval::new(1, 33_667_100, 33_667_189)]);
+        assert!(parts("chrM,1,+,80S70M,60,0;").is_empty());
+        let origin = "chrM,1,+,100S50M,60,0;chr17,22521300,-,50S100M,3,2;";
+        assert_eq!(parts(origin), vec![Interval::new(2, 22_521_300, 22_521_399)]);
+        assert!(parts("").is_empty());
+        // a contig whose name begins with the read's isn't the read's, and a part ends at its contig's end
+        assert_eq!(parts("chrM_alt,950,+,50S100M,0,0;"), vec![Interval::new(3, 950, 1000)]);
+        // a contig that the header lacks, and a CIGAR that can't be read, give nothing
+        assert!(parts("chrUn,100,+,50S100M,0,0;chr2,5,+,bad,0,0;").is_empty());
+    }
+
+    #[test]
+    fn mates_on_other_contigs() {
+        let contigs = numt_contigs();
+        let mut record = bam::Record::new();
+        record.set(b"read", Some(&CigarString(vec![HtsCigar::Match(150)])), &[b'A'; 150], &[30; 150]);
+        record.set_tid(0);
+        record.set_pos(16_299);
+        record.set_flags(flags::PAIRED);
+        record.set_mtid(1);
+        record.set_mpos(32_916_199);
+        let alignments = |record: &bam::Record| other_contig_alignments(record, 0, None, &contigs);
+        // a no-signal mate on chr2's G tract, spanning as many bases as the read
+        assert_eq!(&*alignments(&record), &[Interval::new(1, 32_916_200, 32_916_349)]);
+        // with a part of the read's split alignment on chr17
+        let both = other_contig_alignments(&record, 0, Some("chr17,22521300,-,50S100M,3,2;"), &contigs);
+        assert_eq!(&*both, &[Interval::new(1, 32_916_200, 32_916_349), Interval::new(2, 22_521_300, 22_521_399)]);
+        // an unmapped mate has no alignment, wherever the aligner placed it, nor does a mate on the read's contig, nor
+        // an unpaired read
+        record.set_flags(flags::PAIRED | flags::MATE_UNMAPPED);
+        assert!(alignments(&record).is_empty());
+        record.set_flags(flags::PAIRED);
+        record.set_mtid(0);
+        assert!(alignments(&record).is_empty());
+        record.set_flags(0);
+        record.set_mtid(1);
+        assert!(alignments(&record).is_empty());
     }
 
     #[test]

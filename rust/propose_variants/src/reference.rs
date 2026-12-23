@@ -143,6 +143,17 @@ impl CachedReference {
         Ok(&self.bases[offset..offset + interval.len() as usize])
     }
 
+    /// Whether the reference has one of the reads' contigs
+    pub fn has_contig(&self, contig: usize) -> bool {
+        self.reference.has_contig(contig)
+    }
+
+    /// The bases of an interval, which must lie within its contig, fetched by themselves, leaving the cached block as
+    /// it is: for scattered queries away from the loci the block follows
+    pub fn bases_uncached(&mut self, interval: &Interval) -> Result<Vec<u8>> {
+        self.reference.bases(interval)
+    }
+
     pub fn contig_length(&self, contig: usize) -> i64 {
         self.reference.contig_length(contig)
     }
