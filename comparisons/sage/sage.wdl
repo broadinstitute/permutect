@@ -5,21 +5,31 @@ version 1.0
 # annotates the calls and filters those in Hartwig's panel of normals or common in gnomAD:
 #   1. SplitIntervals splits the calling intervals, minus the masks, into shards of about equal territory.
 #   2. SliceReads streams the reads overlapping each shard, padded, from the bucket into a small BAM, so that no task
-#      localizes a whole BAM, and adds the mate CIGAR (MC) tags that SAGE needs if the reads have none.  SAGE then calls
-#      each shard's span on each contig.
-#   3. MergeVCFs merges the shards' VCFs.  In tumor-normal runs, Tinc then runs SAGE's tumor-in-normal contamination
-#      (TINC) analysis on the merged VCF, which recovers somatic variants filtered for evidence in a contaminated
-#      normal.  SAGE does this itself after calling when given -run_tinc; here it runs once on the whole VCF, so that the
-#      fit sees every shard's variants, as it would without scattering.
+#      localizes a whole BAM, and adds the mate CIGAR (MC) tags that SAGE needs if the reads have none.  Given REDUX's
+#      microsatellite resources, ReduxModels measures each sample's base quality recalibration (BQR) table and
+#      microsatellite jitter model on all of its slices (below).  SAGE then calls each shard's span on each contig.
+#   3. MergeVCFs merges the shards' VCFs.  In tumor-normal runs on genomes, Tinc then runs SAGE's tumor-in-normal
+#      contamination (TINC) analysis on the merged VCF, which recovers somatic variants filtered for evidence in a
+#      contaminated normal.  SAGE does this itself after calling when given -run_tinc; here it runs once on the whole
+#      VCF, so that the fit sees every shard's variants, as it would without scattering.
 #   4. Pave annotates the calls and adds Hartwig's panel-of-normals and gnomAD filters.  RestrictToIntervals keeps the
 #      records within the intervals, minus the masks, and Concordance optionally evaluates them against a truth VCF.
 # The read slices are intermediate outputs as large as the BAMs, so on Terra run with "Delete intermediate outputs".
 #
-# SAGE calls only on chromosomes 1-22, X, Y and the mitochondrion, and its calling is tiered: most sensitive at known
-# cancer hotspots, then in the coding regions of a cancer gene panel, then in a high-confidence BED (GIAB NA12878's), and
-# least sensitive elsewhere.  Hartwig runs SAGE on BAMs processed by its REDUX, which writes the base quality
-# recalibration and microsatellite jitter files SAGE reads beside each BAM.  These BAMs have no such files, so SAGE runs
-# without base quality recalibration and with its default jitter model (-skip_bqr -skip_msi_jitter).
+# SAGE calls only on chromosomes 1-22, X, Y and, on genomes, the mitochondrion, and its calling is tiered: most
+# sensitive at known cancer hotspots, then in the coding regions of a cancer gene panel, then in a high-confidence BED
+# (GIAB NA12878's), and least sensitive elsewhere.  Hartwig runs SAGE on BAMs processed by its REDUX, which re-marks
+# duplicates, unmaps reads in problematic regions and measures each sample's BQR table and jitter model, which SAGE
+# reads.  Here REDUX only measures them (-bqr_jitter_msi_only: no duplicate marking or unmapping, no BAM written; reads
+# already marked as duplicates are skipped), so that SAGE sees the same reads as other callers.  REDUX needs MC tags, so
+# it measures them on the slices, which hold the reads SAGE calls from.  Without REDUX's resources, SAGE runs without
+# base quality recalibration and with its default jitter model (-skip_bqr -skip_msi_jitter).  As in oncoanalyser, REDUX
+# also predicts from the tumor's jitter model, not the normal's, whether the tumor is microsatellite unstable (MSI), and
+# SAGE calls the indels in an MSI tumor's microsatellites with its MSI settings.
+#
+# Exomes (is_exome) run as Hartwig runs targeted sequencing (oncoanalyser --mode targeted): SAGE in its high-depth mode,
+# REDUX's BQR over all regions and its MSI prediction with panel error rates, and no TINC.  Only the panel's artefact
+# panel of normals for PAVE is missing: Hartwig builds it from at least 20 samples of the panel.
 workflow Sage {
     input {
         # The reference the reads were aligned to, and its index and sequence dictionary, in the same bucket directory.
@@ -38,8 +48,7 @@ workflow Sage {
         # Without normal_bam the run is tumor-only regardless.
         Boolean tumor_only = false
 
-        # SAGE has no exome mode (its high-depth mode is for targeted panels), so is_exome only sets the default number
-        # of shards
+        # whether the reads are an exome's, which run in Hartwig's targeted mode (above) with, by default, 4 shards
         Boolean is_exome = false
 
         # the genomic intervals to call, minus the masks, as files that GATK accepts with -L and -XL, such as .interval_list
@@ -58,6 +67,12 @@ workflow Sage {
         Array[File] gnomad               # 37: dna/variants/gnomad_variants_v37.csv.gz; 38: the files of dna/variants/gnomad/
         File clinvar_vcf                 # dna/variants/clinvar.<version>.vcf.gz
         File mappability_bed             # dna/variants/mappability_150.<version>.bed.gz
+        # REDUX's, for each sample's BQR table and jitter model; without msi_jitter_sites, SAGE runs without them
+        File? msi_jitter_sites           # dna/variants/msi_jitter_sites.<version>.tsv.gz
+        File? msi_model_coefficients     # dna/variants/ms_model_coefficients.hmf_wgs.tsv
+        File? msi_model_error_rates      # dna/variants/ms_model_error_rates.hmf_wgs.tsv
+        # the error rates for targeted sequencing: oncoanalyser's default for a panel without its own, on Illumina
+        File? msi_model_error_rates_panel  # dna/variants/ms_model_error_rates.tso500.37.tsv (for 37 and 38)
 
         # the number of shards, by default 4 for exomes and 24 for genomes.  On Terra, a 24-shard tumor-normal genome cost
         # slightly less than a 12-shard one: fewer shards save their tasks' startup, but each task's disk holds its
@@ -84,6 +99,8 @@ workflow Sage {
         # SAGE 5.0.2 and PAVE 1.9.1, Bioconda's images by digest
         String sage_docker = "quay.io/biocontainers/hmftools-sage@sha256:df9138b42d1bb89f34b494b83859840c288c86873b54115e81443ed4c3d682e8"
         String pave_docker = "quay.io/biocontainers/hmftools-pave@sha256:928642150e8601019ddad5e4e75124385a812b97473b43991aa3ccdf685a6ecc"
+        # REDUX 2.0.7, the version nf-core/oncoanalyser pairs with SAGE 5.0.2
+        String redux_docker = "quay.io/biocontainers/hmftools-redux@sha256:8767658b3385045cab41f3ed429ffbba14b23e166dead30e2a52f4df92a9ceb9"
         String? gcs_project_for_requester_pays
     }
 
@@ -98,6 +115,10 @@ workflow Sage {
     File? intervals_hack = if select_first([intervals, ""]) == "" then NONE else intervals
     File? masks_hack = if select_first([masks, ""]) == "" then NONE else masks
     File? truth_vcf_hack = if select_first([truth_vcf, ""]) == "" then NONE else truth_vcf
+    File? msi_jitter_sites_hack = if select_first([msi_jitter_sites, ""]) == "" then NONE else msi_jitter_sites
+    File? msi_model_coefficients_hack = if select_first([msi_model_coefficients, ""]) == "" then NONE else msi_model_coefficients
+    File? msi_model_error_rates_hack = if select_first([msi_model_error_rates, ""]) == "" then NONE else msi_model_error_rates
+    File? msi_model_error_rates_panel_hack = if select_first([msi_model_error_rates_panel, ""]) == "" then NONE else msi_model_error_rates_panel
     String? gcs_project_for_requester_pays_hack = if select_first([gcs_project_for_requester_pays, ""]) == "" then NONE else gcs_project_for_requester_pays
 
     Boolean tumor_only_mode = tumor_only || !defined(normal_bam_hack)
@@ -145,17 +166,59 @@ workflow Sage {
                     gatk_docker = gatk_docker
             }
         }
+    }
 
+    # REDUX's models of each sample, measured on all of its slices: REDUX needs the mate CIGAR tags that only the slices
+    # are sure to have.  It predicts MSI only given both model files, and only for the tumor.
+    if (defined(msi_jitter_sites_hack)) {
+        call ReduxModels as ReduxTumor {
+            input:
+                reads = SliceTumor.slice,
+                reads_indices = SliceTumor.slice_index,
+                name = "tumor",
+                ref_fasta = ref_fasta,
+                ref_fai = ref_fai,
+                ref_dict = ref_dict,
+                ref_genome_version = ref_genome_version,
+                msi_jitter_sites = select_first([msi_jitter_sites_hack]),
+                msi_model_coefficients = msi_model_coefficients_hack,
+                msi_model_error_rates = if is_exome then msi_model_error_rates_panel_hack else msi_model_error_rates_hack,
+                bqr_use_all_regions = is_exome,
+                redux_docker = redux_docker
+        }
+
+        if (!tumor_only_mode) {
+            call ReduxModels as ReduxNormal {
+                input:
+                    reads = select_all(SliceNormal.slice),
+                    reads_indices = select_all(SliceNormal.slice_index),
+                    name = "normal",
+                    ref_fasta = ref_fasta,
+                    ref_fai = ref_fai,
+                    ref_dict = ref_dict,
+                    ref_genome_version = ref_genome_version,
+                    msi_jitter_sites = select_first([msi_jitter_sites_hack]),
+                    bqr_use_all_regions = is_exome,
+                    redux_docker = redux_docker
+            }
+        }
+    }
+    # every sample's REDUX files, or none
+    Array[File] redux_files = flatten(select_all([ReduxTumor.model_files, ReduxNormal.model_files]))
+
+    scatter (shard_index in range(length(SplitIntervals.shards))) {
         call SageShard {
             input:
                 ref_fasta = ref_fasta,
                 ref_fai = ref_fai,
                 ref_dict = ref_dict,
                 shard = SplitIntervals.shards[shard_index],
-                tumor_reads = SliceTumor.slice,
-                tumor_reads_index = SliceTumor.slice_index,
-                normal_reads = SliceNormal.slice,
-                normal_reads_index = SliceNormal.slice_index,
+                tumor_reads = SliceTumor.slice[shard_index],
+                tumor_reads_index = SliceTumor.slice_index[shard_index],
+                normal_reads = SliceNormal.slice[shard_index],
+                normal_reads_index = SliceNormal.slice_index[shard_index],
+                redux_files = redux_files,
+                targeted = is_exome,
                 hotspots = hotspots,
                 driver_gene_panel = driver_gene_panel,
                 high_confidence_bed = high_confidence_bed,
@@ -176,7 +239,8 @@ workflow Sage {
             gatk_docker = gatk_docker
     }
 
-    if (!tumor_only_mode) {
+    # oncoanalyser runs TINC on whole genomes only
+    if (!tumor_only_mode && !is_exome) {
         call Tinc {
             input:
                 input_vcf = MergeVCFs.merged_vcf,
@@ -236,6 +300,8 @@ workflow Sage {
     output {
         File sage_calls_vcf = RestrictToIntervals.output_vcf
         File sage_calls_vcf_idx = RestrictToIntervals.output_vcf_idx
+        # REDUX's BQR tables, jitter models and MSI predictions, if measured
+        Array[File] redux_model_files = redux_files
 
         File? fn = Concordance.fn
         File? fn_idx = Concordance.fn_idx
@@ -412,6 +478,94 @@ task SliceReads {
     }
 }
 
+# REDUX's base quality recalibration (BQR) table, microsatellite jitter model and MSI prediction for one sample's reads,
+# as they are: with -bqr_jitter_msi_only, REDUX marks no duplicates, unmaps no reads and writes no BAM, and it skips
+# reads marked as duplicates, secondary or supplementary, and those with mapping quality below 50.  REDUX exits if the
+# reads have no mate CIGAR (MC) tags, which SliceReads adds.
+task ReduxModels {
+    input {
+        # a sample's reads, eg in several BAMs that hold different regions
+        Array[File] reads
+        Array[File] reads_indices
+        # the sample's name in SAGE ("tumor" or "normal"), which names REDUX's files
+        String name
+        # REDUX reads the sequence dictionary beside the reference
+        File ref_fasta
+        File ref_fai
+        File ref_dict
+        String ref_genome_version
+        File msi_jitter_sites
+        File? msi_model_coefficients
+        File? msi_model_error_rates
+        # targeted sequencing: BQR over all of the reads' regions.  (REDUX does so anyway when the reads are much
+        # smaller than a genome's.)
+        Boolean bqr_use_all_regions = false
+
+        String redux_docker
+        Int cpu = 8
+        Int mem_gb = 16
+        Int preemptible = 3
+        Int max_retries = 1
+        String cpu_platform = "Intel Ice Lake"
+    }
+
+    # An SSD of any size has a persistent disk's baseline throughput.
+    Int disk_gb = ceil(size(reads, "GB") + size(ref_fasta, "GB")) + 20
+
+    command <<<
+        set -euo pipefail
+
+        # record the memory in use every 10 seconds, to report the peak
+        (while true; do awk '/^MemTotal/ {t = $2} /^MemAvailable/ {a = $2} END {print int((t - a) / 1024)}' /proc/meminfo >> memory_mb.txt; sleep 10; done) &
+        monitor_pid=$!
+
+        # REDUX reads each BAM's index beside it, and takes the BAMs as a comma-separated list
+        reads=(~{sep=' ' reads})
+        indices=(~{sep=' ' reads_indices})
+        inputs=()
+        for i in "${!reads[@]}"; do
+            ln -s ${reads[$i]} ~{name}.$i.bam
+            ln -s ${indices[$i]} ~{name}.$i.bam.bai
+            inputs+=(~{name}.$i.bam)
+        done
+        input_bams=$(IFS=,; echo "${inputs[*]}")
+
+        mkdir redux
+        start=$(date +%s)
+        redux -Xmx~{mem_gb * 1000 - 2000}m \
+            -sample ~{name} \
+            -input_bam $input_bams \
+            -ref_genome ~{ref_fasta} \
+            -ref_genome_version ~{ref_genome_version} \
+            -ref_genome_msi_file ~{msi_jitter_sites} \
+            ~{"-msi_model_coefficients " + msi_model_coefficients} \
+            ~{"-msi_model_error_rates " + msi_model_error_rates} \
+            ~{if bqr_use_all_regions then "-bqr_use_all_regions" else ""} \
+            -bqr_jitter_msi_only \
+            -threads ~{cpu} \
+            -output_dir redux/
+        echo "REDUX: $(( $(date +%s) - start )) s"
+        ls -l redux
+
+        kill $monitor_pid
+        echo "peak memory in use: $(sort -n memory_mb.txt | tail -n 1) MB of ~{mem_gb} GB"
+    >>>
+
+    runtime {
+        docker: redux_docker
+        memory: mem_gb + " GB"
+        disks: "local-disk " + disk_gb + " SSD"
+        cpu: cpu
+        cpuPlatform: cpu_platform
+        preemptible: preemptible
+        maxRetries: max_retries
+    }
+
+    output {
+        Array[File] model_files = glob("redux/~{name}.redux.*")
+    }
+}
+
 # SAGE on one shard's regions, or on the whole genome
 task SageShard {
     input {
@@ -424,6 +578,10 @@ task SageShard {
         File tumor_reads_index
         File? normal_reads
         File? normal_reads_index
+        # REDUX's files for the samples ("tumor", "normal"), or none
+        Array[File] redux_files = []
+        # targeted sequencing, as oncoanalyser runs it: SAGE's high-depth mode, without the mitochondrion or TINC
+        Boolean targeted = false
         File hotspots
         File driver_gene_panel
         File high_confidence_bed
@@ -459,16 +617,26 @@ task SageShard {
         if [ -n "~{normal_reads}" ]; then
             ln -s ~{normal_reads} normal.bam
             ln -s ~{normal_reads_index} normal.bam.bai
+            normal_args=(-reference normal -reference_bam normal.bam)
             # Unlike -run_tinc, this keeps the variants with up to 10 reads of evidence in the normal for the TINC
             # analysis of the merged VCF, which hard-filters those still filtered with more than 3.
-            normal_args=(-reference normal -reference_bam normal.bam -filtered_max_germline_alt_support 10)
+            if [ "~{targeted}" = "false" ]; then normal_args+=(-filtered_max_germline_alt_support 10); fi
         fi
+        mode_args=(-include_mt)
+        if [ "~{targeted}" = "true" ]; then mode_args=(-high_depth_mode); fi
         mkdir ensembl_data
         for file in ~{sep=' ' ensembl_data}; do ln -s $file ensembl_data/; done
+        # SAGE reads each sample's BQR table and jitter model from one directory, by sample name
+        model_args=(-skip_bqr -skip_msi_jitter)
+        if [ -n "~{sep=' ' redux_files}" ]; then
+            mkdir redux
+            for file in ~{sep=' ' redux_files}; do ln -s $file redux/; done
+            model_args=(-jitter_bqr_dir redux)
+        fi
 
         # The shards' spans on a contig, from the start of their first interval to the end of their last, don't overlap.
-        # SAGE takes regions as contig:start-end, separated by ';', and calls only on chromosomes 1-22, X, Y and the
-        # mitochondrion.
+        # SAGE takes regions as contig:start-end, separated by ';', and calls only on chromosomes 1-22, X, Y and, with
+        # -include_mt, the mitochondrion.
         regions=$(awk '!/^@/ && $1 ~ /^(chr)?([1-9]|1[0-9]|2[0-2]|X|Y|M|MT)$/ {
                 if (!($1 in start)) {contigs[++n] = $1; start[$1] = $2}
                 if ($3 > end[$1]) end[$1] = $3
@@ -486,8 +654,8 @@ task SageShard {
             -driver_gene_panel ~{driver_gene_panel} \
             -high_confidence_bed ~{high_confidence_bed} \
             -ensembl_data_dir ensembl_data \
-            -include_mt \
-            -skip_bqr -skip_msi_jitter \
+            "${mode_args[@]}" \
+            "${model_args[@]}" \
             -specific_regions "$regions" \
             -threads ~{cpu} \
             ~{extra_args} \
@@ -570,6 +738,9 @@ task Tinc {
     }
 
     Int disk_gb = ceil(3 * size(input_vcf, "GB") + size(ref_fasta, "GB") + size(pon, "GB") + size(gnomad, "GB")) + 10
+    # The Java heap leaves 1.5 GB of the VM for the JVM's own memory up to 16 GB, and 15% above: on deep, low-VAF genomes
+    # (SMaHT's COLO829BLT50) TINC needed over 30 GB, and a 30.5 GB heap in 32 GB got the JVM killed by the kernel.
+    Int heap_mb = if mem_gb > 16 then mem_gb * 850 else mem_gb * 1000 - 1500
 
     command <<<
         set -euo pipefail
@@ -586,7 +757,7 @@ task Tinc {
         # TINC writes sage.tinc.vcf.gz beside its input
         ln -s ~{input_vcf} sage.vcf.gz
         ln -s ~{input_vcf_idx} sage.vcf.gz.tbi
-        java -Xmx~{mem_gb * 1000 - 1500}m -cp $(ls /usr/local/share/hmftools-sage-*/sage.jar) com.hartwig.hmftools.sage.tinc.TincAnalyser \
+        java -Xmx~{heap_mb}m -cp $(ls /usr/local/share/hmftools-sage-*/sage.jar) com.hartwig.hmftools.sage.tinc.TincAnalyser \
             -input_vcf ./sage.vcf.gz \
             -tumor tumor -reference normal \
             -ref_genome ~{ref_fasta} \
