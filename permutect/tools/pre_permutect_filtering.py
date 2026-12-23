@@ -48,12 +48,14 @@ ALLELE_DEPTHS_FORMAT_KEY = "AD"
 
 # Mitochondria mode's NUMT filter.  Nuclear copies of mtDNA (NUMTs) map to chrM, and a NUMT allele's reads have mates or
 # parts of split alignments on the nuclear chromosome around it: propose_variants' ADOC counts each allele's reads with
-# an alignment on another contig.  True alleles that a NUMT of the reference shares send reads there too (up to 30% near
-# the D-loop), and so do their sites' ref reads, so an alt allele is filtered if its share of such reads exceeds its ref
-# allele's by NUMT_MIN_EXCESS_SHARE, with at least NUMT_MIN_READS of them, and if that many would be unlikely (a binomial
-# p-value less than NUMT_MAX_P_VALUE) at the ref allele's share.  NUMT reads can't be most of a site's reads, and a
-# homoplasmy has no ref reads to compare with, so an allele of allele fraction NUMT_MAX_ALLELE_FRACTION or more isn't
-# filtered.  On 89 chrM datasets (MD-64) this filtered 91 alleles, none of them among the 3,165 true ones.
+# an alignment on another contig, but not one onto low-complexity reference, such as the poly-G tract where reads
+# without signal align at a rate that differs between runs (MD-76).  True alleles that a NUMT of the reference shares
+# send reads there too (up to 30% near the D-loop), and so do their sites' ref reads, so an alt allele is filtered if
+# its share of such reads exceeds its ref allele's by NUMT_MIN_EXCESS_SHARE, with at least NUMT_MIN_READS of them, and
+# if that many would be unlikely (a binomial p-value less than NUMT_MAX_P_VALUE) at the ref allele's share.  NUMT reads
+# can't be most of a site's reads, and a homoplasmy has no ref reads to compare with, so an allele of allele fraction
+# NUMT_MAX_ALLELE_FRACTION or more isn't filtered.  On 89 chrM datasets (MD-64) this filtered 91 alleles, none of them
+# among the 3,165 true ones.
 NUMT_FILTER = "numt"
 OTHER_CONTIG_DEPTHS_FORMAT_KEY = "ADOC"
 NUMT_MIN_READS = 3

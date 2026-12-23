@@ -136,7 +136,11 @@ filtered if at least 3 of its reads do, their share of its reads is at least 0.1
 many would be unlikely (a binomial p-value less than 0.001) at the ref allele's share.  The ref allele is the baseline
 because the NUMTs of the reference draw some reads of the chrM alleles they carry, true ones included, and of the sites
 around them.  A NUMT's alleles more than a fragment's length from both of its ends have no such reads, so the filter
-misses those of NUMTs longer than about a kilobase.
+misses those of NUMTs longer than about a kilobase.  `ADOC` leaves out alignments onto low-complexity reference (the
+most common base at least 80% of the alignment's reference bases; for a mate, as many bases as the read has): reads
+that a two-color instrument got no signal from read as all Gs and align to a long G tract (GRCh38's
+chr2:32,916,200-32,916,600), at a rate that differs between sequencing runs, so they say nothing about where a fragment
+came from.
 
 `--mitochondria-base-counts` writes a table of the counts of A, C, G and T at every locus, in the tumor's bases of at
 least Q20 in reads of mapping quality at least 20 (leaving out most NUMT reads), from which

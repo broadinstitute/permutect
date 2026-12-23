@@ -3,6 +3,7 @@
 pub mod cigar;
 pub mod clipping;
 pub mod fragment;
+pub mod other_contigs;
 
 use std::cmp::Ordering;
 
@@ -51,9 +52,10 @@ pub struct Read {
     /// the first and last aligned positions before [`clipping::revert_soft_clipped_bases`] turned the read's soft
     /// clips into aligned bases, as GATK records them in the os and oe tags, or `None` if no soft clips were reverted
     pub original_alignment: Option<(i64, i64)>,
-    /// whether one of the alignments of the read's SA tag, the other parts of a split (chimeric) alignment, is on
-    /// another contig
-    pub has_split_alignment_on_other_contig: bool,
+    /// the alignments of the read's fragment on other contigs: its mate's, and the other parts of its split (chimeric)
+    /// alignment from its SA tag, less those onto low-complexity reference once
+    /// [`other_contigs::drop_low_complexity_alignments`] drops them
+    pub other_contig_alignments: Box<[Interval]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -135,10 +137,7 @@ impl Read {
     /// Is part of the read's fragment aligned to another contig: its mate, or a part of a split alignment?  The reads
     /// of nuclear DNA that resembles another contig, such as a NUMT's reads mapped to chrM, often are.
     pub fn has_alignment_on_other_contig(&self) -> bool {
-        self.has_split_alignment_on_other_contig
-            || (self.is_paired()
-                && !self.mate_is_unmapped()
-                && self.mate_contig.is_some_and(|mate| mate != self.contig))
+        !self.other_contig_alignments.is_empty()
     }
 
     /// Is this the read of its pair whose strand matches the fragment's first strand, as orientation artifacts see it?
@@ -258,7 +257,7 @@ pub mod testing {
             sample: 0,
             read_group: 0,
             original_alignment: None,
-            has_split_alignment_on_other_contig: false,
+            other_contig_alignments: Box::default(),
         }
     }
 
@@ -312,24 +311,5 @@ mod tests {
         // a long fragment doesn't read into the adaptor
         let long = paired_read("l", 100, "60M", &[b'A'; 60], false, 300, 260);
         assert_eq!(long.reads_into_adaptor(), None);
-    }
-
-    #[test]
-    fn alignments_on_other_contigs() {
-        let unpaired = read("u", 100, "30M", &[b'A'; 30]);
-        assert!(!unpaired.has_alignment_on_other_contig());
-        let mut split = unpaired.clone();
-        split.has_split_alignment_on_other_contig = true;
-        assert!(split.has_alignment_on_other_contig());
-
-        let pair = paired_read("p", 100, "30M", &[b'A'; 30], false, 200, 130);
-        assert!(!pair.has_alignment_on_other_contig());
-        let mut mate_elsewhere = pair.clone();
-        mate_elsewhere.mate_contig = Some(1);
-        assert!(mate_elsewhere.has_alignment_on_other_contig());
-        // an unmapped mate has no alignment, wherever the aligner placed it
-        let mut unmapped_mate = mate_elsewhere.clone();
-        unmapped_mate.flags |= super::flags::MATE_UNMAPPED;
-        assert!(!unmapped_mate.has_alignment_on_other_contig());
     }
 }

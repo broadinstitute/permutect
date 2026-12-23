@@ -646,14 +646,12 @@ mod tests {
 
     #[test]
     fn reads_with_alignments_on_other_contigs_are_counted_by_best_allele() {
-        // six reads: two ref, one of whose mates is on another contig; three alt, one with its mate and one with part of
-        // its split alignment on another contig; and an uninformative one, whose mate is on another contig
+        // six reads: two ref, one of which has an alignment on another contig; three alt, two of which have one; and an
+        // uninformative one, which has one
         let mut reads: Vec<Read> = (0..6).map(|n| read(&format!("read{n}"), 1, "30M", &[b'A'; 30])).collect();
-        for n in [1, 3, 5] {
-            reads[n].flags = crate::read::flags::PAIRED;
-            reads[n].mate_contig = Some(1);
+        for n in [1, 3, 4, 5] {
+            reads[n].other_contig_alignments = Box::new([Interval::new(1, 100, 129)]);
         }
-        reads[4].has_split_alignment_on_other_contig = true;
         let reads: Vec<Arc<Read>> = reads.into_iter().map(Arc::new).collect();
         let fragments = reads.iter().map(|read| Fragment::from_reads(vec![read.clone()])).collect();
         let alleles = || vec![SiteAllele::reference(b"A".to_vec()), SiteAllele::alt(b"C".to_vec())];
