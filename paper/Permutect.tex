@@ -215,6 +215,16 @@ Before scoring any of them, we set aside 35 datasets that played no part in deve
   \label{fig:mito-heldout}
 \end{figure*}
 
+\subsection*{CASTLE cell lines}
+The CASTLE study\cite{deepsomatic} sequenced cancer cell lines and their matched normal lines with Illumina, PacBio HiFi, and Oxford Nanopore, mostly from one DNA extraction per line.  For five of the pairs, we built chrM truth for each line from its HiFi and Nanopore reads, by our GIAB and CEPH rules with Nanopore in place of AVITI, fixed before any of these lines was built, and scored CASTLE's Illumina genomes of the ten lines against it from 1\% (Figure~\ref{fig:mito-castle}).  A cancer line's chrM can drift from its normal line's in culture, so each line has its own truth.  [TODO: the preceding paragraph is AI-generated and needs to be rewritten.]
+
+\begin{figure*}[tbp]
+  \centering
+  \includegraphics[scale=0.98]{Figures/report/mito-castle.pdf}
+  \caption{\textbf{\reporttitle{mito-castle}.} \reportcaption{mito-castle} \reportmissing{mito-castle}}
+  \label{fig:mito-castle}
+\end{figure*}
+
 \subsection*{MitoHPC's simulated benchmark}
 MitoHPC's authors\cite{mitohpc} ship a simulated benchmark with it: 30 samples of 2$\times$151 bp reads at about 100x chrM depth, with heteroplasmies at 16\% (Figure~\ref{fig:mito-simulated}).  Every simulated base has quality 20, below the minimum of 24 that mity requires, so mity calls nothing.
 
