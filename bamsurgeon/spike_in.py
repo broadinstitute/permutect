@@ -21,7 +21,8 @@ probability max(0, 2 VAF - 1) and unphased molecules with probability VAF.
 
 * SNVs are edited in place: the base becomes ALT in every record of a mutant molecule that covers the site, aligned or
   soft-clipped, unless the original base was a sequencing error.  Alignments, MAPQ and base qualities are unchanged;
-  NM, MD and AS are updated.  Nothing is realigned, so this works for any aligner.
+  NM, MD and AS are updated.  Nothing is realigned, so this works for any aligner.  With --realign-snvs, the mutant
+  molecules are instead realigned like those of indels (below), so that MAPQ and placement react to the new base.
 * Indels change the reads.  Each read of a mutant molecule keeps its 5' end and reads through the indel, so it gains
   reference bases at its 3' end (deletions) or loses them (insertions); every base keeps its own quality.  The mutant
   pairs are then realigned in one bwa mem run with the options of the original alignment and fixed insert-size
@@ -32,6 +33,23 @@ Sites with a germline variant within 5 bp (or a germline indel within 10 bp) are
 somatic allele.  So are poorly mapped sites (CallableLoci's POOR_MAPPING_QUALITY: more than 10% of at least 10 reads
 with MAPQ <= 20), whose spiked reads Mutect2 would mostly ignore.  Each site's molecules are claimed once, so no read
 carries two spiked mutations.
+
+Haplotype mode (--germline-haplotypes, --haplotype-regions), for highly polymorphic genes such as HLA's
+-----------------------------------------------------------------------------------------------------
+There germline variants come every 10-30 bp, so the 5 bp rule would skip most sites, and the polymorphic ones above
+all.  Given the base sample's phased germline variants (the first sample of a VCF with phased GTs, e.g. from long
+reads), complete within --haplotype-regions, a site inside those regions
+* gets a random mutant haplotype, 1 or 2 in GT order.  Each molecule goes to the haplotype of at least 80% of its bases
+  at the heterozygous SNVs; molecules of the mutant haplotype are mutant with probability min(1, 2 VAF), the other
+  haplotype's with probability max(0, 2 VAF - 1) (never at VAF <= 0.5), and unassigned ones (no het seen) with
+  probability VAF.  Molecules whose alleles conflict are never mutant: they are most likely reads of a paralog placed
+  here, which a real mutation would not be on;
+* is skipped only if a germline variant of either haplotype overlaps the event (from its left-aligned anchor through
+  its last reference base, and through the inserted length of an insertion), or, for an indel, if the mutant haplotype
+  has a germline indel within 10 bp.  The 5 bp rule and the poor-mapping rule don't apply;
+* has its indel reads extended with the mutant haplotype's bases instead of the reference's.
+The truth VCF gives the mutant haplotype (HAP) and its germline alleles within 50 bp (GERMLINE_50BP), so that a scorer
+can recognize the somatic allele merged with nearby germline alleles of its haplotype.
 """
 import argparse
 import bisect
@@ -50,6 +68,8 @@ import pysam
 
 COMPLEMENT = str.maketrans('ACGTNacgtn', 'TGCANtgcan')
 SOFT_CLIP, HARD_CLIP = 4, 5
+CONFLICTING = 'conflicting'
+EXTENSION_MARGIN = 200
 
 
 def rc(seq):
@@ -434,12 +454,15 @@ def edit_snv(read, site, fasta, scores):
     return True
 
 
-def indel_read(read, site, fasta):
+def indel_read(read, site, fasta, extension=None):
     """The read a mutant molecule would give: same 5' end, reading through the indel.  Returns (sequence,
     qualities, OQ) in sequencing orientation, or None if the read can't be rebuilt.  Bases keep their own
-    qualities; bases the read gains past its 3' end come from the reference with the qualities of its last cycles."""
+    qualities; bases the read gains past its 3' end come with the qualities of its last cycles from
+    extension(contig, start, end), the molecule's sequence over a reference span (default: the reference's)."""
     if has_hard_clip(read) or read.query_qualities is None:
         return None
+    if extension is None:
+        extension = fasta.fetch
     seq, quals = read.query_sequence, list(read.query_qualities)
     oq = read.get_tag('OQ') if read.has_tag('OQ') else None
     lead, trail = soft_clips(read)
@@ -473,14 +496,16 @@ def indel_read(read, site, fasta):
             following = max(t[0] for t in tokens if t[0] is not None) + 1
             if site.type == 'DEL' and site.anchor < following <= site.anchor + site.deleted_length:
                 following = site.anchor + site.deleted_length + 1  # the read ended inside the deletion
-            ext = fasta.fetch(read.reference_name, following, min(contig_length, following + k)).upper().ljust(k, 'N')
+            # (a margin past k, so that germline deletions of a haplotype extension can't leave it short)
+            ext = extension(read.reference_name, following, min(contig_length, following + k + EXTENSION_MARGIN))
+            ext = ext[:k].upper().ljust(k, 'N')
             tokens += [(following + i, ext[i], quals[n - k + i], oq[n - k + i] if oq else None) for i in range(k)]
     else:  # 5' end on the right: trim or extend on the left
         if k < 0:
             tokens = tokens[-k:]
         elif k > 0:
             first = min(t[0] for t in tokens if t[0] is not None)
-            ext = fasta.fetch(read.reference_name, max(0, first - k), first).upper().rjust(k, 'N')
+            ext = extension(read.reference_name, max(0, first - k - EXTENSION_MARGIN), first)[-k:].upper().rjust(k, 'N')
             tokens = [(first - k + i, ext[i], quals[i], oq[i] if oq else None) for i in range(k)] + tokens
     new_seq = ''.join(t[1] for t in tokens)
     new_quals = [t[2] for t in tokens]
@@ -488,6 +513,19 @@ def indel_read(read, site, fasta):
     if read.is_reverse:
         return rc(new_seq), new_quals[::-1], (new_oq[::-1] if oq else None)
     return new_seq, new_quals, new_oq
+
+
+def snv_read(read, site):
+    """A covering read of a mutant molecule with the SNV, for realignment: (sequence, qualities, OQ) in sequencing
+    orientation, or None if its base there isn't the reference base (a sequencing error, which it keeps)."""
+    qpos, _ = query_position(read, site.anchor)
+    seq = read.query_sequence
+    if qpos is None or seq is None or seq[qpos].upper() != site.ref:
+        return None
+    seq, quals, oq = sequencing_orientation(read)
+    i = len(seq) - 1 - qpos if read.is_reverse else qpos
+    alt = rc(site.alt) if read.is_reverse else site.alt
+    return seq[:i] + alt + seq[i + 1:], quals, oq
 
 
 def sequencing_orientation(read):
@@ -569,6 +607,107 @@ def phase_molecules(observations):
     return haps
 
 
+def assign_haplotypes(observations, min_agreement=0.8):
+    """{molecule: {het: haplotype of the observed allele}} -> {molecule: (0, haplotype), None or CONFLICTING} when the
+    phase is known (haplotype mode): a molecule goes to the haplotype of at least min_agreement of its observed alleles;
+    one with no observed allele is unassigned (None), and one with more disagreement is CONFLICTING."""
+    haps = {}
+    for m, obs in observations.items():
+        n, second = len(obs), sum(obs.values())
+        if not n:
+            haps[m] = None
+        elif max(second, n - second) >= min_agreement * n:
+            haps[m] = (0, int(second > n - second))
+        else:
+            haps[m] = CONFLICTING
+    return haps
+
+
+class GermlineHaplotypes:
+    """Haplotype mode: the base sample's phased germline variants (every non-reference genotype of the first sample of
+    a VCF, with its two alleles in GT order) and the regions where they describe its haplotypes completely."""
+
+    def __init__(self, vcf_path, regions_path, fasta):
+        self.fasta = fasta
+        self.regions = defaultdict(list)
+        for contig, start, end in read_intervals(regions_path, fasta):
+            self.regions[contig].append((start, end))
+        self.variants = defaultdict(list)  # contig -> sorted (pos0, ref, (allele of haplotype 1, of haplotype 2))
+        verbosity = pysam.set_verbosity(0)  # read whole: htslib's message about a missing index is noise
+        try:
+            vcf = pysam.VariantFile(vcf_path)
+        finally:
+            pysam.set_verbosity(verbosity)
+        with vcf:
+            for rec in vcf:
+                sample = rec.samples[0]
+                gt = sample.get('GT')
+                if gt is None or len(gt) != 2 or None in gt or gt == (0, 0):
+                    continue
+                alleles = tuple(rec.alleles[g].upper() for g in gt)
+                if not all(re.fullmatch('[ACGTN]+', a) for a in alleles + (rec.ref.upper(),)):
+                    continue  # symbolic or spanning-deletion alleles
+                if gt[0] != gt[1] and not sample.phased:
+                    sys.exit(f'--germline-haplotypes: unphased heterozygous genotype at {rec.contig}:{rec.pos}')
+                self.variants[rec.contig].append((rec.pos - 1, rec.ref.upper(), alleles))
+        for variants in self.variants.values():
+            variants.sort()
+        self.starts = {c: [v[0] for v in vs] for c, vs in self.variants.items()}
+        self.max_ref = {c: max(len(v[1]) for v in vs) for c, vs in self.variants.items()}
+        log(f'haplotype mode: {sum(map(len, self.variants.values()))} germline variants, '
+            f'{sum(len(r) for r in self.regions.values())} regions')
+
+    def contains(self, contig, pos0):
+        regions = self.regions.get(contig, [])
+        i = bisect.bisect_right(regions, (pos0, math.inf)) - 1
+        return i >= 0 and regions[i][0] <= pos0 < regions[i][1]
+
+    def overlapping(self, contig, start, end):
+        """The variants whose reference span overlaps [start, end)."""
+        if contig not in self.starts:
+            return []
+        starts, variants = self.starts[contig], self.variants[contig]
+        i = bisect.bisect_left(starts, start - self.max_ref[contig] + 1)
+        out = []
+        while i < len(variants) and variants[i][0] < end:
+            if variants[i][0] + len(variants[i][1]) > start:
+                out.append(variants[i])
+            i += 1
+        return out
+
+    def het_snvs(self, contig, start, end):
+        """{pos0: (base of haplotype 1, base of haplotype 2)} for the heterozygous SNVs in [start, end), as find_hets
+        gives them."""
+        return {p: a for p, ref, a in self.overlapping(contig, start, end)
+                if len(ref) == len(a[0]) == len(a[1]) == 1 and a[0] != a[1]}
+
+    def conflict(self, site, hap):
+        """Why the site can't take a clean somatic mutation on haplotype hap (0 or 1), or None."""
+        lo = min(site.norm_pos - 1, site.anchor)
+        hi = site.anchor + 1 + max(site.deleted_length, len(site.inserted))
+        if self.overlapping(site.contig, lo, hi):
+            return 'at_germline_variant'
+        if site.type != 'SNV' and any(len(a[hap]) != len(ref) for _, ref, a in self.overlapping(site.contig, lo - 10, hi + 10)):
+            return 'germline_indel_nearby'
+        return None
+
+    def nearby(self, site, hap, flank=50):
+        """Haplotype hap's germline alleles within flank of the event, as POS_REF_ALT."""
+        lo, hi = site.anchor - flank, site.anchor + 1 + site.deleted_length + flank
+        return [f'{p + 1}_{ref}_{a[hap]}' for p, ref, a in self.overlapping(site.contig, lo, hi) if a[hap] != ref]
+
+    def sequence(self, contig, start, end, hap):
+        """Haplotype hap's sequence over the reference span [start, end): the reference with the haplotype's germline
+        alleles that lie wholly inside the span."""
+        out, cur = [], start
+        for p, ref, a in self.overlapping(contig, start, end):
+            if p >= cur and p + len(ref) <= end:
+                out += [self.fasta.fetch(contig, cur, p).upper(), a[hap]]
+                cur = p + len(ref)
+        out.append(self.fasta.fetch(contig, cur, end).upper())
+        return ''.join(out)
+
+
 # ------------------------------------------------------------------------------------------------------------- spike
 
 class Spiker:
@@ -587,8 +726,12 @@ class Spiker:
         self.insert_sizes = InsertSizes()
         self.claimed = set()          # read names already used by a site
         self.output = {}              # record_key -> record, in-place edits and their unchanged companions
-        self.realign = {}             # read name -> {'site', 'reads': {1/2/0: (seq, quals, oq, original primary)}}
+        self.realign = {}             # read name -> {'site', 'reads': {1/2/0: (seq, quals, oq, original primary)},
+                                      #               'changed': read numbers given the variant}
         self.stats = []
+        self.haplotypes = (GermlineHaplotypes(args.germline_haplotypes, args.haplotype_regions, self.fasta)
+                           if args.germline_haplotypes else None)
+        self.site_hap = {}            # site id -> mutant haplotype 0/1, in haplotype mode
 
     # -------------------------------------------------------------------- helpers
 
@@ -688,9 +831,11 @@ class Spiker:
         a = self.args
         rng = random.Random(f'{a.seed}-{site.id}')
         stat = {'id': site.id, 'contig': site.contig, 'pos': site.pos, 'type': site.type, 'ref': site.ref,
-                'alt': site.alt, 'target_vaf': site.vaf, 'status': 'spiked', 'depth': 0, 'low_mapq': 0, 'molecules': 0,
-                'hets': 0, 'phase_blocks': 0, 'phased_molecules': 0, 'hap': '.', 'indel_nearby': 0, 'alt_molecules': 0, 'alt_reads': 0, 'alt_records': 0,
-                'claimed_elsewhere': 0, 'unbuildable': 0}
+                'alt': site.alt, 'target_vaf': site.vaf, 'status': 'spiked', 'mode': 'standard', 'depth': 0, 'low_mapq': 0,
+                'molecules': 0, 'hets': 0, 'phase_blocks': 0, 'phased_molecules': 0, 'hap': '.',
+                'mutant_hap_molecules': 0, 'other_hap_molecules': 0, 'conflicting_molecules': 0,
+                'germline_50bp': 0, 'indel_nearby': 0,
+                'alt_molecules': 0, 'alt_reads': 0, 'alt_records': 0, 'claimed_elsewhere': 0, 'unbuildable': 0}
         self.stats.append(stat)
         if site.contig not in self.header.references:
             stat['status'] = 'contig_not_in_bam'
@@ -700,7 +845,14 @@ class Spiker:
         window = list(self.bam.fetch(site.contig, w0, w1))
         for r in window:
             self.insert_sizes.add(r)
-        reason = self.germline_reason(site, window)
+        haplotype_mode = self.haplotypes is not None and self.haplotypes.contains(site.contig, site.anchor)
+        if haplotype_mode:
+            hap = rng.randint(0, 1)
+            self.site_hap[site.id] = hap
+            stat.update(mode='haplotypes', hap=hap + 1, germline_50bp=len(self.haplotypes.nearby(site, hap)))
+            reason = self.haplotypes.conflict(site, hap)
+        else:
+            reason = self.germline_reason(site, window)
         if reason:
             stat['status'] = reason
             return
@@ -728,30 +880,44 @@ class Spiker:
             stat['status'] = 'no_coverage'
             return
         stat['low_mapq'] = sum(q <= a.low_mapq for q in mapping_qualities)
-        if poor_mapping_quality(mapping_qualities, a.low_mapq, a.max_low_mapq_fraction):
+        if not haplotype_mode and poor_mapping_quality(mapping_qualities, a.low_mapq, a.max_low_mapq_fraction):
             stat['status'] = 'poor_mapping_quality'
             return
 
-        exclude = set(range(site.anchor - 5, site.anchor + max(1, site.deleted_length) + 6))
-        hets = find_hets(self.bam, site.contig, w0, w1, exclude)
+        if haplotype_mode:
+            hets = self.haplotypes.het_snvs(site.contig, w0, w1)
+        else:
+            exclude = set(range(site.anchor - 5, site.anchor + max(1, site.deleted_length) + 6))
+            hets = find_hets(self.bam, site.contig, w0, w1, exclude)
         observations = {}
         for key in keys:
             reads = [r for name in families[key] for r in by_name[name]
                      if not r.is_secondary and not r.is_supplementary and not r.is_unmapped]
             observations[key] = observe_alleles(reads, hets)
-        haps = phase_molecules(observations)
+        haps = assign_haplotypes(observations) if haplotype_mode else phase_molecules(observations)
         stat['hets'] = len(hets)
-        stat['phased_molecules'] = sum(1 for h in haps.values() if h is not None)
+        stat['phased_molecules'] = sum(1 for h in haps.values() if isinstance(h, tuple))
 
-        # the mutant haplotype of each phase block (blocks with no linking molecule have unknown relative phase)
-        mutant_hap = {b: rng.randint(0, 1) for b in sorted({h[0] for h in haps.values() if h is not None})}
+        # the mutant haplotype of each phase block (blocks with no linking molecule have unknown relative phase); in
+        # haplotype mode one block, the known phase
+        if haplotype_mode:
+            mutant_hap = {0: hap}
+        else:
+            mutant_hap = {b: rng.randint(0, 1) for b in sorted({h[0] for h in haps.values() if h is not None})}
         p_same, p_other = min(1.0, 2 * site.vaf), max(0.0, 2 * site.vaf - 1)
 
         def on_mutant_hap(k):
-            return None if haps[k] is None else haps[k][1] == mutant_hap[haps[k][0]]
+            return haps[k][1] == mutant_hap[haps[k][0]] if isinstance(haps[k], tuple) else None
 
-        eligible = [k for k in keys if not (site.type != 'SNV' and self.indel_nearby(site, families[k], covering))]
-        stat['indel_nearby'] = len(keys) - len(eligible)
+        stat['mutant_hap_molecules'] = sum(on_mutant_hap(k) is True for k in keys)
+        stat['other_hap_molecules'] = sum(on_mutant_hap(k) is False for k in keys)
+
+        # haplotype mode: a molecule whose alleles conflict is most likely a paralog's, so never mutant
+        conflicting = {k for k in keys if haps[k] == CONFLICTING}
+        eligible = [k for k in keys if k not in conflicting
+                    and not (site.type != 'SNV' and self.indel_nearby(site, families[k], covering))]
+        stat['conflicting_molecules'] = len(conflicting)
+        stat['indel_nearby'] = len(keys) - len(conflicting) - len(eligible)
         chosen = [k for k in eligible
                   if rng.random() < (site.vaf if on_mutant_hap(k) is None else (p_same if on_mutant_hap(k) else p_other))]
         if len(chosen) < a.min_alt_molecules:
@@ -760,7 +926,8 @@ class Spiker:
             rng.shuffle(same)
             rng.shuffle(unphased)
             chosen += (same + unphased)[:a.min_alt_molecules - len(chosen)]
-        stat['hap'] = mutant_hap.get(0, '.')
+        if not haplotype_mode:
+            stat['hap'] = mutant_hap.get(0, '.')
         stat['phase_blocks'] = len(mutant_hap)
 
         for key in chosen:
@@ -770,7 +937,10 @@ class Spiker:
                 if records is None:
                     stat['unbuildable'] += 1
                     continue
-                changed = self.spike_snv(site, records) if site.type == 'SNV' else self.prepare_indel(site, name, records)
+                if site.type == 'SNV' and not a.realign_snvs:
+                    changed = self.spike_snv(site, records)
+                else:
+                    changed = self.prepare_realignment(site, name, records)
                 if changed:
                     ok = True
                     self.claimed.add(name)
@@ -796,32 +966,37 @@ class Spiker:
                 self.output[record_key(r)] = r
         return changed
 
-    def prepare_indel(self, site, name, records):
-        """Rebuilds the covering reads of one read name for realignment.  Returns the rebuilt primary records, or
-        an empty list if a covering read can't be rebuilt (the molecule is then left alone)."""
+    def prepare_realignment(self, site, name, records):
+        """Rebuilds the covering reads of one read name with the variant, for realignment (indels; SNVs with
+        --realign-snvs).  Returns the rebuilt primary records, or an empty list if a covering indel read can't be
+        rebuilt or no read changed (the molecule is then left alone)."""
+        hap = self.site_hap.get(site.id)
+        extension = None if hap is None else (lambda contig, start, end: self.haplotypes.sequence(contig, start, end, hap))
         primaries = {}
         for r in records:
             if not r.is_secondary and not r.is_supplementary:
                 primaries[1 if r.is_read1 else (2 if r.is_read2 else 0)] = r
-        reads, changed = {}, []
+        reads, changed = {}, {}
         for number, r in primaries.items():
             if r.query_sequence is None or r.query_qualities is None:
                 return []
+            rebuilt = None
             if self.covers(r, site):
-                rebuilt = indel_read(r, site, self.fasta)
-                if rebuilt is None:
+                rebuilt = snv_read(r, site) if site.type == 'SNV' else indel_read(r, site, self.fasta, extension)
+                if rebuilt is None and site.type != 'SNV':
                     return []
-                changed.append(r)
+            if rebuilt is not None:
+                changed[number] = r
                 reads[number] = rebuilt + (r,)
             else:
                 reads[number] = sequencing_orientation(r) + (r,)
         if changed:
-            self.realign[name] = {'site': site, 'reads': reads}
-        return changed
+            self.realign[name] = {'site': site, 'reads': reads, 'changed': set(changed)}
+        return list(changed.values())
 
     # -------------------------------------------------------------------- realignment
 
-    def realign_indel_reads(self, workdir, threads):
+    def realign_reads(self, workdir, threads):
         if not self.realign:
             return []
         paired_fq, single_fq = os.path.join(workdir, 'paired.fq'), os.path.join(workdir, 'single.fq')
@@ -906,29 +1081,33 @@ class Spiker:
 
     # -------------------------------------------------------------------- truth
 
-    def indel_outcomes(self, realigned):
-        """Per site: mutant reads realigned with the indel, without it (e.g. soft-clipped) and moved elsewhere."""
+    def realignment_outcomes(self, realigned):
+        """Per site: the realigned mutant reads with the variant near the site, without it (e.g. soft-clipped) and
+        moved elsewhere."""
         outcome = defaultdict(Counter)
         for rec in realigned:
             if rec.is_secondary or rec.is_supplementary or rec.is_duplicate:
                 continue
-            site = self.realign[rec.query_name]['site']
-            number = 1 if rec.is_read1 else (2 if rec.is_read2 else 0)
-            orig = self.realign[rec.query_name]['reads'].get(number, (None,) * 4)[3]
-            if orig is None or not self.covers(orig, site):
+            job = self.realign[rec.query_name]
+            site = job['site']
+            if (1 if rec.is_read1 else (2 if rec.is_read2 else 0)) not in job['changed']:
                 continue
             if rec.is_unmapped or rec.reference_name != site.contig or abs(rec.reference_start - site.anchor) > 1000:
                 outcome[site.id]['relocated'] += 1
                 continue
-            pos, found = rec.reference_start, False
-            want_op = 2 if site.type == 'DEL' else 1
-            length = site.deleted_length or len(site.inserted)
-            for op, n in rec.cigartuples:
-                if op == want_op and n == length and abs(pos - site.anchor) <= 50 + length:
-                    found = True
-                if op in (0, 2, 3, 7, 8):
-                    pos += n
-            outcome[site.id]['with_indel' if found else 'without_indel'] += 1
+            if site.type == 'SNV':
+                qpos, _ = query_position(rec, site.anchor)
+                found = qpos is not None and rec.query_sequence[qpos].upper() == site.alt
+            else:
+                pos, found = rec.reference_start, False
+                want_op = 2 if site.type == 'DEL' else 1
+                length = site.deleted_length or len(site.inserted)
+                for op, n in rec.cigartuples:
+                    if op == want_op and n == length and abs(pos - site.anchor) <= 50 + length:
+                        found = True
+                    if op in (0, 2, 3, 7, 8):
+                        pos += n
+            outcome[site.id]['with_variant' if found else 'without_variant'] += 1
         return outcome
 
     def write_truth(self, path, outcomes):
@@ -940,13 +1119,18 @@ class Spiker:
                 continue
             s = sites[stat['id']]
             o = outcomes.get(s.id, Counter())
-            stat.update(realigned_with_indel=o['with_indel'], realigned_without_indel=o['without_indel'],
+            stat.update(realigned_with_indel=o['with_variant'], realigned_without_indel=o['without_variant'],
                         relocated=o['relocated'])
             info = (f'SOMATIC;TYPE={s.type};TARGET_VAF={s.vaf:.4g};SPIKED_VAF={stat["alt_reads"] / max(1, stat["depth"]):.4g};'
                     f'ALT_READS={stat["alt_reads"]};DP={stat["depth"]};ALT_MOLECULES={stat["alt_molecules"]};'
                     f'MOLECULES={stat["molecules"]};PHASED_MOLECULES={stat["phased_molecules"]};PHASE_BLOCKS={stat["phase_blocks"]}')
             if s.type != 'SNV':
-                info += f';REALIGNED_WITH_INDEL={o["with_indel"]};RELOCATED={o["relocated"]}'
+                info += f';REALIGNED_WITH_INDEL={o["with_variant"]};RELOCATED={o["relocated"]}'
+            elif self.args.realign_snvs:
+                info += f';RELOCATED={o["relocated"]}'
+            if stat['mode'] == 'haplotypes':
+                germline = self.haplotypes.nearby(s, self.site_hap[s.id])
+                info += f';HAP={stat["hap"]}' + (f';GERMLINE_50BP={",".join(germline)}' if germline else '')
             rows.append((order[s.contig], s.norm_pos, s.norm_ref, s.norm_alt,
                          f'{s.contig}\t{s.norm_pos}\t{s.id}\t{s.norm_ref}\t{s.norm_alt}\t.\tPASS\t{info}\tGT\t0/1\n'))
         rows.sort()
@@ -967,7 +1151,9 @@ class Spiker:
                     ('PHASE_BLOCKS', 1, 'Integer', 'Blocks of germline hets the molecules were phased with; each block has its own random mutant haplotype'),
                     ('PHASED_MOLECULES', 1, 'Integer', 'Molecules assigned to a haplotype'),
                     ('REALIGNED_WITH_INDEL', 1, 'Integer', 'Mutant non-duplicate reads realigned with the indel near the site'),
-                    ('RELOCATED', 1, 'Integer', 'Mutant non-duplicate reads realigned more than 1 kb away, to another contig or unmapped')]:
+                    ('RELOCATED', 1, 'Integer', 'Mutant non-duplicate reads realigned more than 1 kb away, to another contig or unmapped'),
+                    ('HAP', 1, 'Integer', 'Haplotype mode: the mutant haplotype, 1 or 2 in the GT order of --germline-haplotypes'),
+                    ('GERMLINE_50BP', '.', 'String', "Haplotype mode: the mutant haplotype's germline alleles within 50 bp, as POS_REF_ALT")]:
                 f.write(f'##INFO=<ID={tag},Number={number},Type={kind},Description="{desc}">\n')
             f.write('##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n')
             f.write('#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSPIKEIN\n')
@@ -988,8 +1174,8 @@ class Spiker:
             if (i + 1) % 500 == 0:
                 log(f'{i + 1} / {len(self.sites)} sites')
         os.makedirs(a.workdir, exist_ok=True)
-        realigned = self.realign_indel_reads(a.workdir, a.threads)
-        outcomes = self.indel_outcomes(realigned)
+        realigned = self.realign_reads(a.workdir, a.threads)
+        outcomes = self.realignment_outcomes(realigned)
 
         unsorted = os.path.join(a.workdir, 'mutated.unsorted.bam')
         names = set()
@@ -1003,10 +1189,11 @@ class Spiker:
             for name in sorted(names):
                 f.write(name + '\n')
         n_truth = self.write_truth(a.truth_vcf, outcomes)
-        columns = ['id', 'contig', 'pos', 'type', 'ref', 'alt', 'target_vaf', 'status', 'depth', 'low_mapq', 'molecules',
-                   'hets', 'phase_blocks', 'phased_molecules', 'hap', 'indel_nearby', 'alt_molecules', 'alt_reads',
-                   'alt_records', 'claimed_elsewhere', 'unbuildable', 'realigned_with_indel', 'realigned_without_indel',
-                   'relocated']
+        columns = ['id', 'contig', 'pos', 'type', 'ref', 'alt', 'target_vaf', 'status', 'mode', 'depth', 'low_mapq',
+                   'molecules', 'hets', 'phase_blocks', 'phased_molecules', 'hap', 'mutant_hap_molecules',
+                   'other_hap_molecules', 'conflicting_molecules', 'germline_50bp', 'indel_nearby', 'alt_molecules',
+                   'alt_reads', 'alt_records', 'claimed_elsewhere', 'unbuildable', 'realigned_with_indel',
+                   'realigned_without_indel', 'relocated']
         with open(a.stats, 'w') as f:
             f.write('\t'.join(columns) + '\n')
             for stat in self.stats:
@@ -1062,6 +1249,15 @@ def main(argv=None):
     p.add_argument('--low-mapq', type=int, default=20, help='a read with MAPQ at or below this is poorly mapped')
     p.add_argument('--max-low-mapq-fraction', type=float, default=0.1,
                    help='skip sites with at least 10 reads, more than this fraction of them poorly mapped (1 keeps them)')
+    p.add_argument('--realign-snvs', action='store_true',
+                   help='realign the mutant molecules of SNVs with bwa, like those of indels, instead of editing in place '
+                        "(the stats' realigned_with_indel then counts reads realigned with the SNV)")
+    p.add_argument('--germline-haplotypes', default=None,
+                   help="haplotype mode: the base sample's phased germline variants (VCF; its first sample), complete "
+                        'within --haplotype-regions')
+    p.add_argument('--haplotype-regions', default=None,
+                   help='haplotype mode: the regions where --germline-haplotypes is complete, e.g. HLA genes '
+                        '(interval_list, BED or contig[:start-end] list)')
     p.add_argument('--seed', type=int, default=1)
     p.add_argument('--threads', type=int, default=4)
     p.add_argument('--workdir', default='spike_in_work')
@@ -1084,6 +1280,8 @@ def main(argv=None):
     p.set_defaults(func=bwa_args)
 
     args = parser.parse_args(argv)
+    if args.command == 'spike' and (args.germline_haplotypes is None) != (args.haplotype_regions is None):
+        parser.error('--germline-haplotypes and --haplotype-regions go together')
     if args.command == 'spike' and not args.truth_vcf.endswith('.vcf'):
         args.truth_vcf = args.truth_vcf[:-3] if args.truth_vcf.endswith('.vcf.gz') else args.truth_vcf
     args.func(args)
