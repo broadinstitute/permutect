@@ -91,6 +91,8 @@ elif tool == "bcftools" and "-o" not in args:
     sys.stdout.write("bcftools stdout\\n")
 elif tool == "filter_variants":
     os.makedirs(value("--tensorboard_dir"), exist_ok=True)
+    if value("--output").endswith(".gz"):
+        write(value("--output") + ".tbi", "index of " + normalized(value("--output")) + "\\n")
 elif tool == "merge_proposals":
     write(value("--output_vcf") + ".tbi", "index of " + normalized(value("--output_vcf")) + "\\n")
     for source, destination in (("--stats", "--output_stats"), ("--tumor_pileups", "--output_tumor_pileups")):
@@ -412,8 +414,6 @@ def test_calls_a_sample_as_permutect_wdl_does(tmp_path, monkeypatch, fake_tools,
             "bcftools",
             "pre_permutect_filtering",
             "filter_variants",
-            "bcftools",
-            "bcftools",
         ]
 
     kept = {name.removeprefix("000001."): name for name in os.listdir(tmp_path / "outputs")}

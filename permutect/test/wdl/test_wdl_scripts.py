@@ -677,13 +677,12 @@ def test_merging_proposals(tmp_path):
 @pytest.mark.parametrize(
     "failing_tool, expected_calls",
     [
-        (None, ["pre_permutect_filtering", "filter_variants", "tar", "bcftools", "bcftools"]),
+        (None, ["pre_permutect_filtering", "filter_variants", "tar"]),
         ("pre_permutect_filtering", ["pre_permutect_filtering"]),
         ("filter_variants", ["pre_permutect_filtering", "filter_variants"]),
     ],
 )
 def test_permutect_filtering_stops_when_a_tool_fails(tmp_path, failing_tool, expected_calls):
-    (tmp_path / "mutect.stats").write_text("statistic\tvalue\ncallable\t60000000\n")
     inputs = {
         "proposal_stats": "mutect.stats",
         "proposed_vcf": "mutect2.vcf",
@@ -722,7 +721,6 @@ def test_permutect_filtering_stops_when_a_tool_fails(tmp_path, failing_tool, exp
 def test_permutect_filtering_evaluates_the_calls_with_a_truth_vcf(tmp_path, split_mnvs, intervals):
     # With a truth VCF, concordance evaluates the filtered VCF, with each MNV split into SNVs if split_mnvs, on the union
     # of the intervals less the masks, and the summary gets the header line
-    (tmp_path / "proposal.stats").write_text("statistic\tvalue\ncallable\t60000000\n")
     inputs = defaultdict(
         lambda: None,
         {
@@ -749,11 +747,13 @@ def test_permutect_filtering_evaluates_the_calls_with_a_truth_vcf(tmp_path, spli
     assert result.returncode == 0, result.stderr.decode()
     calls = (tmp_path / "calls.txt").read_text().splitlines()
 
-    # the calls are left-aligned and trimmed after filter_variants, which needs propose_variants' representation
-    normalize_command = (
-        "bcftools norm --no-version -f ref.fasta permutect-filtered.vcf -Oz -o permutect-filtered.vcf.gz"
-    )
-    assert normalize_command in calls
+    # filter_variants takes the genomic span from the stats, and left-aligns and trims the calls after filtering, which
+    # needs propose_variants' representation, then bgzips and indexes them
+    filtering = next(call.split() for call in calls if call.startswith("filter_variants "))
+    assert filtering[filtering.index("--proposal_stats") + 1] == "proposal.stats"
+    assert "--genomic_span" not in filtering
+    assert filtering[filtering.index("--reference") + 1] == "ref.fasta"
+    assert filtering[filtering.index("--output") + 1] == "permutect-filtered.vcf.gz"
     split_command = "bcftools norm --no-version -m -any --atomize permutect-filtered.vcf.gz -Oz -o mnvs-split.vcf.gz"
     assert (split_command in calls) == split_mnvs
     words = next(call.split() for call in calls if call.startswith("concordance "))

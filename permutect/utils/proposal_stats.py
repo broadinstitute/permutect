@@ -5,6 +5,8 @@ scatters merge by summing.
 """
 
 HEADER = "statistic\tvalue\n"
+# the number of sites that propose_variants could call, filter_variants' genomic span
+CALLABLE_STATISTIC = "callable"
 
 
 def read_stats(path) -> list[tuple[str, float]]:
@@ -25,3 +27,11 @@ def merge_stats(stats: list, output):
         for name, total in sums.items():
             # every digit of a double, and a count of sites, which may exceed 32 bits, as an integer
             file.write(f"{name}\t{total:.17g}\n")
+
+
+def callable_sites(path) -> float:
+    """the number of sites that propose_variants could call, from its stats"""
+    values = [value for name, value in read_stats(path) if name == CALLABLE_STATISTIC]
+    if len(values) != 1:
+        raise ValueError(f"propose_variants' stats need one {CALLABLE_STATISTIC} line, not {len(values)}: {path}")
+    return values[0]

@@ -530,16 +530,18 @@ task PermutectFiltering {
 
     command <<<
         set -euo pipefail
-        genomic_span=`grep "callable" ~{proposal_stats} | while read name value; do echo $value; done`
 
         pre_permutect_filtering --input ~{proposed_vcf} --reference ~{reference[0]} --output pre-filtered.vcf \
             ~{if hairpin_filter then "" else "--no_hairpin_filter"}
 
-        # one process per CPU reads and normalizes chunks of the test dataset
+        # One process per CPU reads and normalizes chunks of the test dataset.  The genomic span is the stats' count of
+        # callable sites.  The calls are left-aligned and trimmed after filtering, which needs propose_variants'
+        # representation of the variants, then bgzipped and indexed.
         filter_variants --input pre-filtered.vcf --test_dataset ~{test_dataset} \
             --artifact_model ~{artifact_model} \
             --contigs_table ~{contigs_table} \
-            --output permutect-filtered.vcf \
+            --reference ~{reference[0]} \
+            --output permutect-filtered.vcf.gz \
             --tensorboard_dir tensorboard \
             --batch_size ~{batch_size} --num_workers ~{num_dataloader_workers} --num_processes ~{num_cpus} \
             ~{" --num_spectrum_iterations " + num_spectrum_iterations} \
@@ -550,14 +552,9 @@ task PermutectFiltering {
             ~{" --slippage_model " + slippage_model} \
             --proposal_stats ~{proposal_stats} \
             ~{" --replication_timing " + replication_timing} \
-            --genomic_span $genomic_span ~{permutect_filtering_extra_args}
+            ~{permutect_filtering_extra_args}
 
         tar cvf tensorboard.tar tensorboard/
-
-        # left-align and trim the alleles, which SplitMultiallelics leaves as propose_variants wrote them, and compress
-        bcftools norm --no-version -f ~{reference[0]} permutect-filtered.vcf -Oz -o permutect-filtered.vcf.gz
-
-        bcftools index -t permutect-filtered.vcf.gz
 
         # the truth VCF, followed by its index
         truth=(~{sep=" " truth_vcf})
