@@ -1,9 +1,12 @@
 import argparse
 import math
+import os
+import tempfile
 
 import cyvcf2
 import numpy as np
 import torch
+from pysam import bcftools
 from torch.utils.tensorboard import SummaryWriter
 from tqdm.autonotebook import tqdm
 
@@ -78,6 +81,7 @@ from permutect.utils.enums import Label
 from permutect.utils.enums import Variation
 from permutect.utils.math_utils import LOGIT_EPS
 from permutect.utils.math_utils import prob_to_logit
+from permutect.utils.proposal_stats import callable_sites
 
 # The trusted filters in the input VCF, hairpin, multiallelic_indel and, in mitochondria mode, strand_bias, come from
 # pre_permutect_filtering.  Variants with these artifact filters keep them, and the posterior model sees them as definite
@@ -133,7 +137,17 @@ def parse_arguments(argv=None):
         required=True,
         help="table of contig names vs integer indices",
     )
-    parser.add_argument("--" + constants.OUTPUT_NAME, required=True, help="path to output filtered VCF")
+    parser.add_argument(
+        "--" + constants.OUTPUT_NAME,
+        required=True,
+        help="path to output filtered VCF, bgzipped and indexed if its name ends in .gz",
+    )
+    parser.add_argument(
+        "--" + constants.REFERENCE_NAME,
+        help="the VCF's reference FASTA, with its index.  With it, the alleles of the output VCF are left-aligned "
+        "and trimmed after filtering, which finds each record's datum by propose_variants' representation of the "
+        "variant.  Without it, they are as in the input VCF.",
+    )
     parser.add_argument(
         "--" + constants.TENSORBOARD_DIR_NAME,
         default="tensorboard",
@@ -217,10 +231,9 @@ def parse_arguments(argv=None):
     parser.add_argument(
         "--" + constants.GENOMIC_SPAN_NAME,
         type=float,
-        required=True,
         help="number of sites considered by propose_variants, including those lacking variation or artifacts, hence absent "
         "from input dataset.  Necessary for learning priors since otherwise rates of artifacts and variants would be "
-        "overinflated.",
+        f"overinflated.  By default, the callable sites of --{constants.PROPOSAL_STATS_NAME}.",
     )
     parser.add_argument(
         "--" + constants.GERMLINE_MODEL_NAME,
@@ -310,7 +323,10 @@ def parse_arguments(argv=None):
         "background toward allele fraction 1, where novel homozygous germline variants are",
     )
     add_num_processes_to_parser(parser)
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if getattr(args, constants.GENOMIC_SPAN_NAME) is None and getattr(args, constants.PROPOSAL_STATS_NAME) is None:
+        parser.error(f"the genomic span needs --{constants.GENOMIC_SPAN_NAME} or --{constants.PROPOSAL_STATS_NAME}")
+    return args
 
 
 def load_germline_model(path) -> GermlineModel:
@@ -363,9 +379,33 @@ def load_replication_timing_track(path) -> ReplicationTimingTrack | None:
     return ReplicationTimingTrack.read(path)
 
 
+def finish_output_vcf(filtered_vcf, output_vcf, reference=None):
+    """
+    filter_variants' VCF as the output VCF: its alleles left-aligned and trimmed against the reference, if given, and
+    bgzipped and indexed if the output's name ends in .gz.  This comes after filtering, which finds each record's datum
+    by propose_variants' representation of the variant (BG-23).
+    """
+    compressed = str(output_vcf).endswith(".gz")
+    output = ["-Oz" if compressed else "-Ov", "-o", str(output_vcf)]
+    if reference is None:
+        bcftools.view("--no-version", str(filtered_vcf), *output, catch_stdout=False)
+    else:
+        bcftools.norm("--no-version", "-f", str(reference), str(filtered_vcf), *output, catch_stdout=False)
+    if compressed:
+        bcftools.index("-t", str(output_vcf), catch_stdout=False)
+
+
 def main_without_parsing(args):
     # default for filtering is not to retrain any of the model on test data
     training_params = parse_training_params(args, default_training_params=[])
+    genomic_span = getattr(args, constants.GENOMIC_SPAN_NAME)
+    if genomic_span is None:
+        genomic_span = callable_sites(getattr(args, constants.PROPOSAL_STATS_NAME))
+    output_vcf, reference = getattr(args, constants.OUTPUT_NAME), getattr(args, constants.REFERENCE_NAME)
+    # filter_variants' own VCF, in a temporary directory beside the output if it is then normalized or bgzipped
+    rewritten = reference is not None or output_vcf.endswith(".gz")
+    scratch = tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(output_vcf))) if rewritten else None
+    filtered_vcf = os.path.join(scratch.name, "filtered.vcf") if rewritten else output_vcf
 
     make_filtered_vcf(
         artifact_model_path=getattr(args, constants.ARTIFACT_MODEL_NAME),
@@ -375,7 +415,7 @@ def main_without_parsing(args):
         test_dataset_file=getattr(args, constants.TEST_DATASET_NAME),
         contigs_table=getattr(args, constants.CONTIGS_TABLE_NAME),
         input_vcf=getattr(args, constants.INPUT_NAME),
-        output_vcf=getattr(args, constants.OUTPUT_NAME),
+        output_vcf=filtered_vcf,
         num_spectrum_iterations=getattr(args, constants.NUM_SPECTRUM_ITERATIONS_NAME),
         spectrum_learning_rate=getattr(args, constants.SPECTRUM_LEARNING_RATE_NAME),
         spectrum_batch_size=getattr(args, constants.SPECTRUM_BATCH_SIZE_NAME),
@@ -386,7 +426,7 @@ def main_without_parsing(args):
         min_germline_hets=getattr(args, constants.MIN_GERMLINE_HETS_NAME),
         min_germline_het_logit_shift=getattr(args, constants.MIN_GERMLINE_HET_LOGIT_SHIFT_NAME),
         tensorboard_dir=getattr(args, constants.TENSORBOARD_DIR_NAME),
-        genomic_span=getattr(args, constants.GENOMIC_SPAN_NAME),
+        genomic_span=genomic_span,
         germline_mode=getattr(args, constants.GERMLINE_MODE_NAME),
         recall_weight=getattr(args, constants.RECALL_WEIGHT_NAME),
         no_germline_mode=getattr(args, constants.NO_GERMLINE_MODE_NAME),
@@ -405,6 +445,9 @@ def main_without_parsing(args):
         replication_timing_track=load_replication_timing_track(getattr(args, constants.REPLICATION_TIMING_NAME)),
         num_processes=getattr(args, constants.NUM_PROCESSES_NAME),
     )
+    if rewritten:
+        finish_output_vcf(filtered_vcf, output_vcf, reference)
+        scratch.cleanup()
 
 
 def make_filtered_vcf(

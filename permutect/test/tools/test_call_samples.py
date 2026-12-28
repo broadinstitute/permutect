@@ -28,9 +28,11 @@ from permutect.utils import cram_slices
 # The fake tools: each records its call in $FAKE_CALLS as JSON, writes its outputs, whose contents depend on the tool and
 # the output's argument, and exits with 1 if $FAKE_FAIL names the tool, optionally with the sample's directory as in
 # filter_variants:000002, or only on its first call in a directory if $FAKE_FAIL_ONCE does.  propose_variants sleeps
-# $FAKE_SLEEP seconds and writes $FAKE_CALLABLE callable sites in its stats.
+# $FAKE_SLEEP seconds and writes $FAKE_CALLABLE callable sites in its stats, which merge_proposals copies, as it
+# copies the tables of pileups, from the first scatter.  propose_variants' outputs depend on the scatter, so that
+# merging the scatters in another order gives other files.
 FAKE_TOOL = """#!{python}
-import hashlib, json, os, sys, time
+import hashlib, json, os, shutil, sys, time
 
 tool, args, start = os.path.basename(sys.argv[0]), sys.argv[1:], time.time()
 
@@ -63,9 +65,12 @@ for variable in ("FAKE_FAIL", "FAKE_FAIL_ONCE"):
                 sys.exit(1)
 
 outputs = {{
-    "propose_variants": ["-O", "--permutect-test-dataset", "--tumor-pileup-summaries", "--f1r2-tar-gz"],
+    "propose_variants": ["-O", "--permutect-test-dataset", "--f1r2-tar-gz"],
     "bcftools": ["-o"],
-    "segment_pileups": ["--output", "--plot", "--contamination_table", "--germline_model"],
+    "merge_proposals": ["--output_vcf"],
+    "segment_pileups": [
+        "--output", "--plot", "--normal_output", "--normal_plot", "--contamination_table", "--germline_model"
+    ],
     "learn_read_orientation_model": ["--output"],
     "pre_permutect_filtering": ["--output"],
     "filter_variants": ["--output"],
@@ -73,22 +78,36 @@ outputs = {{
 }}[tool]
 for flag in outputs:
     if value(flag) is not None:
-        write(value(flag), tool + " " + flag + "\\n")
+        write(value(flag), " ".join(filter(None, (tool, flag, value("--scatter-index")))) + "\\n")
 if tool == "propose_variants":
     time.sleep(float(os.environ.get("FAKE_SLEEP", "0")))
     callable_sites = os.environ.get("FAKE_CALLABLE", "3000000001")
     write(value("-O") + ".stats", "statistic\\tvalue\\ncallable\\t" + callable_sites + "\\nseq_error_bases\\t0.25\\n")
+    write(value("-O") + ".tbi", "index of " + normalized(value("-O")) + "\\n")
     write("contigs.table", "contigs\\n")
     write("read-groups.table", "read groups\\n")
-    if value("--tumor-pileup-summaries") is not None:
-        header = "#<METADATA>SAMPLE=tumor\\ncontig\\tposition\\tref_count\\talt_count\\tother_alt_count\\tallele_frequency\\n"
-        write(value("--tumor-pileup-summaries"), header + "chr20\\t100\\t10\\t0\\t0\\t0.1\\n")
+    for sample in ("tumor", "normal"):
+        if value(f"--{{sample}}-pileup-summaries") is not None:
+            header = f"#<METADATA>SAMPLE={{sample}}\\ncontig\\tposition\\tref_count\\talt_count\\t"
+            header += "other_alt_count\\tallele_frequency\\n"
+            write(value(f"--{{sample}}-pileup-summaries"), header + "chr20\\t100\\t10\\t0\\t0\\t0.1\\n")
 elif tool == "bcftools" and args[0] == "index":
     write(args[-1] + ".tbi", "index of " + normalized(args[-1]) + "\\n")
 elif tool == "bcftools" and "-o" not in args:
     sys.stdout.write("bcftools stdout\\n")
 elif tool == "filter_variants":
     os.makedirs(value("--tensorboard_dir"), exist_ok=True)
+    if value("--output").endswith(".gz"):
+        write(value("--output") + ".tbi", "index of " + normalized(value("--output")) + "\\n")
+elif tool == "merge_proposals":
+    write(value("--output_vcf") + ".tbi", "index of " + normalized(value("--output_vcf")) + "\\n")
+    for source, destination in (
+        ("--stats", "--output_stats"),
+        ("--tumor_pileups", "--output_tumor_pileups"),
+        ("--normal_pileups", "--output_normal_pileups"),
+    ):
+        if not value(source).startswith("--"):
+            shutil.copyfile(value(source), value(destination))
 
 environment = {{name: os.environ.get(name) for name in os.environ["FAKE_ENVIRONMENT"].split(",")}}
 call = {{"tool": tool, "args": [normalized(argument) for argument in args], "directory": directory}}
@@ -100,6 +119,7 @@ with open(os.environ["FAKE_CALLS"], "a") as calls:
 FAKE_TOOLS = (
     "propose_variants",
     "bcftools",
+    "merge_proposals",
     "segment_pileups",
     "learn_read_orientation_model",
     "pre_permutect_filtering",
@@ -114,8 +134,7 @@ RECORDED_ENVIRONMENT = (
 )
 
 
-@pytest.fixture
-def fake_tools(tmp_path, monkeypatch):
+def install_fake_tools(tmp_path, monkeypatch):
     """the fake tools first on the PATH; returns a function that reads their calls so far"""
     bin_dir, state_dir = tmp_path / "fake-bin", tmp_path / "fake-state"
     bin_dir.mkdir()
@@ -135,6 +154,11 @@ def fake_tools(tmp_path, monkeypatch):
         return [json.loads(line) for line in calls_file.read_text().splitlines()] if calls_file.exists() else []
 
     return calls
+
+
+@pytest.fixture
+def fake_tools(tmp_path, monkeypatch):
+    return install_fake_tools(tmp_path, monkeypatch)
 
 
 def make_files(directory, *names) -> list[str]:
@@ -193,25 +217,6 @@ def test_read_sample_list_rejects_a_bad_list_without_naming_its_samples(tmp_path
     with pytest.raises(ValueError, match=error.replace("[", r"\[").replace("]", r"\]")) as raised:
         call_samples.read_sample_list(str(tmp_path / "samples.tsv"))
     assert "SECRET" not in str(raised.value) and "x.cram" not in str(raised.value)
-
-
-# ---- the stats, as MergeProposals sums them ----
-
-
-def test_merge_stats_sums_as_merge_proposals_does(tmp_path):
-    # MergeProposals' awk on one scatter's stats, including a count of callable sites beyond 32 bits, decimals, a
-    # statistic that repeats, an empty value and no final newline
-    (tmp_path / "scatter.stats").write_text(
-        "statistic\tvalue\ncallable\t3000000001\nseq_error_bases\t0.25\nseq_error_points:C>A:-30:0\t5\n"
-        "seq_error_bases\t1e-3\nempty\t\nseq_error_error_sum\t7.5000000001"
-    )
-    inputs = {"input_vcfs": ["scatter.vcf.gz"], "stats": ["scatter.stats"], "tumor_pileups": [], "normal_pileups": []}
-    command = fill_placeholders(task_command(PERMUTECT_WDL, "MergeProposals"), defaultdict(lambda: None, inputs))
-    result = run_bash(command, tmp_path, {"bcftools": "#!/bin/bash\n"})
-    assert result.returncode == 0, result.stderr.decode()
-
-    call_samples.merge_stats([str(tmp_path / "scatter.stats")], str(tmp_path / "proposal.stats"))
-    assert (tmp_path / "proposal.stats").read_text() == (tmp_path / "merged.stats").read_text()
 
 
 # ---- calling as permutect.wdl calls ----
@@ -417,13 +422,13 @@ def test_calls_a_sample_as_permutect_wdl_does(tmp_path, monkeypatch, fake_tools,
     if options == ALL_OPTIONS:
         assert set(tools) == set(FAKE_TOOLS)
     else:
-        assert (
-            tools
-            == ["propose_variants"]
-            + ["bcftools"] * 3
-            + ["pre_permutect_filtering", "filter_variants"]
-            + ["bcftools"] * 2
-        )
+        assert tools == [
+            "propose_variants",
+            "merge_proposals",
+            "bcftools",
+            "pre_permutect_filtering",
+            "filter_variants",
+        ]
 
     kept = {name.removeprefix("000001."): name for name in os.listdir(tmp_path / "outputs")}
     assert set(kept) == set(wdl_outputs) | {call_samples.SAMPLE_LOG}

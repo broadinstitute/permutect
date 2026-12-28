@@ -8,10 +8,12 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tarfile
 from collections import defaultdict
 
 import cyvcf2
+import pysam
 import pytest
 
 from permutect import constants
@@ -614,10 +616,31 @@ def test_split_multiallelics_keeps_the_positions_and_alleles_of_the_datasets(tmp
     assert split == datum_keys
 
 
+def merge_proposals_tool() -> str:
+    # merge_proposals, run by this Python, so that it is this checkout's whether or not its console script is installed
+    return f'#!/bin/sh\nexec "{sys.executable}" -m permutect.tools.merge_proposals "$@"\n'
+
+
+def write_bgzipped_vcf(path, records: list[tuple[str, int]]) -> str:
+    """a bgzipped VCF of SNVs at the given contigs and positions"""
+    lines = ["##fileformat=VCFv4.2", "##contig=<ID=chr1,length=1000>", "##contig=<ID=chr2,length=1000>"]
+    lines += ["#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO"]
+    lines += [f"{contig}\t{position}\t.\tA\tC\t.\t.\t." for contig, position in records]
+    plain = str(path).removesuffix(".gz")
+    with open(plain, "w") as file:
+        file.write("\n".join(lines) + "\n")
+    pysam.tabix_compress(plain, str(path), force=True)
+    return str(path)
+
+
 def test_merging_proposals(tmp_path):
-    # the scatters' VCFs are concatenated in order, their stats summed, including counts of callable sites, which over a
-    # genome's scatters exceed a 32-bit integer, and statistics that only some scatters have, and their tables of pileups
-    # concatenated in order, under the first table's header
+    # the scatters' VCFs are concatenated in order, bgzipped and indexed, their stats summed, including counts of
+    # callable sites, which over a genome's scatters exceed a 32-bit integer, and statistics that only some scatters
+    # have, and their tables of pileups concatenated in order, under the first table's header
+    vcf_records = [[("chr1", 100), ("chr1", 200)], [], [("chr2", 50)]]
+    input_vcfs = [
+        write_bgzipped_vcf(tmp_path / f"scatter-{n}.vcf.gz", records) for n, records in enumerate(vcf_records)
+    ]
     stats, tumor_pileups = [], []
     scatter_stats = [
         [("callable", "2000000000"), ("seq_error_bases", "100"), ("seq_error_points:C>A:-30:0", "5")],
@@ -632,42 +655,34 @@ def test_merging_proposals(tmp_path):
     for n, scatter_rows in enumerate(rows):
         (tmp_path / f"tumor-pileups-{n}.table").write_text(header + "".join(scatter_rows))
         tumor_pileups.append(f"tumor-pileups-{n}.table")
-    inputs = {
-        "input_vcfs": ["scatter-0.vcf.gz", "scatter-1.vcf.gz"],
-        "stats": stats,
-        "tumor_pileups": tumor_pileups,
-        "normal_pileups": [],
-    }
+    inputs = {"input_vcfs": input_vcfs, "stats": stats, "tumor_pileups": tumor_pileups, "normal_pileups": []}
     command = fill_placeholders(task_command(PERMUTECT_WDL, "MergeProposals"), defaultdict(lambda: None, inputs))
-    recorder = '#!/bin/bash\necho "$(basename "$0") $*" >> calls.txt\n'
-    result = run_bash(command, tmp_path, {"bcftools": recorder})
+    result = run_bash(command, tmp_path, {"merge_proposals": merge_proposals_tool()})
     assert result.returncode == 0, result.stderr.decode()
-    assert (tmp_path / "calls.txt").read_text().splitlines() == [
-        "bcftools concat --no-version -Oz -o merged.vcf.gz scatter-0.vcf.gz scatter-1.vcf.gz",
-        "bcftools index -t merged.vcf.gz",
-    ]
+    outputs = task_output_files(PERMUTECT_WDL, "MergeProposals")
+    merged_vcf = cyvcf2.VCF(str(tmp_path / outputs["merged_vcf"]))
+    assert [(v.CHROM, v.POS) for v in merged_vcf] == [record for records in vcf_records for record in records]
+    assert outputs["merged_vcf_idx"] == outputs["merged_vcf"] + ".tbi"
+    assert (tmp_path / outputs["merged_vcf_idx"]).exists()
     # in the order in which they first appear
     merged_stats = [("callable", "3000000001"), ("seq_error_bases", "250"), ("seq_error_points:C>A:-30:0", "8")]
     merged_stats += [("seq_error_points:T>G:-40:1", "2"), ("seq_error_error_sum", "0.25")]
     expected_stats = "statistic\tvalue\n" + "".join(f"{s}\t{v}\n" for s, v in merged_stats)
-    assert (tmp_path / "merged.stats").read_text() == expected_stats
+    assert (tmp_path / outputs["merged_stats"]).read_text() == expected_stats
     merged_rows = "".join(row for scatter_rows in rows for row in scatter_rows)
-    assert (tmp_path / "tumor-pileups.tsv").read_text() == header + merged_rows
-    assert not (tmp_path / "normal-pileups.tsv").exists()
-    outputs = task_output_files(PERMUTECT_WDL, "MergeProposals")
-    assert (outputs["merged_vcf"], outputs["merged_vcf_idx"]) == ("merged.vcf.gz", "merged.vcf.gz.tbi")
+    assert (tmp_path / outputs["merged_tumor_pileups"]).read_text() == header + merged_rows
+    assert not (tmp_path / outputs["merged_normal_pileups"]).exists()
 
 
 @pytest.mark.parametrize(
     "failing_tool, expected_calls",
     [
-        (None, ["pre_permutect_filtering", "filter_variants", "tar", "bcftools", "bcftools"]),
+        (None, ["pre_permutect_filtering", "filter_variants", "tar"]),
         ("pre_permutect_filtering", ["pre_permutect_filtering"]),
         ("filter_variants", ["pre_permutect_filtering", "filter_variants"]),
     ],
 )
 def test_permutect_filtering_stops_when_a_tool_fails(tmp_path, failing_tool, expected_calls):
-    (tmp_path / "mutect.stats").write_text("statistic\tvalue\ncallable\t60000000\n")
     inputs = {
         "proposal_stats": "mutect.stats",
         "proposed_vcf": "mutect2.vcf",
@@ -706,7 +721,6 @@ def test_permutect_filtering_stops_when_a_tool_fails(tmp_path, failing_tool, exp
 def test_permutect_filtering_evaluates_the_calls_with_a_truth_vcf(tmp_path, split_mnvs, intervals):
     # With a truth VCF, concordance evaluates the filtered VCF, with each MNV split into SNVs if split_mnvs, on the union
     # of the intervals less the masks, and the summary gets the header line
-    (tmp_path / "proposal.stats").write_text("statistic\tvalue\ncallable\t60000000\n")
     inputs = defaultdict(
         lambda: None,
         {
@@ -733,11 +747,13 @@ def test_permutect_filtering_evaluates_the_calls_with_a_truth_vcf(tmp_path, spli
     assert result.returncode == 0, result.stderr.decode()
     calls = (tmp_path / "calls.txt").read_text().splitlines()
 
-    # the calls are left-aligned and trimmed after filter_variants, which needs propose_variants' representation
-    normalize_command = (
-        "bcftools norm --no-version -f ref.fasta permutect-filtered.vcf -Oz -o permutect-filtered.vcf.gz"
-    )
-    assert normalize_command in calls
+    # filter_variants takes the genomic span from the stats, and left-aligns and trims the calls after filtering, which
+    # needs propose_variants' representation, then bgzips and indexes them
+    filtering = next(call.split() for call in calls if call.startswith("filter_variants "))
+    assert filtering[filtering.index("--proposal_stats") + 1] == "proposal.stats"
+    assert "--genomic_span" not in filtering
+    assert filtering[filtering.index("--reference") + 1] == "ref.fasta"
+    assert filtering[filtering.index("--output") + 1] == "permutect-filtered.vcf.gz"
     split_command = "bcftools norm --no-version -m -any --atomize permutect-filtered.vcf.gz -Oz -o mnvs-split.vcf.gz"
     assert (split_command in calls) == split_mnvs
     words = next(call.split() for call in calls if call.startswith("concordance "))

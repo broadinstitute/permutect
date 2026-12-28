@@ -530,16 +530,18 @@ task PermutectFiltering {
 
     command <<<
         set -euo pipefail
-        genomic_span=`grep "callable" ~{proposal_stats} | while read name value; do echo $value; done`
 
         pre_permutect_filtering --input ~{proposed_vcf} --reference ~{reference[0]} --output pre-filtered.vcf \
             ~{if hairpin_filter then "" else "--no_hairpin_filter"}
 
-        # one process per CPU reads and normalizes chunks of the test dataset
+        # One process per CPU reads and normalizes chunks of the test dataset.  The genomic span is the stats' count of
+        # callable sites.  The calls are left-aligned and trimmed after filtering, which needs propose_variants'
+        # representation of the variants, then bgzipped and indexed.
         filter_variants --input pre-filtered.vcf --test_dataset ~{test_dataset} \
             --artifact_model ~{artifact_model} \
             --contigs_table ~{contigs_table} \
-            --output permutect-filtered.vcf \
+            --reference ~{reference[0]} \
+            --output permutect-filtered.vcf.gz \
             --tensorboard_dir tensorboard \
             --batch_size ~{batch_size} --num_workers ~{num_dataloader_workers} --num_processes ~{num_cpus} \
             ~{" --num_spectrum_iterations " + num_spectrum_iterations} \
@@ -550,14 +552,9 @@ task PermutectFiltering {
             ~{" --slippage_model " + slippage_model} \
             --proposal_stats ~{proposal_stats} \
             ~{" --replication_timing " + replication_timing} \
-            --genomic_span $genomic_span ~{permutect_filtering_extra_args}
+            ~{permutect_filtering_extra_args}
 
         tar cvf tensorboard.tar tensorboard/
-
-        # left-align and trim the alleles, which SplitMultiallelics leaves as propose_variants wrote them, and compress
-        bcftools norm --no-version -f ~{reference[0]} permutect-filtered.vcf -Oz -o permutect-filtered.vcf.gz
-
-        bcftools index -t permutect-filtered.vcf.gz
 
         # the truth VCF, followed by its index
         truth=(~{sep=" " truth_vcf})
@@ -1095,7 +1092,7 @@ task MergeProposals {
         Int? disk_space
     }
 
-    # memory in MB, since bcftools and awk stream, and disk in GB, for the VCFs and pileups and their merged copies
+    # memory in MB, since merge_proposals streams, and disk in GB, for the VCFs and pileups and their merged copies
     # (for a genome, 0.3 to 0.4 GB of VCFs and 0.54 GB of pileups)
     Float vcfs_gb = size(input_vcfs, "GB")
     Float pileups_gb = size(tumor_pileups, "GB") + size(normal_pileups, "GB")
@@ -1106,24 +1103,10 @@ task MergeProposals {
     command <<<
         set -euo pipefail
 
-        # the scatters' bgzipped VCFs, whose records don't overlap and are in order, which bcftools checks
-        bcftools concat --no-version -Oz -o merged.vcf.gz ~{sep=" " input_vcfs}
-        bcftools index -t merged.vcf.gz
-
-        # propose_variants' stats, its count of callable sites and its tallies of the tumor's sequencing errors, are sums
-        # over the loci, so each merged statistic is the scatters' sum, in the order of first appearance
-        awk -F'\t' 'FNR > 1 { if (!($1 in sum)) names[++n] = $1; sum[$1] += $2 }
-            END { print "statistic\tvalue"; for (i = 1; i <= n; i++) printf "%s\t%.17g\n", names[i], sum[names[i]] }' \
-            ~{sep=" " stats} > merged.stats
-
-        # Each scatter's table of pileups has a sample metadata line and a header line, and then its rows.  The merged
-        # table has the first table's two lines and then every table's rows.
-        if [ ~{length(tumor_pileups)} -gt 0 ]; then
-            awk 'NR == FNR || FNR > 2' ~{sep=" " tumor_pileups} > tumor-pileups.tsv
-        fi
-        if [ ~{length(normal_pileups)} -gt 0 ]; then
-            awk 'NR == FNR || FNR > 2' ~{sep=" " normal_pileups} > normal-pileups.tsv
-        fi
+        merge_proposals --vcfs ~{sep=" " input_vcfs} --output_vcf merged.vcf.gz \
+            --stats ~{sep=" " stats} --output_stats merged.stats \
+            --tumor_pileups ~{sep=" " tumor_pileups} --output_tumor_pileups tumor-pileups.tsv \
+            --normal_pileups ~{sep=" " normal_pileups} --output_normal_pileups normal-pileups.tsv
     >>>
 
     runtime {

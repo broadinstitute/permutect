@@ -1,12 +1,15 @@
 name: Docker image and WDL integration tests
 
-# Builds each commit's Docker image once and runs the WDL integration tests at most once:
+# Builds each commit's Docker image once, and runs the WDL integration tests and the tests of the workflow ports at most
+# once:
 #   - pull requests and pushes to main build the image and run the WDL tests
 #   - pushes to a branch with an open pull request do nothing, because the pull_request run covers the same commit
 #   - pushes to other branches run the WDL tests if they change the Dockerfile or scripts/, and otherwise only build
 #     the image
 #   - changes only to propose_variants' Rust code run nothing here, because the image downloads its published binary
 #     rather than building it (it has its own workflow, propose_variants.yml)
+#   - the workflow-ports job runs on pushes to main, and on pull requests and pushes to other branches only if they
+#     change what the ports' tests depend on (the ports filter of the changes job)
 # Push filters can't express "main or these paths", so the changes job checks the paths.
 on:
   push:
@@ -28,6 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       wdl: ${{ steps.filter.outputs.wdl }}
+      ports: ${{ steps.filter.outputs.ports }}
       open_pr: ${{ steps.pr.outputs.open_pr }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
@@ -42,6 +46,28 @@ jobs:
             wdl:
               - "Dockerfile"
               - "scripts/**"
+            # what can make the Snakemake and Nextflow ports differ from permutect.wdl: the WDL, the ports, the image,
+            # the engines' versions, and the tests and their data.  Not the tools' code: the WDL and the ports run the
+            # same tools with the same arguments, so a change to a tool changes them alike, and pushes to main still run
+            # the job.
+            ports:
+              - "Dockerfile"
+              - "pixi.toml"
+              - "pixi.lock"
+              - ".github/workflows/wdl.yml"
+              - "scripts/permutect.wdl"
+              - "scripts/snakemake/**"
+              - "scripts/nextflow/**"
+              - "permutect/test/test_file_names.py"
+              - "permutect/test/tools/test_call_samples.py"
+              - "permutect/test/wdl/test_wdl_scripts.py"
+              - "permutect/test/wdl/test_permutect_wdl.py"
+              - "permutect/test/wdl/test_workflow_ports.py"
+              - "permutect/test/wdl/test_workflow_ports_end_to_end.py"
+              - "integration-tests/seqc2-wes-chr20-slice/**"
+              - "integration-tests/Homo_sapiens_assembly38_chr20.*"
+              - "integration-tests/permutect-v0.12.2-artifact-model.pt"
+              - "integration-tests/seqc2-wes-chr20.slippage-model.pt"
 
       - name: Check for an open pull request
         id: pr
@@ -94,6 +120,54 @@ jobs:
 
       - name: Run WDL integration tests
         run: pixi run -e wdl test-wdl
+
+  # The ports of permutect.wdl's calling to Snakemake and Nextflow: that they run what permutect.wdl runs, with fake
+  # tools, and then that they make its outputs from a tumor-normal pair's reads with the image's tools.  This runs beside
+  # the wdl job, building the same image from its cache, on pushes to main and, elsewhere, when the changes job's ports
+  # filter matches.
+  workflow-ports:
+    needs: changes
+    if: github.ref == 'refs/heads/main' || (needs.changes.outputs.ports == 'true' && (github.event_name == 'pull_request' || needs.changes.outputs.open_pr != 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+      - uses: prefix-dev/setup-pixi@a0af7a228712d6121d37aba47adf55c1332c9c2e  # v0.9.4
+        with:
+          cache: true
+          environments: ports
+
+      - name: Check that the ports run what permutect.wdl runs
+        run: pixi run -e ports test-ports
+
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2  # v3.10.0
+
+      - name: Build Docker image
+        uses: docker/build-push-action@14487ce63c7a62a4a324b0bfb37086795e31c6c1  # v6.16.0
+        with:
+          context: .
+          build-args: TORCH=cpu
+          push: false
+          load: true
+          tags: permutect:wdl-test
+          cache-from: type=gha
+
+      - uses: eWaterCycle/setup-apptainer@95b5c781df5f72fd2271cc3cff06904a09d2a087  # v3.0.0
+        with:
+          apptainer-version: 1.6.1
+
+      # Snakemake runs containers only with Apptainer
+      - name: Make an Apptainer image of the Docker image
+        run: apptainer build "$RUNNER_TEMP/permutect.sif" docker-daemon://permutect:wdl-test
+
+      - name: Run the ports end to end
+        run: pixi run -e ports test-ports-end-to-end
+        env:
+          PERMUTECT_TEST_SIF: ${{ runner.temp }}/permutect.sif
 
   # when the wdl job doesn't build the image, check that it builds
   docker:

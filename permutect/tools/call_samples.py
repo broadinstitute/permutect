@@ -2,9 +2,10 @@
 call_samples: Permutect's tumor-only calling of many samples on one machine.
 
 For each sample of a sample list, it runs what scripts/permutect.wdl runs for a tumor-only run with one scatter, with
-the same commands and arguments, so that the calls are the same: propose_variants; bcftools to merge its one scatter and
-to split multiallelic records; segment_pileups; learn_read_orientation_model if asked; pre_permutect_filtering and
-filter_variants; bcftools to normalize and index the calls; and concordance if the sample has a truth VCF.
+the same commands and arguments, so that the calls are the same: propose_variants; merge_proposals to merge its one
+scatter; bcftools to split multiallelic records; segment_pileups; learn_read_orientation_model if asked;
+pre_permutect_filtering and filter_variants, which normalizes and indexes the calls; and concordance if the sample
+has a truth VCF.
 scripts/permutect_cohort.wdl runs it on each of its machines, on a chunk of the sample list, with the reference and the
 resources localized once for all of the chunk's samples, which saves the start-up of a machine per task per sample.
 
@@ -42,6 +43,7 @@ from dataclasses import field
 from functools import partial
 
 from permutect.utils import cram_slices
+from permutect.utils.proposal_stats import callable_sites
 
 # the sample list: a tab-separated table with a header line naming its columns, in any order
 SAMPLE_ID_COLUMN = "sample_id"
@@ -64,8 +66,6 @@ CHUNK_BYTES = 8 << 20
 # 000012.permutect-filtered.vcf.gz, in --output_dir.  Cromwell's glob outputs gather files into one directory, where files
 # of the same name would collide.
 OUTPUT_VCF = "permutect-filtered.vcf.gz"
-# filter_variants' VCF, which bcftools normalizes into OUTPUT_VCF
-FILTERED_VCF = "permutect-filtered.vcf"
 OUTPUT_VCF_INDEX = OUTPUT_VCF + ".tbi"
 CONTAMINATION_TABLE = "contamination.table"
 TUMOR_SEGMENTS = "tumor.segments.table"
@@ -454,44 +454,6 @@ def vcf_index(vcf: str) -> str:
     return vcf + (".tbi" if re.search(r"\.b?gz$", vcf) else ".idx")
 
 
-def awk_number(text: str) -> float:
-    # awk's value of a string as a number: its longest numeric prefix, or 0
-    match = re.match(r"\s*[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?", text)
-    return float(match.group(0)) if match else 0.0
-
-
-def merge_stats(stats: list[str], output: str):
-    """
-    propose_variants' stats of the scatters summed, as permutect.wdl's MergeProposals sums them with
-    awk -F'\\t' 'FNR > 1 { if (!($1 in sum)) names[++n] = $1; sum[$1] += $2 } END { ... printf "%s\\t%.17g\\n" ... }'
-    """
-    sums = {}
-    for path in stats:
-        with open(path) as file:
-            records = file.read().split("\n")
-        # awk's records: the lines, without an empty one after the final newline
-        if records and records[-1] == "":
-            records.pop()
-        for record in records[1:]:
-            fields = record.split("\t")
-            name = fields[0]
-            value = fields[1] if len(fields) > 1 else ""
-            sums[name] = sums.get(name, 0.0) + awk_number(value)
-    with open(output, "w") as file:
-        file.write("statistic\tvalue\n")
-        for name, total in sums.items():
-            file.write(f"{name}\t{total:.17g}\n")
-
-
-def genomic_span(stats: str) -> str:
-    # as PermutectFiltering takes it: the value of the stats' callable line
-    with open(stats) as file:
-        values = [line.split()[1] for line in file if "callable" in line and len(line.split()) > 1]
-    if len(values) != 1:
-        raise StepFailed("filter_variants", "propose_variants' stats need one callable line")
-    return values[0]
-
-
 class Caller:
     """Calls one sample after another, or several at once, as the arguments say"""
 
@@ -546,19 +508,28 @@ class Caller:
         command += ["--threads", str(self.threads)]
         return command + shlex.split(args.propose_variants_extra_args or "")
 
+    def merge_proposals_command(self, has_pileups: bool) -> list[str]:
+        # for one scatter, with MergeProposals' arguments: tables of the tumor's pileups if there are common variants,
+        # and of the normal's, which there are none of
+        command = ["merge_proposals", "--vcfs", "output.vcf.gz", "--output_vcf", "merged.vcf.gz"]
+        command += ["--stats", "output.vcf.gz.stats", "--output_stats", PROPOSAL_STATS]
+        command += ["--tumor_pileups"] + (["tumor-pileups.table"] if has_pileups else [])
+        command += ["--output_tumor_pileups", "tumor-pileups.tsv"]
+        return command + ["--normal_pileups", "--output_normal_pileups", "normal-pileups.tsv"]
+
     def segment_pileups_command(self) -> list[str]:
-        command = ["segment_pileups", "--input", "tumor-pileups.table", "--output", TUMOR_SEGMENTS]
+        command = ["segment_pileups", "--input", "tumor-pileups.tsv", "--output", TUMOR_SEGMENTS]
         command += ["--plot", "tumor.segments.png", "--contamination_table", CONTAMINATION_TABLE]
         command += ["--germline_model", "germline-model.pt"]
         return command + shlex.split(self.args.segment_pileups_extra_args or "")
 
-    def filter_variants_command(self, has_germline_model: bool, has_orientation_model: bool, span: str) -> list[str]:
+    def filter_variants_command(self, has_germline_model: bool, has_orientation_model: bool) -> list[str]:
         args = self.args
         processes = args.filtering_processes or self.threads
         workers = args.num_workers if args.num_workers is not None else (2 if processes >= 4 else 0)
         command = ["filter_variants", "--input", "pre-filtered.vcf", "--test_dataset", "dataset.txt.gz"]
         command += ["--artifact_model", args.artifact_model, "--contigs_table", "contigs.table"]
-        command += ["--output", FILTERED_VCF, "--tensorboard_dir", "tensorboard"]
+        command += ["--reference", args.reference, "--output", OUTPUT_VCF, "--tensorboard_dir", "tensorboard"]
         command += ["--batch_size", str(args.batch_size), "--num_workers", str(workers)]
         command += ["--num_processes", str(processes)]
         for name in ("num_spectrum_iterations", "spectrum_learning_rate", "spectrum_batch_size"):
@@ -573,7 +544,6 @@ class Caller:
         command += ["--proposal_stats", PROPOSAL_STATS]
         if args.replication_timing:
             command += ["--replication_timing", args.replication_timing]
-        command += ["--genomic_span", span]
         return command + shlex.split(args.filter_variants_extra_args or "")
 
     def concordance_command(self, truth: str, eval_vcf: str) -> list[str]:
@@ -668,20 +638,22 @@ class Caller:
         def run(step: str, command: str | list[str], stdout: str | None = None):
             self.run(step, command.split() if isinstance(command, str) else command, directory, timings, stdout)
 
-        # MergeProposals, for one scatter: its VCF bgzipped as bcftools writes it, and its stats summed
-        run("merge", "bcftools concat --no-version -Oz -o merged.vcf.gz output.vcf.gz")
-        run("merge", "bcftools index -t merged.vcf.gz")
-        merge_stats([os.path.join(directory, "output.vcf.gz.stats")], os.path.join(directory, PROPOSAL_STATS))
+        # MergeProposals
+        has_pileups = os.path.exists(os.path.join(directory, "tumor-pileups.table"))
+        run("merge", self.merge_proposals_command(has_pileups))
         # no callable site means propose_variants used none of the reads, as when --cram-read-group-tag-only meets a
         # CRAM that keeps its read groups among its tags: a failure, not a VCF without records
-        if float(genomic_span(os.path.join(directory, PROPOSAL_STATS))) == 0:
+        try:
+            no_callable_sites = callable_sites(os.path.join(directory, PROPOSAL_STATS)) == 0
+        except ValueError as error:
+            raise StepFailed("merge", "propose_variants' stats need one callable line") from error
+        if no_callable_sites:
             raise StepFailed("propose_variants", "no callable sites: none of the reads could be used", retry=False)
-        # MergeProposals' tumor pileups and ConcatenateDatasets' dataset are the one scatter's, as they are
+        # ConcatenateDatasets' dataset is the one scatter's, as it is
 
         # SplitMultiallelics
         run("split_multiallelics", "bcftools norm --no-version -m -any merged.vcf.gz", stdout="split.vcf")
 
-        has_pileups = os.path.exists(os.path.join(directory, "tumor-pileups.table"))
         if has_pileups:
             run("segment_pileups", self.segment_pileups_command())
         if args.run_orientation_filter:
@@ -691,15 +663,10 @@ class Caller:
             run("learn_read_orientation_model", command + ["--output", "read-orientation-model.pt"])
 
         # PermutectFiltering
-        span = genomic_span(os.path.join(directory, PROPOSAL_STATS))
         command = ["pre_permutect_filtering", "--input", "split.vcf", "--reference", args.reference]
         command += ["--output", "pre-filtered.vcf"] + ([] if args.hairpin_filter else ["--no_hairpin_filter"])
         run("pre_permutect_filtering", command)
-        run("filter_variants", self.filter_variants_command(has_pileups, args.run_orientation_filter, span))
-        # left-align and trim the alleles, and compress
-        command = ["bcftools", "norm", "--no-version", "-f", args.reference, FILTERED_VCF, "-Oz", "-o", OUTPUT_VCF]
-        run("normalize", command)
-        run("normalize", f"bcftools index -t {OUTPUT_VCF}")
+        run("filter_variants", self.filter_variants_command(has_pileups, args.run_orientation_filter))
 
         if truth is not None:
             eval_vcf = OUTPUT_VCF

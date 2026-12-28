@@ -34,8 +34,22 @@ openjdk = "17.*"
 download-cromwell = { cmd = "mkdir -p .cromwell && curl -fsSL -o .cromwell/cromwell-91.jar https://github.com/broadinstitute/cromwell/releases/download/91/cromwell-91.jar", outputs = [".cromwell/cromwell-91.jar"] }
 # the CUDA base image only exists for linux/amd64, which Docker emulates on Apple silicon
 build-test-docker = "docker build --platform linux/amd64 --build-arg TORCH=cpu -t permutect:wdl-test ."
-# tests the image from build-test-docker unless PERMUTECT_TEST_DOCKER names another one
-test-wdl = { cmd = "pytest permutect/test/wdl -v", depends-on = ["download-cromwell"], env = { CROMWELL_JAR = ".cromwell/cromwell-91.jar" } }
+# tests the image from build-test-docker unless PERMUTECT_TEST_DOCKER names another one; the ports environment runs the
+# end-to-end tests of the workflow ports, which also run permutect.wdl
+test-wdl = { cmd = "pytest permutect/test/wdl -v --ignore=permutect/test/wdl/test_workflow_ports_end_to_end.py", depends-on = ["download-cromwell"], env = { CROMWELL_JAR = ".cromwell/cromwell-91.jar" } }
+
+# for the ports of scripts/permutect.wdl's calling to Snakemake and Nextflow, scripts/snakemake and scripts/nextflow
+[feature.ports.dependencies]
+snakemake-minimal = ">=9.27,<10"
+nextflow = ">=26.10,<27"
+
+[feature.ports.tasks]
+# with fake tools, that the ports run what permutect.wdl runs
+test-ports = "pytest permutect/test/wdl/test_workflow_ports.py -v"
+# with the image's tools, that the ports make permutect.wdl's outputs: Cromwell and Nextflow (Docker, or the profile in
+# NEXTFLOW_PROFILE) on the image of build-test-docker, and Snakemake on an Apptainer image of it, whose path is in
+# PERMUTECT_TEST_SIF
+test-ports-end-to-end = { cmd = "pytest permutect/test/wdl/test_workflow_ports_end_to_end.py -v", depends-on = ["download-cromwell"], env = { CROMWELL_JAR = ".cromwell/cromwell-91.jar" } }
 
 # for building and testing propose_variants, the Rust port of GATK Mutect2 in rust/propose_variants
 [feature.rust.dependencies]
@@ -60,6 +74,7 @@ default = { features = ["cpu"], solve-group = "default" }
 py313 = { features = ["cpu", "py313"], solve-group = "py313" }
 gpu = { features = ["gpu"], solve-group = "gpu" }
 wdl = { features = ["cpu", "wdl"], solve-group = "default" }
+ports = { features = ["cpu", "wdl", "ports"], solve-group = "ports" }
 rust = { features = ["rust"], no-default-feature = true }
 resources = { features = ["resources"], no-default-feature = true }
 

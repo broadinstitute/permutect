@@ -1,0 +1,445 @@
+# Permutect's calling workflow for Snakemake: a port of scripts/permutect.wdl that runs the same commands on the same
+# inputs, and so makes the same calls, as permutect/test/wdl/test_workflow_ports.py checks.  It calls only: it doesn't
+# make training datasets, take cached propose_variants outputs or evaluate the calls against a truth VCF.
+#
+# The config's keys are permutect.wdl's inputs, with the same values, eg in a YAML or JSON file:
+#     snakemake --snakefile scripts/snakemake/Snakefile --configfile inputs.yaml --cores 8
+# runs the tools on the PATH, and with --sdm apptainer each rule runs in the image permutect_docker, a Docker image
+# (us.gcr.io/broad-dsde-methods/davidben/permutect:<release>-cpu) or a local .sif file.  Apptainer mounts the home and
+# working directories and /tmp, so inputs elsewhere need --apptainer-args "--bind <directory>".  The inputs are local
+# files.  The outputs go in output_dir, by default "permutect", in a directory per task, named after the WDL's task and
+# with the WDL's output file names, eg permutect/PermutectFiltering/permutect-filtered.vcf.gz.
+#
+# Each rule runs in its task's directory with the command of the WDL's task, so keep the two in step.
+
+import os
+import re
+import shlex
+
+# permutect.wdl's inputs that calling uses, and their defaults, None for none
+REQUIRED = "required"
+INPUTS = {
+    # required, as in permutect.wdl, where artifact_model is optional only because making a training dataset needs none
+    "artifact_model": REQUIRED,
+    "ref_fasta": REQUIRED,
+    "primary_bam": REQUIRED,
+    "control_bam": REQUIRED,
+    "intervals": REQUIRED,
+    "germline_resource": REQUIRED,
+    "common_variants_vcf": REQUIRED,
+    "masks": None,
+    "is_exome": False,
+    "scatter_count": None,
+    "tumor_only": False,
+    "force_call_vcf": [],
+    "force_call_filtered_alleles": False,
+    "dragstr_model": None,
+    "run_orientation_bias_mixture_model_filter": False,
+    "slippage_model": None,
+    "replication_timing": None,
+    "filter_pcr_errors": False,
+    "propose_variants_extra_args": None,
+    "segment_pileups_extra_args": None,
+    "permutect_filtering_extra_args": None,
+    "num_spectrum_iterations": None,
+    "spectrum_learning_rate": None,
+    "spectrum_batch_size": None,
+    "batch_size": 2048,
+    "num_workers": None,
+    "segment_pileups_mem": None,
+    "permutect_docker": None,
+    # this port's own: the directory of the outputs
+    "output_dir": "permutect",
+}
+unknown = sorted(set(config) - set(INPUTS))
+if unknown:
+    raise ValueError(
+        f"Not inputs of the Snakemake port of permutect.wdl: {unknown}.  It calls only: it doesn't make training "
+        "datasets, take cached propose_variants outputs or evaluate the calls against a truth VCF."
+    )
+missing = [key for key, default in INPUTS.items() if default == REQUIRED and key not in config]
+if missing:
+    raise ValueError(f"Missing inputs: {missing}.  As in permutect.wdl, each must be given, if only as [] or null.")
+IN = {key: config.get(key, default) for key, default in INPUTS.items()}
+
+# Absolute paths, since each rule runs in its task's directory.  Each VCF input, [vcf] or [vcf, index], becomes the VCF
+# and its index, which the tools find by name beside it: the VCF's path plus .tbi for a bgzipped VCF, or .idx.
+OUT = os.path.abspath(IN["output_dir"])
+
+
+def absolute(paths):
+    return [os.path.abspath(path) for path in paths]
+
+
+def with_index(vcf):
+    vcf = absolute(vcf)
+    return vcf + [vcf[0] + (".tbi" if re.search(r"\.b?gz$", vcf[0]) else ".idx")] if len(vcf) == 1 else vcf
+
+
+def optional_file(path):
+    return os.path.abspath(path) if path is not None else None
+
+
+FASTA = IN["ref_fasta"]
+REFERENCE = absolute([FASTA, FASTA + ".fai"] + ([FASTA + ".gzi"] if FASTA.endswith(".gz") else []))
+TUMOR_READS = absolute(IN["primary_bam"])
+# a tumor-only run ignores the normal's reads
+TUMOR_ONLY_MODE = IN["tumor_only"] or not IN["control_bam"]
+NORMAL_READS = [] if TUMOR_ONLY_MODE else absolute(IN["control_bam"])
+INTERVALS = absolute(IN["intervals"])
+GERMLINE_RESOURCE = with_index(IN["germline_resource"]) if IN["germline_resource"] else []
+COMMON_VARIANTS = with_index(IN["common_variants_vcf"]) if IN["common_variants_vcf"] else []
+FORCE_CALL = with_index(IN["force_call_vcf"]) if IN["force_call_vcf"] else []
+MASKS, DRAGSTR_MODEL, ARTIFACT_MODEL, SLIPPAGE_MODEL, REPLICATION_TIMING = map(
+    optional_file,
+    (IN["masks"], IN["dragstr_model"], IN["artifact_model"], IN["slippage_model"], IN["replication_timing"]),
+)
+SCATTERS = range(IN["scatter_count"] or (4 if IN["is_exome"] else 20))
+ORIENTATION = IN["run_orientation_bias_mixture_model_filter"]
+# propose_variants tabulates the pileups at the common variants, which segment_pileups segments
+PILEUPS = bool(COMMON_VARIANTS)
+
+# the image of every rule with --sdm apptainer: a local .sif file, or else a Docker image
+if IN["permutect_docker"] is None or os.path.isfile(IN["permutect_docker"]):
+    IMAGE = IN["permutect_docker"]
+else:
+    IMAGE = "docker://" + IN["permutect_docker"]
+
+
+def task_file(task: str, name: str) -> str:
+    return os.path.join(OUT, task, name)
+
+
+def scatter_file(name: str, index="{index}") -> str:
+    return os.path.join(OUT, "ProposeVariants", f"scatter-{index}", name)
+
+
+def scatter_files(name: str) -> list[str]:
+    """a file of every scatter, in the order of the scatters, which is the genome's"""
+    return [scatter_file(name, index) for index in SCATTERS]
+
+
+def option(flag: str, value) -> str:
+    """the option and its value, or nothing without a value"""
+    return f"{flag} {shlex.quote(str(value))}" if value is not None else ""
+
+
+def size_gb(paths) -> float:
+    return sum(os.path.getsize(path) for path in paths) / 2**30
+
+
+# ---- the outputs, as permutect.wdl's ----
+
+PROPOSALS = {
+    "vcf": "output.vcf.gz",
+    "vcf_idx": "output.vcf.gz.tbi",
+    "stats": "output.vcf.gz.stats",
+    "dataset": "dataset.txt.gz",
+    "contigs_table": "contigs.table",
+    "read_groups_table": "read-groups.table",
+}
+PROPOSALS |= {"f1r2_counts": "f1r2.tar.gz"} if ORIENTATION else {}
+PROPOSALS |= {"tumor_pileups": "tumor-pileups.table"} if PILEUPS else {}
+PROPOSALS |= {"normal_pileups": "normal-pileups.table"} if PILEUPS and NORMAL_READS else {}
+
+MERGED = {
+    "vcf": task_file("MergeProposals", "merged.vcf.gz"),
+    "vcf_idx": task_file("MergeProposals", "merged.vcf.gz.tbi"),
+    "stats": task_file("MergeProposals", "merged.stats"),
+}
+MERGED |= {"tumor_pileups": task_file("MergeProposals", "tumor-pileups.tsv")} if PILEUPS else {}
+MERGED |= {"normal_pileups": task_file("MergeProposals", "normal-pileups.tsv")} if PILEUPS and NORMAL_READS else {}
+
+SEGMENTS = {
+    "germline_model": task_file("SegmentPileups", "germline-model.pt"),
+    "tumor_segments": task_file("SegmentPileups", "tumor.segments.table"),
+    "tumor_segments_plot": task_file("SegmentPileups", "tumor.segments.png"),
+    "contamination_table": task_file("SegmentPileups", "contamination.table"),
+}
+SEGMENTS |= {
+    "normal_segments": task_file("SegmentPileups", "normal.segments.table"),
+    "normal_segments_plot": task_file("SegmentPileups", "normal.segments.png"),
+} if NORMAL_READS else {}
+GERMLINE_MODEL = SEGMENTS["germline_model"] if PILEUPS else None
+
+READ_ORIENTATION_MODEL = task_file("LearnReadOrientationModel", "read-orientation-model.pt") if ORIENTATION else None
+
+FILTERED = {
+    "output_vcf": task_file("PermutectFiltering", "permutect-filtered.vcf.gz"),
+    "output_vcf_idx": task_file("PermutectFiltering", "permutect-filtered.vcf.gz.tbi"),
+    "tensorboard_report": task_file("PermutectFiltering", "tensorboard.tar"),
+}
+
+
+rule all:
+    input:
+        **FILTERED,
+        proposed_vcf=MERGED["vcf"],
+        proposed_vcf_idx=MERGED["vcf_idx"],
+        proposal_stats=MERGED["stats"],
+        # each scatter's tables are the same, from the reads' headers
+        permutect_contigs_table=scatter_file(PROPOSALS["contigs_table"], 0),
+        permutect_read_groups_table=scatter_file(PROPOSALS["read_groups_table"], 0),
+        segments=list(SEGMENTS.values()) if PILEUPS else [],
+        read_orientation_model=[READ_ORIENTATION_MODEL] if ORIENTATION else [],
+
+
+def propose_variants_arguments(wildcards) -> str:
+    """propose_variants' arguments but the threads and the extra arguments, as in the WDL's ProposeVariants"""
+    # the reads, with their indices if every sample's has one, and the normal's, all of whose samples are normals
+    samples = [TUMOR_READS] + ([NORMAL_READS] if NORMAL_READS else [])
+    args = ["-I", TUMOR_READS[0]]
+    if NORMAL_READS:
+        args += ["-I", NORMAL_READS[0], "--normal-input", NORMAL_READS[0]]
+    if all(len(reads) > 1 for reads in samples):
+        for reads in samples:
+            args += ["--read-index", reads[1]]
+    if GERMLINE_RESOURCE:
+        args += ["--germline-resource", GERMLINE_RESOURCE[0]]
+    # the pileup summaries of the tumor, and of the normal if there is one, at the common variants
+    if PILEUPS:
+        args += ["--common-variants-for-pileup-summaries", COMMON_VARIANTS[0]]
+        args += ["--pileup-summaries-min-population-af", "0.01", "--pileup-summaries-max-population-af", "0.99"]
+        args += ["--tumor-pileup-summaries", PROPOSALS["tumor_pileups"]]
+        if NORMAL_READS:
+            args += ["--normal-pileup-summaries", PROPOSALS["normal_pileups"]]
+    if FORCE_CALL:
+        args += ["--alleles", FORCE_CALL[0]]
+    args = ["-R", REFERENCE[0]] + args
+    for interval_file in INTERVALS:
+        args += ["-L", interval_file]
+    args += ["-XL", MASKS] if MASKS else []
+    args += ["--scatter-count", str(len(SCATTERS)), "--scatter-index", wildcards.index]
+    args += ["--dragstr-params-path", DRAGSTR_MODEL] if DRAGSTR_MODEL else []
+    args += ["--f1r2-tar-gz", PROPOSALS["f1r2_counts"]] if ORIENTATION else []
+    args += ["--force-call-filtered-alleles"] if IN["force_call_filtered_alleles"] else []
+    args += ["--permutect-test-dataset", PROPOSALS["dataset"], "-O", PROPOSALS["vcf"]]
+    return shlex.join(args)
+
+
+# propose_variants on a scatter of the intervals: its unfiltered VCF, stats, F1R2 counts, pileup summaries at the
+# common variants, and test dataset
+rule ProposeVariants:
+    input:
+        reference=REFERENCE,
+        reads=TUMOR_READS + NORMAL_READS,
+        vcfs=GERMLINE_RESOURCE + COMMON_VARIANTS + FORCE_CALL,
+        other=INTERVALS + [path for path in (MASKS, DRAGSTR_MODEL) if path],
+    output:
+        **{name: scatter_file(file) for name, file in PROPOSALS.items()},
+    container: IMAGE
+    # propose_variants calls regions on every thread.  On Terra in November 2026 it peaked at 0.2 GB on genomes.
+    threads: 2
+    resources:
+        mem_mb=2000,
+    params:
+        dir=scatter_file(""),
+        arguments=propose_variants_arguments,
+        extra=IN["propose_variants_extra_args"] or "",
+    shell:
+        """
+        cd {params.dir}
+        # the outputs, even those that stay empty
+        touch dataset.txt.gz contigs.table read-groups.table
+        propose_variants {params.arguments} --threads {threads} {params.extra}
+        """
+
+
+# merge the scatters' VCFs, stats and, when there are common variants, the tumor's and normal's pileup summaries, all
+# in the order of the scatters
+rule MergeProposals:
+    input:
+        vcfs=scatter_files(PROPOSALS["vcf"]),
+        stats=scatter_files(PROPOSALS["stats"]),
+        tumor_pileups=scatter_files("tumor-pileups.table") if "tumor_pileups" in PROPOSALS else [],
+        normal_pileups=scatter_files("normal-pileups.table") if "normal_pileups" in PROPOSALS else [],
+    output:
+        **MERGED,
+    container: IMAGE
+    resources:
+        mem_mb=1000,
+    params:
+        dir=task_file("MergeProposals", ""),
+    shell:
+        """
+        cd {params.dir}
+        merge_proposals --vcfs {input.vcfs:q} --output_vcf merged.vcf.gz \
+            --stats {input.stats:q} --output_stats merged.stats \
+            --tumor_pileups {input.tumor_pileups:q} --output_tumor_pileups tumor-pileups.tsv \
+            --normal_pileups {input.normal_pileups:q} --output_normal_pileups normal-pileups.tsv
+        """
+
+
+# concatenate the scatters' bgzipped test datasets, which, as bgzipped files do, concatenate as they are
+rule ConcatenateDatasets:
+    input:
+        scatter_files(PROPOSALS["dataset"]),
+    output:
+        task_file("ConcatenateDatasets", "concatenated.txt.gz"),
+    container: IMAGE
+    params:
+        dir=task_file("ConcatenateDatasets", ""),
+    shell:
+        """
+        cd {params.dir}
+        cat {input:q} > concatenated.txt.gz
+        """
+
+
+# Split multiallelic records into biallelic ones, which keep the position and the alleles that propose_variants wrote,
+# by which filter_variants finds each record's datum.  PermutectFiltering normalizes its output.
+rule SplitMultiallelics:
+    input:
+        MERGED["vcf"],
+    output:
+        task_file("SplitMultiallelics", "output.vcf"),
+    container: IMAGE
+    resources:
+        mem_mb=4000,
+    params:
+        dir=task_file("SplitMultiallelics", ""),
+    shell:
+        """
+        cd {params.dir}
+        bcftools norm --no-version -m -any {input:q} > output.vcf
+        """
+
+
+# segment the tumor, and the normal if there is one, by minor allele fraction, and estimate the tumor's contamination
+rule SegmentPileups:
+    input:
+        tumor_pileups=MERGED.get("tumor_pileups", []),
+        normal_pileups=MERGED.get("normal_pileups", []),
+    output:
+        **SEGMENTS,
+    container: IMAGE
+    threads: 4
+    # as permutect.wdl estimates the peak memory, plus 1.5 GB of margin, from the larger sample's table of pileups
+    resources:
+        mem_mb=lambda wildcards, input: (
+            IN["segment_pileups_mem"] * 1000
+            if IN["segment_pileups_mem"]
+            else int((2.0 + 33 * max(size_gb([path]) for path in input) + 1.5) * 1000)
+        ),
+    params:
+        dir=task_file("SegmentPileups", ""),
+        normal=lambda wildcards, input: (
+            f"--normal_input {shlex.quote(input.normal_pileups)} --normal_output normal.segments.table "
+            "--normal_plot normal.segments.png"
+            if NORMAL_READS
+            else ""
+        ),
+        extra=IN["segment_pileups_extra_args"] or "",
+    shell:
+        """
+        cd {params.dir}
+        segment_pileups --input {input.tumor_pileups:q} --output tumor.segments.table --plot tumor.segments.png \
+            {params.normal} --contamination_table contamination.table --germline_model germline-model.pt \
+            {params.extra}
+        """
+
+
+# learn the tumor's read orientation artifact model from the F1R2 counts of propose_variants' scatters, given
+# segment_pileups' germline model if there is one
+rule LearnReadOrientationModel:
+    input:
+        f1r2_counts=scatter_files("f1r2.tar.gz"),
+        germline_model=[GERMLINE_MODEL] if GERMLINE_MODEL else [],
+    output:
+        READ_ORIENTATION_MODEL or task_file("LearnReadOrientationModel", "read-orientation-model.pt"),
+    container: IMAGE
+    threads: 4
+    # as permutect.wdl estimates the peak memory, plus 1.5 GB of margin: about 1.35 GB plus, per GB of F1R2 counts,
+    # 38 GB with a germline model or 16 GB without
+    resources:
+        mem_mb=lambda wildcards, input: int(
+            (1.35 + (38 if GERMLINE_MODEL else 16) * size_gb(input.f1r2_counts) + 1.5) * 1000
+        ),
+    params:
+        dir=task_file("LearnReadOrientationModel", ""),
+        germline_model=option("--germline_model", GERMLINE_MODEL),
+    shell:
+        """
+        cd {params.dir}
+        learn_read_orientation_model --input {input.f1r2_counts:q} {params.germline_model} \
+            --output read-orientation-model.pt
+        """
+
+
+def dataloader_workers(threads: int) -> int:
+    """filter_variants' DataLoader workers, by default 2 if it has at least 4 threads and none otherwise"""
+    return IN["num_workers"] if IN["num_workers"] is not None else (2 if threads >= 4 else 0)
+
+
+def filtering_mem_mb(wildcards, input, threads) -> int:
+    """as permutect.wdl estimates the peak memory, plus 1 GB of margin"""
+    preprocessing_gb = 1.7 + 0.45 * threads
+    filtering_gb = 2.4 + 1.8 * size_gb([input.test_dataset]) + 0.15 * dataloader_workers(threads)
+    return int((max(preprocessing_gb, filtering_gb) + 1.0) * 1024)
+
+
+# filter propose_variants' calls with the artifact model: pre_permutect_filtering, then filter_variants
+rule PermutectFiltering:
+    input:
+        proposed_vcf=rules.SplitMultiallelics.output[0],
+        reference=REFERENCE,
+        artifact_model=ARTIFACT_MODEL,
+        test_dataset=rules.ConcatenateDatasets.output[0],
+        contigs_table=scatter_file(PROPOSALS["contigs_table"], 0),
+        proposal_stats=MERGED["stats"],
+        models=[path for path in (GERMLINE_MODEL, READ_ORIENTATION_MODEL, SLIPPAGE_MODEL, REPLICATION_TIMING) if path],
+    output:
+        **FILTERED,
+    container: IMAGE
+    # one process per thread reads and normalizes chunks of the test dataset
+    threads: 4
+    resources:
+        mem_mb=filtering_mem_mb,
+    params:
+        dir=task_file("PermutectFiltering", ""),
+        reference=REFERENCE[0],
+        hairpin_filter="" if IN["filter_pcr_errors"] else "--no_hairpin_filter",
+        batch_size=IN["batch_size"],
+        num_workers=lambda wildcards, threads: dataloader_workers(threads),
+        spectrum=" ".join(
+            option(flag, IN[name])
+            for flag, name in (
+                ("--num_spectrum_iterations", "num_spectrum_iterations"),
+                ("--spectrum_learning_rate", "spectrum_learning_rate"),
+                ("--spectrum_batch_size", "spectrum_batch_size"),
+            )
+        ),
+        models=" ".join(
+            option(flag, path)
+            for flag, path in (
+                ("--germline_model", GERMLINE_MODEL),
+                ("--read_orientation_model", READ_ORIENTATION_MODEL),
+                ("--slippage_model", SLIPPAGE_MODEL),
+            )
+        ),
+        replication_timing=option("--replication_timing", REPLICATION_TIMING),
+        extra=IN["permutect_filtering_extra_args"] or "",
+    shell:
+        """
+        cd {params.dir}
+
+        pre_permutect_filtering --input {input.proposed_vcf:q} --reference {params.reference:q} \
+            --output pre-filtered.vcf {params.hairpin_filter}
+
+        # The calls are left-aligned and trimmed after filtering, which needs propose_variants' representation of the
+        # variants, then bgzipped and indexed.
+        filter_variants --input pre-filtered.vcf --test_dataset {input.test_dataset:q} \
+            --artifact_model {input.artifact_model:q} \
+            --contigs_table {input.contigs_table:q} \
+            --reference {params.reference:q} \
+            --output permutect-filtered.vcf.gz \
+            --tensorboard_dir tensorboard \
+            --batch_size {params.batch_size} --num_workers {params.num_workers} --num_processes {threads} \
+            {params.spectrum} \
+            {params.models} \
+            --proposal_stats {input.proposal_stats:q} \
+            {params.replication_timing} \
+            {params.extra}
+
+        tar cvf tensorboard.tar tensorboard/
+        """

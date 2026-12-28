@@ -892,3 +892,65 @@ def test_posterior_data_artifact_logits_are_deterministic(tmp_path):
     model.train(True)
     second_logits = artifact_logits()
     assert np.array_equal(first_logits, second_logits)
+
+
+def stand_in_for_make_filtered_vcf(recorded: dict, records: list[str] = ()):
+    """make_filtered_vcf without filtering: it records its arguments and writes a VCF of the given records on chr1"""
+
+    def make_filtered_vcf(**kwargs):
+        recorded.update(kwargs)
+        lines = [
+            "##fileformat=VCFv4.2",
+            "##contig=<ID=chr1,length=300>",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO",
+        ]
+        with open(kwargs["output_vcf"], "w") as file:
+            file.write("\n".join(lines + list(records)) + "\n")
+
+    return make_filtered_vcf
+
+
+def stand_in_filtering_words(output_vcf, *words) -> list[str]:
+    # the required arguments, of files that the stand-in for make_filtered_vcf doesn't read, and the given ones
+    files = {constants.INPUT_NAME: "input.vcf", constants.TEST_DATASET_NAME: "dataset.txt"}
+    files |= {constants.ARTIFACT_MODEL_NAME: "model.pt", constants.CONTIGS_TABLE_NAME: "contigs.table"}
+    files[constants.OUTPUT_NAME] = str(output_vcf)
+    return [word for name, value in files.items() for word in ("--" + name, value)] + list(words)
+
+
+@pytest.mark.parametrize("genomic_span", [None, "60000000"])
+def test_the_genomic_span_is_by_default_the_callable_sites_of_the_proposal_stats(tmp_path, monkeypatch, genomic_span):
+    recorded = {}
+    monkeypatch.setattr(filter_variants, "make_filtered_vcf", stand_in_for_make_filtered_vcf(recorded))
+    stats = write_stats(tmp_path / "proposal.stats", [])
+    words = ["--" + constants.PROPOSAL_STATS_NAME, str(stats)]
+    words += ["--" + constants.GENOMIC_SPAN_NAME, genomic_span] if genomic_span is not None else []
+    filter_variants.main_without_parsing(filter_variants.parse_arguments(stand_in_filtering_words("out.vcf", *words)))
+    # write_stats' callable sites, unless --genomic_span overrides them
+    assert recorded["genomic_span"] == (2900000000 if genomic_span is None else 60000000)
+
+    # without either, there is no genomic span
+    with pytest.raises(SystemExit):
+        filter_variants.parse_arguments(stand_in_filtering_words("out.vcf"))
+
+
+@pytest.mark.parametrize("with_reference", [True, False])
+def test_the_output_vcf_is_normalized_bgzipped_and_indexed(tmp_path, monkeypatch, with_reference):
+    # filter_variants' VCF has propose_variants' representation of the variants: here a deletion of a T from the run of
+    # Ts at 100-110, which the reference left-aligns.  An output whose name ends in .gz is bgzipped and indexed.
+    reference = list(("ACG" * 100)[:300])
+    reference[99:110] = "T" * 11
+    (tmp_path / "ref.fasta").write_text(">chr1\n" + "".join(reference) + "\n")
+    (tmp_path / "ref.fasta.fai").write_text("chr1\t300\t6\t300\t301\n")
+    records = ["chr1\t105\t.\tTT\tT\t.\tPASS\t."]
+    monkeypatch.setattr(filter_variants, "make_filtered_vcf", stand_in_for_make_filtered_vcf({}, records))
+    output_vcf = tmp_path / "output" / "filtered.vcf.gz"
+    output_vcf.parent.mkdir()
+    words = ["--" + constants.GENOMIC_SPAN_NAME, "1000"]
+    words += ["--" + constants.REFERENCE_NAME, str(tmp_path / "ref.fasta")] if with_reference else []
+    filter_variants.main_without_parsing(filter_variants.parse_arguments(stand_in_filtering_words(output_vcf, *words)))
+
+    expected = (99, "GT", ["G"]) if with_reference else (105, "TT", ["T"])
+    assert [(v.POS, v.REF, v.ALT) for v in cyvcf2.VCF(str(output_vcf))] == [expected]
+    # the index beside the VCF, and nothing else: filter_variants' own VCF was temporary
+    assert sorted(path.name for path in output_vcf.parent.iterdir()) == ["filtered.vcf.gz", "filtered.vcf.gz.tbi"]
