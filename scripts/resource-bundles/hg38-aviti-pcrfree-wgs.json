@@ -1,0 +1,18 @@
+{
+    "description": "GRCh38 with chr contig names (Homo_sapiens_assembly38, the no-alt analysis set, GIAB's GRCh38); Element AVITI, PCR-free whole genomes; models from SMaHT's COLO829BL",
+    "germline_resource": "gs://permutect/germline-resources/dbsnp_plus_aou_common-hg38-with-gnomad-mnvs-AF-only.vcf.gz",
+    "common_variants_vcf": "gs://permutect/germline-resources/af-only-gnomad-4.1.0-hg38-biallelic-snps-gt-0_02.vcf.gz",
+    "dragstr_model": "gs://permutect/dragstr-models/smaht-colo829-aviti.dragstr",
+    "slippage_model": "gs://permutect/slippage-models/v1.0.0/smaht-colo829-aviti-wgs.COLO829_AVITI_N.hg38.slippage-model.pt",
+    "replication_timing": "gs://permutect/replication-timing/replication_timing_hg38_10kb.bedgraph.gz",
+    "is_exome": false,
+    "md5": {
+        "dbsnp_plus_aou_common-hg38-with-gnomad-mnvs-AF-only.vcf.gz": "920d03f423a0ffd42c836bb02dea12e4",
+        "dbsnp_plus_aou_common-hg38-with-gnomad-mnvs-AF-only.vcf.gz.tbi": "af4aadeac9fc8d41455a4b6fe8276a0e",
+        "af-only-gnomad-4.1.0-hg38-biallelic-snps-gt-0_02.vcf.gz": "a45df4caa1dfaea19718001f87b23631",
+        "af-only-gnomad-4.1.0-hg38-biallelic-snps-gt-0_02.vcf.gz.tbi": "5058ea3720067f8ce0ca257befd921fd",
+        "smaht-colo829-aviti.dragstr": "de79268ffcc0624c4efb38e2ade2cc0a",
+        "smaht-colo829-aviti-wgs.COLO829_AVITI_N.hg38.slippage-model.pt": "6e76aab1930016f8556dbed780498384",
+        "replication_timing_hg38_10kb.bedgraph.gz": "aaef339146183bad099364c59b5c5ff2"
+    }
+}

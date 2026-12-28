@@ -150,8 +150,9 @@ def test_inputs_with_empty_string_hacks_are_used_only_through_them():
         rest_of_workflow = re.sub(HACK_DECLARATION, "", body, flags=re.M)
         for hack, name in re.findall(HACK_DECLARATION, body, re.M):
             num_hacks += 1
-            # a use of the input itself, not the name of a call input that the hack is bound to
-            if re.search(r"\b" + name + r"\b(?!\s*=[^=])", rest_of_workflow):
+            # a use of the input itself, not the name of a call input that the hack is bound to, nor a struct's member of
+            # the same name, such as resource_bundle's bundle.slippage_model
+            if re.search(r"(?<!\.)\b" + name + r"\b(?!\s*=[^=])", rest_of_workflow):
                 misused.append(f"{os.path.basename(wdl)}: {name} is used instead of {hack}")
             if not re.search(r"\b" + hack + r"\b", rest_of_workflow):
                 misused.append(f"{os.path.basename(wdl)}: {hack} is never used")

@@ -1,0 +1,14 @@
+{
+    "description": "the resources of the SEQC2 WES slices, for tests of the workflows' input resource_bundle: paths relative to this file, which a bundle may have, and no DRAGstr model or replication timing",
+    "germline_resource": "dbsnp_plus_aou_common-hg38-with-gnomad-mnvs-AF-only.vcf.gz",
+    "common_variants_vcf": "af-only-gnomad-4.1.0-hg38-biallelic-snps-gt-0_02.vcf.gz",
+    "slippage_model": "../seqc2-wes-chr20.slippage-model.pt",
+    "is_exome": true,
+    "md5": {
+        "dbsnp_plus_aou_common-hg38-with-gnomad-mnvs-AF-only.vcf.gz": "85ef2ef5629678c92378bab6b71cf036",
+        "dbsnp_plus_aou_common-hg38-with-gnomad-mnvs-AF-only.vcf.gz.tbi": "8b684252f2938ffdebe19c4f9fa2155c",
+        "af-only-gnomad-4.1.0-hg38-biallelic-snps-gt-0_02.vcf.gz": "838310bc78e347fba14bb0e9a7209bed",
+        "af-only-gnomad-4.1.0-hg38-biallelic-snps-gt-0_02.vcf.gz.tbi": "d67439b766a59cdf06437c2b1b166703",
+        "seqc2-wes-chr20.slippage-model.pt": "b0c10f77b262e3f3e9754cd9a27591e2"
+    }
+}

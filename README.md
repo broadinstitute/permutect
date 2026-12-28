@@ -66,7 +66,7 @@ Without make_training_dataset, scripts/permutect.wdl runs propose_variants, with
 - With run_orientation_bias_mixture_model_filter, eg for FFPE samples, learn_read_orientation_model learns the priors of read orientation artifacts from the F1R2 counts that propose_variants collects.
 - filter_variants uses the artifact model from the training workflow to compute artifact likelihoods, fits the sample-specific biology model, and generates a filtered VCF.  It may also take a slippage model (below) for indels in short tandem repeats, and a replication timing track, with which the somatic prior of SNVs depends on how late each region of the genome replicates.
 
-Given a truth VCF, the workflow evaluates the filtered calls with concordance.
+Given a truth VCF, the workflow evaluates the filtered calls with concordance.  Its resources other than the artifact model may all come from one input, a resource bundle for the reference, sequencing platform and assay ([Resource bundles](#resource-bundles-scriptsresource-bundles)).
 
 ### Calling a cohort tumor-only (scripts/permutect_cohort.wdl)
 For many samples called tumor-only on small territories, such as the drivers of clonal hematopoiesis in a cohort's genomes, scripts/permutect_cohort.wdl runs what a tumor-only run of scripts/permutect.wdl with one scatter runs, with the same commands, but on a VM per chunk of a sample list rather than six small VMs per sample.  On each VM, call_samples calls the chunk's samples one after another, or several at once, with the reference and the resources localized once for them all.  It downloads each sample's reads, the next sample's while it calls this one: by default (reads_mode slices, if there are intervals and every sample's reads are a CRAM) only the CRAM containers within 1 kb of the intervals, about half of a genome's CRAM for a territory of exomes and drivers, and otherwise (download) whole; or it streams them; saves each finished sample's outputs to a checkpoint directory, so that a preempted VM resumes where it stopped; tries a failing sample again and then records it as failed while the others go on; and names samples in its logs only by their ordinal in the sample list.  The workflow fails before calling anything if the list has more than max_samples samples, by default 100.
@@ -78,9 +78,7 @@ ref_fasta: /refs/Homo_sapiens_assembly38.fasta
 primary_bam: [/data/tumor.bam, /data/tumor.bai]
 control_bam: [/data/normal.bam, /data/normal.bai]
 intervals: [/refs/exome-targets.interval_list]
-is_exome: true
-germline_resource: [/refs/dbsnp_plus_aou_common-hg38-with-gnomad-mnvs-AF-only.vcf.gz]
-common_variants_vcf: [/refs/af-only-gnomad-4.1.0-hg38-biallelic-snps-gt-0_02.vcf.gz]
+resource_bundle: /refs/hg38-novaseq6000-twist-wes/hg38-novaseq6000-twist-wes.json
 artifact_model: /refs/permutect-<release>-artifact-model.pt
 permutect_docker: us.gcr.io/broad-dsde-methods/davidben/permutect:<release>-cpu
 ```
@@ -89,7 +87,7 @@ and with a container engine each task runs in the image permutect_docker:
 snakemake --snakefile scripts/snakemake/Snakefile --configfile inputs.yaml --cores 8 --sdm apptainer
 nextflow run scripts/nextflow/main.nf -params-file inputs.yaml -profile docker
 ```
-Each writes its outputs to output_dir, by default "permutect", in a directory per task named after the WDL's task, eg permutect/PermutectFiltering/permutect-filtered.vcf.gz.  The inputs are local files, such as the resources of gs://permutect once downloaded ([Resources](#resources)), and each sample's reads should come with their index.  Apptainer mounts only the home and working directories and /tmp, so Snakemake needs `--apptainer-args "--bind <directory>"` for inputs elsewhere.
+Each writes its outputs to output_dir, by default "permutect", in a directory per task named after the WDL's task, eg permutect/PermutectFiltering/permutect-filtered.vcf.gz.  The inputs are local files, such as a resource bundle and the artifact model once downloaded ([Resources](#resources)), and each sample's reads should come with their index.  Apptainer mounts only the home and working directories and /tmp, so Snakemake needs `--apptainer-args "--bind <directory>"` for inputs elsewhere.
 
 ### learn-slippage-model (scripts/learn_slippage_model.wdl)
 This workflow learns a sequencing technology's rates of polymerase slippage in short tandem repeats from one sample sequenced with it, eg a normal: collect_str_slippage_counts counts the fragments that change each repeat's length, and learn_slippage_model fits the model, which is the slippage_model input of the calling workflows.
@@ -106,12 +104,38 @@ gcloud storage cp gs://permutect/permutect-models/permutect-v1.0.0-artifact-mode
 curl -O https://storage.googleapis.com/permutect/permutect-models/permutect-v1.0.0-artifact-model.pt
 ```
 and each VCF with its .tbi index.  Each release's notes list the files that its calling configuration uses.  The bucket has:
+- bundles: resource bundles for each release (below)
 - permutect-models: each release's artifact model
 - slippage-models: slippage models of the sequencing technologies of our evaluations, for each release
+- dragstr-models: DRAGstr models of sequencing technologies, propose_variants' --dragstr-params-path (the dragstr_model input)
 - germline-resources: germline resources with population allele frequencies, including gnomAD's multi-nucleotide variants, and common SNPs for segment_pileups, for hg38 and hg19, with a README
 - replication-timing: replication timing tracks for hg38 and b37
 - resources: the easy STR regions of hg38 and b37, for learn-slippage-model
 - mitochondria: PhyloTree 17 (Forensic Update 1), the phylogeny of human mtDNA haplogroups, as distributed with [haplogrep](https://github.com/genepi/haplogrep-cmd) (phylotree17_FU1a.xml and weights17_FU1a.txt), for the contamination filter of pre_permutect_filtering --mitochondria-mode.  Please cite van Oven and Kayser, "Updated comprehensive phylogenetic tree of global human mitochondrial DNA variation", Hum Mutat 30:E386–E394 (2009), and Dür, Huber and Parson, "Fine-Tuning Phylogenetic Alignment and Haplogrouping of mtDNA Sequences", Int J Mol Sci 22:5747 (2021).
+
+### Resource bundles (scripts/resource-bundles)
+Instead of each resource, scripts/permutect.wdl and its Snakemake and Nextflow ports can take one input, resource_bundle: a JSON file of the resources for one reference, sequencing platform and assay.  It gives the inputs germline_resource, common_variants_vcf, dragstr_model, slippage_model, replication_timing and is_exome.  The artifact model, which doesn't depend on the platform, stays a separate input.  Each of those inputs overrides the bundle if given, while one left unset, "" or [] takes the bundle's, so to go without one of a bundle's resources, give the inputs instead of the bundle.
+
+The bundles for each release are in gs://permutect/bundles/<release>/, eg gs://permutect/bundles/v1.0.0/hg38-novaseq6000-pcrfree-wgs.json, and in scripts/resource-bundles.  Their resources are files of gs://permutect, which runs on Terra read from the bucket.  For runs on local files, scripts/download_resource_bundle.py, which needs only Python, downloads a bundle's files, about 6 GB, most of it the germline resource, checks their MD5s and writes a copy of the bundle with the downloaded files' paths:
+```bash
+python3 scripts/download_resource_bundle.py gs://permutect/bundles/v1.0.0/hg38-novaseq6000-twist-wes.json /refs/hg38-novaseq6000-twist-wes
+```
+for a run's resource_bundle /refs/hg38-novaseq6000-twist-wes/hg38-novaseq6000-twist-wes.json.  The bundles are for GRCh38 with chr contig names, such as Homo_sapiens_assembly38, the no-alt analysis set or GIAB's GRCh38, and share its germline resource, common SNPs and replication timing track.  Their models of the sequencing technology each come from one sample:
+
+| Bundle | Platform and assay | Models from |
+|---|---|---|
+| `hg38-hiseqx-pcrfree-wgs` | Illumina HiSeq X, PCR-free genomes | GIAB NA24143 (HG004), sequenced in 2018 |
+| `hg38-hiseq4000-pcrfree-wgs` | Illumina HiSeq 4000, PCR-free genomes | SEQC2 WGS_IL_N_2, with no DRAGstr model |
+| `hg38-novaseq6000-pcrfree-wgs` | Illumina NovaSeq 6000, PCR-free genomes | GIAB HG008-N-D, sequenced at Baylor College of Medicine |
+| `hg38-novaseq6000-pcr-wgs` | Illumina NovaSeq 6000, genomes with PCR (TruSeq Nano) | CASTLE HCC1954BL |
+| `hg38-novaseqx-pcrfree-wgs` | Illumina NovaSeq X, PCR-free genomes | SMaHT COLO829BL, sequenced at the University of Washington |
+| `hg38-ug100-pcrfree-wgs` | Ultima Genomics UG 100, PCR-free genomes | GIAB HG008-N-D |
+| `hg38-aviti-pcrfree-wgs` | Element AVITI, PCR-free genomes | SMaHT COLO829BL |
+| `hg38-novaseq6000-twist-wes` | Illumina NovaSeq 6000, Twist exomes | RGP_22_2, sequenced at the Broad Institute in 2018 |
+| `hg38-hiseq4000-wes` | Illumina HiSeq 4000, exomes | SEQC2 WES_IL_N_2, with no DRAGstr model |
+| `hg38-hiseq2500-wes` | Illumina HiSeq 2500, exomes | SEQC2 WES_NV_N_3, with no DRAGstr model |
+
+`python3 scripts/download_resource_bundle.py --check <bundle>` checks that a bundle's files exist with its MD5s, without downloading them.  You can also write your own bundle, in the same format: its paths are relative to it unless absolute or URLs, such as gs:// URLs for runs on Terra.
 
 # Development
 

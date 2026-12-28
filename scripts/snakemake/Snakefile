@@ -8,10 +8,12 @@
 # (us.gcr.io/broad-dsde-methods/davidben/permutect:<release>-cpu) or a local .sif file.  Apptainer mounts the home and
 # working directories and /tmp, so inputs elsewhere need --apptainer-args "--bind <directory>".  The inputs are local
 # files.  The outputs go in output_dir, by default "permutect", in a directory per task, named after the WDL's task and
-# with the WDL's output file names, eg permutect/PermutectFiltering/permutect-filtered.vcf.gz.
+# with the WDL's output file names, eg permutect/PermutectFiltering/permutect-filtered.vcf.gz.  A resource_bundle is a
+# local file, such as one that scripts/download_resource_bundle.py downloads with its resources.
 #
 # Each rule runs in its task's directory with the command of the WDL's task, so keep the two in step.
 
+import json
 import os
 import re
 import shlex
@@ -28,7 +30,7 @@ INPUTS = {
     "germline_resource": REQUIRED,
     "common_variants_vcf": REQUIRED,
     "masks": None,
-    "is_exome": False,
+    "is_exome": None,
     "scatter_count": None,
     "tumor_only": False,
     "force_call_vcf": [],
@@ -48,6 +50,7 @@ INPUTS = {
     "num_workers": None,
     "segment_pileups_mem": None,
     "permutect_docker": None,
+    "resource_bundle": None,
     # this port's own: the directory of the outputs
     "output_dir": "permutect",
 }
@@ -57,10 +60,48 @@ if unknown:
         f"Not inputs of the Snakemake port of permutect.wdl: {unknown}.  It calls only: it doesn't make training "
         "datasets, take cached propose_variants outputs or evaluate the calls against a truth VCF."
     )
-missing = [key for key, default in INPUTS.items() if default == REQUIRED and key not in config]
+# the inputs that a resource bundle gives
+BUNDLED = (
+    "germline_resource",
+    "common_variants_vcf",
+    "dragstr_model",
+    "slippage_model",
+    "replication_timing",
+    "is_exome",
+)
+missing = [
+    key
+    for key, default in INPUTS.items()
+    if default == REQUIRED and key not in config and not (config.get("resource_bundle") and key in BUNDLED)
+]
 if missing:
     raise ValueError(f"Missing inputs: {missing}.  As in permutect.wdl, each must be given, if only as [] or null.")
-IN = {key: config.get(key, default) for key, default in INPUTS.items()}
+# a required input missing here is one of a resource bundle's
+IN = {key: config.get(key, None if default == REQUIRED else default) for key, default in INPUTS.items()}
+
+
+def read_bundle(bundle):
+    """A resource bundle's resources, with paths relative to its directory made absolute, and is_exome"""
+    with open(bundle) as json_file:
+        contents = json.load(json_file)
+    directory = os.path.dirname(os.path.abspath(bundle))
+    resources = {}
+    for key in BUNDLED:
+        value = contents.get(key)
+        if value is None or value == "":
+            continue
+        if key != "is_exome":
+            # an absolute path stays as it is
+            value = os.path.join(directory, value)
+        resources[key] = [value] if key in ("germline_resource", "common_variants_vcf") else value
+    return resources
+
+
+# an input of the bundle's left unset, null, "" or [] takes the bundle's, as in permutect.wdl
+if IN["resource_bundle"]:
+    for key, value in read_bundle(IN["resource_bundle"]).items():
+        if IN[key] is None or IN[key] in ("", [], [""]):
+            IN[key] = value
 
 # Absolute paths, since each rule runs in its task's directory.  Each VCF input, [vcf] or [vcf, index], becomes the VCF
 # and its index, which the tools find by name beside it: the VCF's path plus .tbi for a bgzipped VCF, or .idx.
