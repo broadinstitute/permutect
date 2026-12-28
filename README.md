@@ -23,7 +23,7 @@ docker pull us.gcr.io/broad-dsde-methods/davidben/permutect:v1.0.0
 docker run --rm us.gcr.io/broad-dsde-methods/davidben/permutect:v1.0.0 filter_variants --help
 ```
 
-The image has every tool that the workflows run: the Python command line tools (`pre_permutect_filtering`, `filter_variants`, `train_artifact_model`, `preprocess_dataset`, `edit_dataset`, `segment_pileups`, `learn_read_orientation_model`, `learn_slippage_model`); the Rust tools in rust/propose_variants: `propose_variants`, the port of GATK's Mutect2; `concordance`, the port of GATK's Concordance; and `collect_str_slippage_counts`, the port of GATK's CollectSTRSlippageCounts; and bcftools.  Its PyTorch is built for CUDA 13.0: to use a GPU, run the container with `--gpus all` on a machine whose NVIDIA driver is at least version 580.  Only training needs a GPU; for everything else, including the calling workflow scripts/permutect.wdl, a CPU-only build of the image, `docker build --build-arg TORCH=cpu .`, has the same tools at a fifth of the download.
+The image has every tool that the workflows run: the Python command line tools (`merge_proposals`, `pre_permutect_filtering`, `filter_variants`, `train_artifact_model`, `preprocess_dataset`, `edit_dataset`, `segment_pileups`, `learn_read_orientation_model`, `learn_slippage_model`); the Rust tools in rust/propose_variants: `propose_variants`, the port of GATK's Mutect2; `concordance`, the port of GATK's Concordance; and `collect_str_slippage_counts`, the port of GATK's CollectSTRSlippageCounts; and bcftools.  Its PyTorch is built for CUDA 13.0: to use a GPU, run the container with `--gpus all` on a machine whose NVIDIA driver is at least version 580.  Only training needs a GPU; for everything else, including the calling workflow scripts/permutect.wdl, a CPU-only build of the image, `docker build --build-arg TORCH=cpu .`, has the same tools at a fifth of the download.
 
 Permutect is also available as a [Bioconda](https://bioconda.github.io/) package. We recommend installing it into an isolated environment:
 
@@ -38,7 +38,7 @@ Or, to install into an existing environment:
 conda install -c conda-forge -c bioconda permutect
 ```
 
-This installs the command line tools (`pre_permutect_filtering`, `filter_variants`, `train_artifact_model`, `preprocess_dataset`, `edit_dataset`, `segment_pileups`, `learn_read_orientation_model`, `learn_slippage_model`, `call_samples`) along with all dependencies and, from version 1.0.0, the Rust tools `propose_variants`, `concordance` and `collect_str_slippage_counts`.  Bioconda builds the Rust tools for Linux on x86-64 and for macOS on Intel and Apple silicon, but not for Linux on ARM.  On a Mac the tools run on the CPU.
+This installs the command line tools (`merge_proposals`, `pre_permutect_filtering`, `filter_variants`, `train_artifact_model`, `preprocess_dataset`, `edit_dataset`, `segment_pileups`, `learn_read_orientation_model`, `learn_slippage_model`, `call_samples`) along with all dependencies and, from version 1.0.0, the Rust tools `propose_variants`, `concordance` and `collect_str_slippage_counts`.  Bioconda builds the Rust tools for Linux on x86-64 and for macOS on Intel and Apple silicon, but not for Linux on ARM.  On a Mac the tools run on the CPU.
 
 To install from this repository instead, run `pip install .` from its root, which installs the Python tools and their dependencies (Python 3.10 or later), and build the Rust tools as rust/propose_variants/README.md describes.  The pixi environments of pixi.toml (below) provide both.
 

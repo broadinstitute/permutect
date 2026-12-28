@@ -1095,7 +1095,7 @@ task MergeProposals {
         Int? disk_space
     }
 
-    # memory in MB, since bcftools and awk stream, and disk in GB, for the VCFs and pileups and their merged copies
+    # memory in MB, since merge_proposals streams, and disk in GB, for the VCFs and pileups and their merged copies
     # (for a genome, 0.3 to 0.4 GB of VCFs and 0.54 GB of pileups)
     Float vcfs_gb = size(input_vcfs, "GB")
     Float pileups_gb = size(tumor_pileups, "GB") + size(normal_pileups, "GB")
@@ -1106,24 +1106,10 @@ task MergeProposals {
     command <<<
         set -euo pipefail
 
-        # the scatters' bgzipped VCFs, whose records don't overlap and are in order, which bcftools checks
-        bcftools concat --no-version -Oz -o merged.vcf.gz ~{sep=" " input_vcfs}
-        bcftools index -t merged.vcf.gz
-
-        # propose_variants' stats, its count of callable sites and its tallies of the tumor's sequencing errors, are sums
-        # over the loci, so each merged statistic is the scatters' sum, in the order of first appearance
-        awk -F'\t' 'FNR > 1 { if (!($1 in sum)) names[++n] = $1; sum[$1] += $2 }
-            END { print "statistic\tvalue"; for (i = 1; i <= n; i++) printf "%s\t%.17g\n", names[i], sum[names[i]] }' \
-            ~{sep=" " stats} > merged.stats
-
-        # Each scatter's table of pileups has a sample metadata line and a header line, and then its rows.  The merged
-        # table has the first table's two lines and then every table's rows.
-        if [ ~{length(tumor_pileups)} -gt 0 ]; then
-            awk 'NR == FNR || FNR > 2' ~{sep=" " tumor_pileups} > tumor-pileups.tsv
-        fi
-        if [ ~{length(normal_pileups)} -gt 0 ]; then
-            awk 'NR == FNR || FNR > 2' ~{sep=" " normal_pileups} > normal-pileups.tsv
-        fi
+        merge_proposals --vcfs ~{sep=" " input_vcfs} --output_vcf merged.vcf.gz \
+            --stats ~{sep=" " stats} --output_stats merged.stats \
+            --tumor_pileups ~{sep=" " tumor_pileups} --output_tumor_pileups tumor-pileups.tsv \
+            --normal_pileups ~{sep=" " normal_pileups} --output_normal_pileups normal-pileups.tsv
     >>>
 
     runtime {

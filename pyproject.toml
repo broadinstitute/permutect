@@ -39,6 +39,7 @@ dev = [
 [project.scripts]
 train_artifact_model = "permutect.tools.train_artifact_model:main"
 filter_variants = "permutect.tools.filter_variants:main"
+merge_proposals = "permutect.tools.merge_proposals:main"
 pre_permutect_filtering = "permutect.tools.pre_permutect_filtering:main"
 preprocess_dataset = "permutect.tools.preprocess_dataset:main"
 edit_dataset = "permutect.tools.edit_dataset:main"
