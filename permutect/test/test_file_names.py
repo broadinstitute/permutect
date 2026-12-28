@@ -35,6 +35,23 @@ MUTECT2_SEQC2_WES_STATS = MUTECT2_SEQC2_WES_VCF + ".stats"
 # repeat settings of the counts table it learned from, the defaults
 SEQC2_WES_SLIPPAGE_MODEL = os.path.join(integration_test_dir, "seqc2-wes-chr20.slippage-model.pt")
 
+# SEQC2's WES_IL_T_1 and WES_IL_N_1 (HiSeq 4000 exomes of HCC1395 and HCC1395BL, aligned to GDC's GRCh38.d1.vd1) in the
+# intervals, 100 kb of chr20 with the most of Mutect2's calls and common SNPs per read, at full depth, with a header of
+# chr20 alone and without reads whose mates map to other contigs; the release calling configuration's germline resource
+# (dbSNP and All of Us common variants, with gnomAD's MNVs) and common SNPs for segmentation (gnomAD 4.1's, with allele
+# frequencies above 0.02) in the intervals; and a mask of 1 kb of them
+SEQC2_WES_SLICE_DIR = os.path.join(integration_test_dir, "seqc2-wes-chr20-slice")
+SEQC2_WES_SLICE_TUMOR_BAM = os.path.join(SEQC2_WES_SLICE_DIR, "WES_IL_T_1.bam")
+SEQC2_WES_SLICE_NORMAL_BAM = os.path.join(SEQC2_WES_SLICE_DIR, "WES_IL_N_1.bam")
+SEQC2_WES_SLICE_INTERVALS = os.path.join(SEQC2_WES_SLICE_DIR, "intervals.bed")
+SEQC2_WES_SLICE_MASKS = os.path.join(SEQC2_WES_SLICE_DIR, "masks.bed")
+SEQC2_WES_SLICE_GERMLINE_RESOURCE = os.path.join(
+    SEQC2_WES_SLICE_DIR, "dbsnp_plus_aou_common-hg38-with-gnomad-mnvs-AF-only.vcf.gz"
+)
+SEQC2_WES_SLICE_COMMON_VARIANTS = os.path.join(
+    SEQC2_WES_SLICE_DIR, "af-only-gnomad-4.1.0-hg38-biallelic-snps-gt-0_02.vcf.gz"
+)
+
 # GATK's CalculateContamination test data: GetPileupSummaries tables of NA12891 reads spiked into NA12892 and of small
 # gene panels, and in a subdirectory the segments that GATK's CalculateContamination found in them
 CONTAMINATION_TEST_DIR = os.path.join(integration_test_dir, "calculate-contamination")

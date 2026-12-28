@@ -29,7 +29,8 @@ from permutect.utils import cram_slices
 # the output's argument, and exits with 1 if $FAKE_FAIL names the tool, optionally with the sample's directory as in
 # filter_variants:000002, or only on its first call in a directory if $FAKE_FAIL_ONCE does.  propose_variants sleeps
 # $FAKE_SLEEP seconds and writes $FAKE_CALLABLE callable sites in its stats, which merge_proposals copies, as it
-# copies the table of pileups, from the one scatter.
+# copies the tables of pileups, from the first scatter.  propose_variants' outputs depend on the scatter, so that
+# merging the scatters in another order gives other files.
 FAKE_TOOL = """#!{python}
 import hashlib, json, os, shutil, sys, time
 
@@ -64,10 +65,12 @@ for variable in ("FAKE_FAIL", "FAKE_FAIL_ONCE"):
                 sys.exit(1)
 
 outputs = {{
-    "propose_variants": ["-O", "--permutect-test-dataset", "--tumor-pileup-summaries", "--f1r2-tar-gz"],
+    "propose_variants": ["-O", "--permutect-test-dataset", "--f1r2-tar-gz"],
     "bcftools": ["-o"],
     "merge_proposals": ["--output_vcf"],
-    "segment_pileups": ["--output", "--plot", "--contamination_table", "--germline_model"],
+    "segment_pileups": [
+        "--output", "--plot", "--normal_output", "--normal_plot", "--contamination_table", "--germline_model"
+    ],
     "learn_read_orientation_model": ["--output"],
     "pre_permutect_filtering": ["--output"],
     "filter_variants": ["--output"],
@@ -75,16 +78,19 @@ outputs = {{
 }}[tool]
 for flag in outputs:
     if value(flag) is not None:
-        write(value(flag), tool + " " + flag + "\\n")
+        write(value(flag), " ".join(filter(None, (tool, flag, value("--scatter-index")))) + "\\n")
 if tool == "propose_variants":
     time.sleep(float(os.environ.get("FAKE_SLEEP", "0")))
     callable_sites = os.environ.get("FAKE_CALLABLE", "3000000001")
     write(value("-O") + ".stats", "statistic\\tvalue\\ncallable\\t" + callable_sites + "\\nseq_error_bases\\t0.25\\n")
+    write(value("-O") + ".tbi", "index of " + normalized(value("-O")) + "\\n")
     write("contigs.table", "contigs\\n")
     write("read-groups.table", "read groups\\n")
-    if value("--tumor-pileup-summaries") is not None:
-        header = "#<METADATA>SAMPLE=tumor\\ncontig\\tposition\\tref_count\\talt_count\\tother_alt_count\\tallele_frequency\\n"
-        write(value("--tumor-pileup-summaries"), header + "chr20\\t100\\t10\\t0\\t0\\t0.1\\n")
+    for sample in ("tumor", "normal"):
+        if value(f"--{{sample}}-pileup-summaries") is not None:
+            header = f"#<METADATA>SAMPLE={{sample}}\\ncontig\\tposition\\tref_count\\talt_count\\t"
+            header += "other_alt_count\\tallele_frequency\\n"
+            write(value(f"--{{sample}}-pileup-summaries"), header + "chr20\\t100\\t10\\t0\\t0\\t0.1\\n")
 elif tool == "bcftools" and args[0] == "index":
     write(args[-1] + ".tbi", "index of " + normalized(args[-1]) + "\\n")
 elif tool == "bcftools" and "-o" not in args:
@@ -95,7 +101,11 @@ elif tool == "filter_variants":
         write(value("--output") + ".tbi", "index of " + normalized(value("--output")) + "\\n")
 elif tool == "merge_proposals":
     write(value("--output_vcf") + ".tbi", "index of " + normalized(value("--output_vcf")) + "\\n")
-    for source, destination in (("--stats", "--output_stats"), ("--tumor_pileups", "--output_tumor_pileups")):
+    for source, destination in (
+        ("--stats", "--output_stats"),
+        ("--tumor_pileups", "--output_tumor_pileups"),
+        ("--normal_pileups", "--output_normal_pileups"),
+    ):
         if not value(source).startswith("--"):
             shutil.copyfile(value(source), value(destination))
 
@@ -124,8 +134,7 @@ RECORDED_ENVIRONMENT = (
 )
 
 
-@pytest.fixture
-def fake_tools(tmp_path, monkeypatch):
+def install_fake_tools(tmp_path, monkeypatch):
     """the fake tools first on the PATH; returns a function that reads their calls so far"""
     bin_dir, state_dir = tmp_path / "fake-bin", tmp_path / "fake-state"
     bin_dir.mkdir()
@@ -145,6 +154,11 @@ def fake_tools(tmp_path, monkeypatch):
         return [json.loads(line) for line in calls_file.read_text().splitlines()] if calls_file.exists() else []
 
     return calls
+
+
+@pytest.fixture
+def fake_tools(tmp_path, monkeypatch):
+    return install_fake_tools(tmp_path, monkeypatch)
 
 
 def make_files(directory, *names) -> list[str]:

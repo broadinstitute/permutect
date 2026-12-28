@@ -13,7 +13,7 @@ In addition to working on a variety of sequencing platforms Permutect is designe
 
 Unlike the deep learning artifact model, the probabilistic model of biology does not have its own workflow below.  This is because it is sample-specific and rather than being trained ahead of time its parameters are learned during variant calling.
 
-We strongly recommend running the pipeline from the [Permutect Terra workspace](https://app.terra.bio/#workspaces/broad-firecloud-dsde/Permutect).
+We strongly recommend running the pipeline from the [Permutect Terra workspace](https://app.terra.bio/#workspaces/broad-firecloud-dsde/Permutect).  Outside Terra, Permutect's calling runs with Cromwell (scripts/permutect.wdl), with Snakemake (scripts/snakemake/Snakefile) or with Nextflow (scripts/nextflow/main.nf): all three run the same commands and make the same calls, as [Calling with Snakemake or Nextflow](#calling-with-snakemake-or-nextflow-scriptssnakemake-scriptsnextflow) describes.
 
 # Installation
 The best-supported way to run Permutect, and we think the easiest, is from its Docker image, which the Terra workspace's workflows also use.  Each release's image is us.gcr.io/broad-dsde-methods/davidben/permutect, tagged with the release's version:
@@ -43,7 +43,7 @@ This installs the command line tools (`merge_proposals`, `pre_permutect_filterin
 To install from this repository instead, run `pip install .` from its root, which installs the Python tools and their dependencies (Python 3.10 or later), and build the Rust tools as rust/propose_variants/README.md describes.  The pixi environments of pixi.toml (below) provide both.
 
 # Pipeline
-Here we describe the workflows in the Terra workspace.  Each runs a WDL script of this repository, whose tasks run the Python command line tools in permutect/tools and the Rust tools.
+Here we describe the workflows in the Terra workspace.  Each runs a WDL script of this repository, whose tasks run the Python command line tools in permutect/tools and the Rust tools.  The calling workflow also runs with Snakemake or Nextflow, whose scripts run the commands of its tasks.
 
 ## Training an artifact model
 
@@ -71,6 +71,26 @@ Given a truth VCF, the workflow evaluates the filtered calls with concordance.
 ### Calling a cohort tumor-only (scripts/permutect_cohort.wdl)
 For many samples called tumor-only on small territories, such as the drivers of clonal hematopoiesis in a cohort's genomes, scripts/permutect_cohort.wdl runs what a tumor-only run of scripts/permutect.wdl with one scatter runs, with the same commands, but on a VM per chunk of a sample list rather than six small VMs per sample.  On each VM, call_samples calls the chunk's samples one after another, or several at once, with the reference and the resources localized once for them all.  It downloads each sample's reads, the next sample's while it calls this one: by default (reads_mode slices, if there are intervals and every sample's reads are a CRAM) only the CRAM containers within 1 kb of the intervals, about half of a genome's CRAM for a territory of exomes and drivers, and otherwise (download) whole; or it streams them; saves each finished sample's outputs to a checkpoint directory, so that a preempted VM resumes where it stopped; tries a failing sample again and then records it as failed while the others go on; and names samples in its logs only by their ordinal in the sample list.  The workflow fails before calling anything if the list has more than max_samples samples, by default 100.
 
+### Calling with Snakemake or Nextflow (scripts/snakemake, scripts/nextflow)
+scripts/snakemake/Snakefile and scripts/nextflow/main.nf port the calling of scripts/permutect.wdl to Snakemake and Nextflow.  They run the same commands on the same inputs, and so make the same calls: CI checks the commands that they run against the WDL's, and their outputs on slices of a SEQC2 tumor-normal pair.  They only call, without the WDL's training datasets, cached propose_variants outputs and evaluation against a truth VCF.  Their inputs are permutect.wdl's, by the same names, in a YAML or JSON file, eg
+```yaml
+ref_fasta: /refs/Homo_sapiens_assembly38.fasta
+primary_bam: [/data/tumor.bam, /data/tumor.bai]
+control_bam: [/data/normal.bam, /data/normal.bai]
+intervals: [/refs/exome-targets.interval_list]
+is_exome: true
+germline_resource: [/refs/dbsnp_plus_aou_common-hg38-with-gnomad-mnvs-AF-only.vcf.gz]
+common_variants_vcf: [/refs/af-only-gnomad-4.1.0-hg38-biallelic-snps-gt-0_02.vcf.gz]
+artifact_model: /refs/permutect-<release>-artifact-model.pt
+permutect_docker: us.gcr.io/broad-dsde-methods/davidben/permutect:<release>-cpu
+```
+and with a container engine each task runs in the image permutect_docker:
+```
+snakemake --snakefile scripts/snakemake/Snakefile --configfile inputs.yaml --cores 8 --sdm apptainer
+nextflow run scripts/nextflow/main.nf -params-file inputs.yaml -profile docker
+```
+Each writes its outputs to output_dir, by default "permutect", in a directory per task named after the WDL's task, eg permutect/PermutectFiltering/permutect-filtered.vcf.gz.  The inputs are local files, such as the resources of gs://permutect once downloaded ([Resources](#resources)), and each sample's reads should come with their index.  Apptainer mounts only the home and working directories and /tmp, so Snakemake needs `--apptainer-args "--bind <directory>"` for inputs elsewhere.
+
 ### learn-slippage-model (scripts/learn_slippage_model.wdl)
 This workflow learns a sequencing technology's rates of polymerase slippage in short tandem repeats from one sample sequenced with it, eg a normal: collect_str_slippage_counts counts the fragments that change each repeat's length, and learn_slippage_model fits the model, which is the slippage_model input of the calling workflows.
 
@@ -80,11 +100,17 @@ This workflow learns a sequencing technology's rates of polymerase slippage in s
 This workflow makes a synthetic tumor by spiking somatic SNVs and indels into the reads of a real sample, as bamsurgeon/README.md describes.  We use it instead of BAMSurgeon, which can put a spiked-in indel in one read of a pair and leave the other mate as reference.
 
 ## Resources
-The public bucket gs://permutect has resources for these workflows:
+The public bucket gs://permutect has resources for these workflows.  The Terra workspace's workflows read them from the bucket.  To run Permutect elsewhere, eg with Snakemake or Nextflow, download them with `gcloud storage cp` or `gsutil cp`, or without a Google account over HTTPS from https://storage.googleapis.com/permutect/, eg
+```bash
+gcloud storage cp gs://permutect/permutect-models/permutect-v1.0.0-artifact-model.pt .
+curl -O https://storage.googleapis.com/permutect/permutect-models/permutect-v1.0.0-artifact-model.pt
+```
+and each VCF with its .tbi index.  Each release's notes list the files that its calling configuration uses.  The bucket has:
 - permutect-models: each release's artifact model
 - slippage-models: slippage models of the sequencing technologies of our evaluations, for each release
 - germline-resources: germline resources with population allele frequencies, including gnomAD's multi-nucleotide variants, and common SNPs for segment_pileups, for hg38 and hg19, with a README
 - replication-timing: replication timing tracks for hg38 and b37
+- resources: the easy STR regions of hg38 and b37, for learn-slippage-model
 - mitochondria: PhyloTree 17 (Forensic Update 1), the phylogeny of human mtDNA haplogroups, as distributed with [haplogrep](https://github.com/genepi/haplogrep-cmd) (phylotree17_FU1a.xml and weights17_FU1a.txt), for the contamination filter of pre_permutect_filtering --mitochondria-mode.  Please cite van Oven and Kayser, "Updated comprehensive phylogenetic tree of global human mitochondrial DNA variation", Hum Mutat 30:E386–E394 (2009), and Dür, Huber and Parson, "Fine-Tuning Phylogenetic Alignment and Haplogrouping of mtDNA Sequences", Int J Mol Sci 22:5747 (2021).
 
 # Development
@@ -97,6 +123,7 @@ This defines [pixi](https://pixi.sh) environments with locked dependencies and t
 - "pixi run test-unit" runs the Python tests.
 - "pixi run -e rust propose-variants-build", "propose-variants-test" and "propose-variants-lint" build, test and lint the Rust tools, as rust/propose_variants/README.md describes.
 - "pixi run -e wdl test-wdl" runs the WDL integration tests with Cromwell, on the Docker image that "pixi run -e wdl build-test-docker" builds.
+- "pixi run -e ports test-ports" checks that the Snakemake and Nextflow ports of scripts/permutect.wdl run what it runs, and "pixi run -e ports test-ports-end-to-end" runs them and the WDL on slices of a SEQC2 tumor-normal pair and compares their outputs: Cromwell and Nextflow on the image of build-test-docker, and Snakemake on an Apptainer image of it, `apptainer build permutect.sif docker-daemon://permutect:wdl-test`, whose path is in PERMUTECT_TEST_SIF.
 
 CI (.github/workflows) runs ruff and these tests, and checks that the Dockerfile's Rust binaries were built from the crate's current source.
 
