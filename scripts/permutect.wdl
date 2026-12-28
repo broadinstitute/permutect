@@ -8,6 +8,17 @@ version 1.0
 # make_training_dataset, propose_variants instead makes a training dataset, which preprocess_dataset prepares for
 # train_artifact_model.wdl.
 
+# a resource bundle (see the input resource_bundle): each resource's path, relative to the bundle's directory unless it's
+# absolute or a URL, and is_exome.  Other keys, such as description and md5, are for people and tools.
+struct ResourceBundle {
+    String? germline_resource
+    String? common_variants_vcf
+    String? dragstr_model
+    String? slippage_model
+    String? replication_timing
+    Boolean? is_exome
+}
+
 workflow Permutect {
     input {
         # Make a Permutect training dataset of propose_variants' calls rather than filtering them.  A training dataset
@@ -17,6 +28,13 @@ workflow Permutect {
 
         # the artifact model from train_artifact_model.wdl, which filtering needs
         File? artifact_model
+        # A resource bundle: a JSON file of the resources for one reference, sequencing platform and assay, such as
+        # gs://permutect/bundles/v1.0.0/hg38-novaseq6000-pcrfree-wgs.json (README.md lists them).  It gives the inputs
+        # germline_resource, common_variants_vcf, dragstr_model, slippage_model, replication_timing and is_exome.  Each
+        # of those inputs overrides the bundle if given, while one left unset, "" or [] takes the bundle's, as do
+        # Terra's "" and [""] for unset data table values (see below).  So to go without one of a bundle's resources,
+        # give the inputs instead of the bundle.
+        File? resource_bundle
 
         # Files of the genomic intervals to call, such as .interval_list or .bed files, or [] to call the whole genome.
         # propose_variants and concordance take each file with its own -L, and call or evaluate the union of their
@@ -27,8 +45,9 @@ workflow Permutect {
         # a file of genomic intervals not to call, such as an .interval_list or .bed file, which propose_variants and
         # concordance exclude with -XL
         File? masks
-        # whether the intervals are an exome's targets rather than a whole genome's
-        Boolean is_exome = false
+        # whether the intervals are an exome's targets rather than a whole genome's, by default resource_bundle's or
+        # false
+        Boolean? is_exome
         # The reference FASTA.  Its companion files are not inputs: propose_variants, bcftools and pysam find them by
         # name in the FASTA's directory, so they must exist there under these names:
         # - its index, the FASTA's path plus .fai, eg Homo_sapiens_assembly38.fasta.fai
@@ -75,15 +94,15 @@ workflow Permutect {
         # that are "" are ignored, since Terra may turn unset data table values into "" (see below).  (Earlier versions
         # took each index as a separate input, such as germline_resource_idx.)
         # The germline resource and the common variants are optional but strongly recommended, so each must be given, if
-        # only as [] to go without it.
+        # only as [] to go without it, unless resource_bundle gives it.
         # a germline resource with population allele frequencies, eg gnomAD's, with which propose_variants recognizes
         # germline variants
-        Array[File] germline_resource
+        Array[File]? germline_resource
         # common SNPs with population allele frequencies, for segmenting the tumor and normal by minor allele fraction
         # and estimating the tumor's contamination with segment_pileups.  Their allele frequencies must be accurate, eg
         # from gnomAD.  For genomes these should be common SNPs throughout the genome, not only in exons.  A training
         # dataset needs none.
-        Array[File] common_variants_vcf
+        Array[File]? common_variants_vcf
         # sites that propose_variants takes as its panel of normals, such as known artifacts to keep out of a training
         # dataset.
         # Filtering uses none.
@@ -176,11 +195,36 @@ workflow Permutect {
 
     File? masks_hack = if (select_first([masks,""]) == "") then NONE else masks
 
+    # resource_bundle's resources: [] or an unset File without one
+    File? resource_bundle_hack = if select_first([resource_bundle, ""]) == "" then NONE else resource_bundle
+    if (defined(resource_bundle_hack)) {
+        ResourceBundle bundle = read_json(select_first([resource_bundle_hack]))
+        String bundle_directory = sub("~{resource_bundle_hack}", "[^/]*$", "")
+        # each resource's path, or "" without it
+        scatter (path_in_bundle in [select_first([bundle.germline_resource, ""]),
+                select_first([bundle.common_variants_vcf, ""]), select_first([bundle.dragstr_model, ""]),
+                select_first([bundle.slippage_model, ""]), select_first([bundle.replication_timing, ""])]) {
+            Boolean absolute = sub(path_in_bundle, "^(/|[a-z][a-z0-9+.-]*://)", "") != path_in_bundle
+            String bundle_path =
+                if path_in_bundle == "" || absolute then path_in_bundle else bundle_directory + path_in_bundle
+        }
+        Array[File] bundle_germline_resource = if bundle_path[0] == "" then [] else [bundle_path[0]]
+        Array[File] bundle_common_variants_vcf = if bundle_path[1] == "" then [] else [bundle_path[1]]
+        File? bundle_dragstr_model = if bundle_path[2] == "" then NONE else bundle_path[2]
+        File? bundle_slippage_model = if bundle_path[3] == "" then NONE else bundle_path[3]
+        File? bundle_replication_timing = if bundle_path[4] == "" then NONE else bundle_path[4]
+        Boolean? bundle_is_exome = bundle.is_exome
+    }
+    Boolean exome = select_first([is_exome, bundle_is_exome, false])
+
     # The input arrays without their "" elements, which Terra may have made from unset data table values, eg
     # [this.normal_bam, this.normal_bai] becoming ["", ""].  WDL has no filter function, so a scatter without calls
     # keeps the other elements, and select_all collects them.  Keep given_arrays and the indices into nonblank below in
-    # the same order.
-    Array[Array[File]] given_arrays = [primary_bam, control_bam, intervals, germline_resource, common_variants_vcf,
+    # the same order.  Without resource_bundle, select_first fails the workflow before its first task if
+    # germline_resource or common_variants_vcf is unset.
+    Array[Array[File]] given_arrays = [primary_bam, control_bam, intervals,
+        select_first([germline_resource, bundle_germline_resource]),
+        select_first([common_variants_vcf, bundle_common_variants_vcf]),
         select_first([truth_vcf, []]), blacklist_vcf, force_call_vcf, truth_supplement_vcf]
     scatter (given_array in given_arrays) {
         scatter (element in given_array) {
@@ -193,16 +237,22 @@ workflow Permutect {
     Array[File] primary_reads = nonblank[0]
     Array[File] control_reads = nonblank[1]
     Array[File] given_intervals = nonblank[2]
+    # an input of resource_bundle's that leaves no files takes the bundle's
+    Array[File] germline_resource_files =
+        if length(nonblank[3]) > 0 then nonblank[3] else select_first([bundle_germline_resource, []])
+    Array[File] common_variants_files =
+        if length(nonblank[4]) > 0 then nonblank[4] else select_first([bundle_common_variants_vcf, []])
 
     File? artifact_model_hack = if select_first([artifact_model, ""]) == "" then NONE else artifact_model
-    File? dragstr_model_hack = if select_first([dragstr_model, ""]) == "" then NONE else dragstr_model
-    File? slippage_model_hack = if select_first([slippage_model, ""]) == "" then NONE else slippage_model
-    File? replication_timing_hack = if select_first([replication_timing, ""]) == "" then NONE else replication_timing
+    File? dragstr_model_hack = if select_first([dragstr_model, ""]) == "" then bundle_dragstr_model else dragstr_model
+    File? slippage_model_hack = if select_first([slippage_model, ""]) == "" then bundle_slippage_model else slippage_model
+    File? replication_timing_hack = if select_first([replication_timing, ""]) == "" then bundle_replication_timing else replication_timing
 
     # Each VCF with its index: [] without the VCF, the array as given if it has the index, and otherwise the VCF and its
     # index's path, the VCF's path plus .tbi if it's bgzipped or .idx if not.  Keep the VCFs' indices into nonblank above
     # and the indices into vcf_with_index below in the same order.
-    scatter (given_vcf in [nonblank[3], nonblank[4], nonblank[5], nonblank[6], nonblank[7], nonblank[8]]) {
+    scatter (given_vcf in [germline_resource_files, common_variants_files, nonblank[5], nonblank[6], nonblank[7],
+            nonblank[8]]) {
         String vcf_path = if length(given_vcf) > 0 then "~{given_vcf[0]}" else ""
         Array[File] vcf_with_index = if length(given_vcf) == 1
             then [vcf_path, vcf_path + (if sub(vcf_path, "\\.b?gz$", "") != vcf_path then ".tbi" else ".idx")]
@@ -239,7 +289,7 @@ workflow Permutect {
     String? cache_to_use = if make_training_dataset then cached_plain_text_dataset_hack else cached_proposals_to_use
 
     if (!defined(cache_to_use)) {
-        Int scatters = select_first([scatter_count, if is_exome then 4 else 20])
+        Int scatters = select_first([scatter_count, if exome then 4 else 20])
         scatter (scatter_index in range(scatters)) {
             call ProposeVariants {
                 input:

@@ -4,7 +4,8 @@ scripts/snakemake/Snakefile with Apptainer and scripts/nextflow/main.nf with Doc
 tumor-normal pair in integration-tests with the Permutect image's tools, and the ports' outputs are the WDL's.  They
 need what the WDL tests need, Cromwell and the image (see `pixi run -e wdl test-wdl`), and each port its engine,
 Snakemake with Apptainer and a .sif file of the image in PERMUTECT_TEST_SIF, or Nextflow with Docker, or the container
-engine in NEXTFLOW_PROFILE; see `pixi run -e ports test-ports-end-to-end`.
+engine in NEXTFLOW_PROFILE; see `pixi run -e ports test-ports-end-to-end`.  Cromwell and Nextflow take some of the
+resources from resource bundles, and Snakemake takes them all as inputs.
 """
 
 import gzip
@@ -81,10 +82,40 @@ def calling_inputs() -> dict:
     }
 
 
+# the inputs that a resource bundle gives
+BUNDLED = (
+    "germline_resource",
+    "common_variants_vcf",
+    "dragstr_model",
+    "slippage_model",
+    "replication_timing",
+    "is_exome",
+)
+
+
+def calling_inputs_with_a_bundle(directory) -> dict:
+    """
+    calling_inputs() with a resource bundle in the directory that gives the germline resource, by its absolute path,
+    which the input [] takes, as from an unset Terra attribute; the common variants, copied beside it, by a relative
+    path; is_exome; and a slippage model that doesn't exist, which the input overrides
+    """
+    for path in (SEQC2_WES_SLICE_COMMON_VARIANTS, SEQC2_WES_SLICE_COMMON_VARIANTS + ".tbi"):
+        shutil.copy(path, directory)
+    bundle = {
+        "germline_resource": SEQC2_WES_SLICE_GERMLINE_RESOURCE,
+        "common_variants_vcf": os.path.basename(SEQC2_WES_SLICE_COMMON_VARIANTS),
+        "slippage_model": "missing.slippage-model.pt",
+        "is_exome": True,
+    }
+    (directory / "bundle.json").write_text(json.dumps(bundle))
+    inputs = {key: value for key, value in calling_inputs().items() if key not in ("common_variants_vcf", "is_exome")}
+    return inputs | {"resource_bundle": str(directory / "bundle.json"), "germline_resource": []}
+
+
 @pytest.fixture(scope="module")
 def wdl_outputs(tmp_path_factory) -> dict:
     working_dir = tmp_path_factory.mktemp("wdl")
-    inputs = calling_inputs() | {"permutect_docker": PERMUTECT_TEST_DOCKER}
+    inputs = calling_inputs_with_a_bundle(working_dir) | {"permutect_docker": PERMUTECT_TEST_DOCKER}
     metadata = run_cromwell(working_dir, {"Permutect." + name: value for name, value in inputs.items()})
     outputs = metadata["outputs"]
     return {path: outputs["Permutect." + output] for output, path in WDL_OUTPUTS.items()}
@@ -114,7 +145,10 @@ def nextflow_outputs(tmp_path_factory) -> str:
     if NEXTFLOW is None:
         pytest.skip("needs Nextflow")
     working_dir = tmp_path_factory.mktemp("nextflow")
-    inputs = calling_inputs() | {"permutect_docker": PERMUTECT_TEST_DOCKER, "output_dir": str(working_dir / "outputs")}
+    # the resources of the slices' bundle, whose paths are relative to it
+    inputs = {key: value for key, value in calling_inputs().items() if key not in BUNDLED}
+    inputs |= {"resource_bundle": SEQC2_WES_SLICE_BUNDLE, "permutect_docker": PERMUTECT_TEST_DOCKER}
+    inputs["output_dir"] = str(working_dir / "outputs")
     (working_dir / "inputs.json").write_text(json.dumps(inputs))
     command = [NEXTFLOW, "run", NEXTFLOW_MAIN, "-params-file", "inputs.json", "-profile", NEXTFLOW_PROFILE]
     environment = dict(os.environ, NXF_ANSI_LOG="false", NXF_DISABLE_CHECK_LATEST="true")

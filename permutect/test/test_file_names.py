@@ -51,6 +51,9 @@ SEQC2_WES_SLICE_GERMLINE_RESOURCE = os.path.join(
 SEQC2_WES_SLICE_COMMON_VARIANTS = os.path.join(
     SEQC2_WES_SLICE_DIR, "af-only-gnomad-4.1.0-hg38-biallelic-snps-gt-0_02.vcf.gz"
 )
+# a resource bundle of the slices' germline resource and common SNPs and of SEQC2_WES_SLIPPAGE_MODEL, with paths
+# relative to it
+SEQC2_WES_SLICE_BUNDLE = os.path.join(SEQC2_WES_SLICE_DIR, "bundle.json")
 
 # GATK's CalculateContamination test data: GetPileupSummaries tables of NA12891 reads spiked into NA12892 and of small
 # gene panels, and in a subdirectory the segments that GATK's CalculateContamination found in them

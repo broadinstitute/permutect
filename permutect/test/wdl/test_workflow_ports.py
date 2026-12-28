@@ -53,8 +53,19 @@ NORMAL_SEGMENTATION_OUTPUTS = ("SegmentPileups/normal.segments.table", "SegmentP
 READ_ORIENTATION_OUTPUTS = ("LearnReadOrientationModel/read-orientation-model.pt",)
 
 # the inputs of the tests: every calling option of a matched-normal pair, nothing optional, and a tumor-only run, which
-# ignores the normal it's given, with an exome's default scatters
+# ignores the normal it's given, with an exome's default scatters; and every calling option with a resource bundle,
+# which gives every resource, or which the inputs override
 ALL_OPTIONS, NO_OPTIONS, TUMOR_ONLY = "all options", "no options", "tumor-only"
+BUNDLE_ONLY, BUNDLE_AND_INPUTS = "resource bundle", "resource bundle and inputs"
+# the inputs that a resource bundle gives
+BUNDLED = (
+    "germline_resource",
+    "common_variants_vcf",
+    "dragstr_model",
+    "slippage_model",
+    "replication_timing",
+    "is_exome",
+)
 
 
 def port_inputs(directory, options: str) -> dict:
@@ -95,6 +106,42 @@ def port_inputs(directory, options: str) -> dict:
         inputs |= {"tumor_only": True, "is_exome": True}
         inputs["common_variants_vcf"] = make_files(directory, "common.vcf.gz", "common.vcf.gz.tbi")[:1]
     return inputs
+
+
+def bundle_inputs(directory, options: str) -> tuple[dict, dict]:
+    """
+    The inputs of a run with a resource bundle, and permutect.wdl's inputs of the same run without it, which are what
+    its tasks get: every calling option, with an exome's default scatters.  With BUNDLE_ONLY the bundle gives every
+    resource and is_exome.  With BUNDLE_AND_INPUTS the inputs override its germline resource, replication timing and
+    is_exome, and take its common variants, given as [], DRAGstr model, given as "", and slippage model, left out.  The
+    bundle's paths are relative to it, but for the DRAGstr model's, which is absolute.
+    """
+    wdl_inputs = port_inputs(directory, ALL_OPTIONS)
+    del wdl_inputs["scatter_count"]
+    wdl_inputs["is_exome"] = True
+    bundle = {
+        "description": "the test's resources",
+        "germline_resource": os.path.basename(wdl_inputs["germline_resource"][0]),
+        "common_variants_vcf": os.path.basename(wdl_inputs["common_variants_vcf"][0]),
+        "dragstr_model": wdl_inputs["dragstr_model"],
+        "slippage_model": os.path.basename(wdl_inputs["slippage_model"]),
+        "replication_timing": os.path.basename(wdl_inputs["replication_timing"]),
+        "is_exome": True,
+    }
+    inputs = {key: value for key, value in wdl_inputs.items() if key not in BUNDLED}
+    inputs["resource_bundle"] = str(directory / "bundle.json")
+    if options == BUNDLE_AND_INPUTS:
+        bundle_germline_resource, _ = make_files(directory, "bundle-germline.vcf.gz", "bundle-germline.vcf.gz.tbi")
+        (bundle_replication_timing,) = make_files(directory, "bundle-timing.bedgraph.gz")
+        bundle |= {
+            "germline_resource": os.path.basename(bundle_germline_resource),
+            "replication_timing": os.path.basename(bundle_replication_timing),
+            "is_exome": False,
+        }
+        inputs |= {key: wdl_inputs[key] for key in ("germline_resource", "replication_timing", "is_exome")}
+        inputs |= {"common_variants_vcf": [], "dragstr_model": ""}
+    (directory / "bundle.json").write_text(json.dumps(bundle))
+    return wdl_inputs, inputs
 
 
 def vcf_with_index(vcf: list[str]) -> list[str]:
@@ -267,20 +314,23 @@ def tools_and_arguments(calls: list[dict]) -> list[list[str]]:
     return sorted([call["tool"]] + call["args"] for call in calls)
 
 
-@pytest.mark.parametrize("options", [ALL_OPTIONS, NO_OPTIONS, TUMOR_ONLY])
+@pytest.mark.parametrize("options", [ALL_OPTIONS, NO_OPTIONS, TUMOR_ONLY, BUNDLE_ONLY, BUNDLE_AND_INPUTS])
 @pytest.mark.parametrize("port", PORTS)
 def test_the_ports_run_what_permutect_wdl_runs(tmp_path, fake_tools, port, options):
-    inputs = port_inputs(tmp_path / "inputs", options)
+    if options in (BUNDLE_ONLY, BUNDLE_AND_INPUTS):
+        inputs, inputs_of_port = bundle_inputs(tmp_path / "inputs", options)
+    else:
+        inputs = inputs_of_port = port_inputs(tmp_path / "inputs", options)
     # propose_variants' threads in permutect.wdl, every CPU of the machine
     cpus = int(subprocess.run(["getconf", "_NPROCESSORS_ONLN"], capture_output=True, text=True).stdout)
     wdl_outputs = run_permutect_wdl_tasks(tmp_path / "wdl", inputs)
     wdl_calls = fake_tools()
 
-    port_output_dir = run_port(port, tmp_path / port, inputs, cpus)
+    port_output_dir = run_port(port, tmp_path / port, inputs_of_port, cpus)
     port_calls = fake_tools()[len(wdl_calls) :]
     assert tools_and_arguments(port_calls) == tools_and_arguments(wdl_calls)
     tools = {call["tool"] for call in port_calls}
-    if options == ALL_OPTIONS:
+    if options in (ALL_OPTIONS, BUNDLE_ONLY, BUNDLE_AND_INPUTS):
         assert tools == {
             "propose_variants",
             "merge_proposals",
@@ -313,4 +363,14 @@ def test_the_ports_reject_inputs_that_they_dont_take(tmp_path, port):
     # such as a truth VCF, whose evaluation only permutect.wdl does
     inputs = port_inputs(tmp_path / "inputs", NO_OPTIONS) | {"truth_vcf": []}
     with pytest.raises(AssertionError, match="truth_vcf"):
+        run_port(port, tmp_path / port, inputs, cpus=1)
+
+
+@pytest.mark.parametrize("port", PORTS)
+def test_the_ports_need_a_germline_resource_or_a_resource_bundle(tmp_path, port):
+    # as permutect.wdl does, given at least as []
+    inputs = port_inputs(tmp_path / "inputs", NO_OPTIONS)
+    del inputs["germline_resource"]
+    # in Python's list format or Groovy's
+    with pytest.raises(AssertionError, match=r"Missing inputs: \['?germline_resource'?\]"):
         run_port(port, tmp_path / port, inputs, cpus=1)

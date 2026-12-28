@@ -8,6 +8,7 @@
 // without one the tools on the PATH run.  Nextflow stages each process's files, so give each sample's reads with their
 // index, as for a local Cromwell.  The outputs go in output_dir, by default "permutect", in a directory per task, named
 // after the WDL's task and with the WDL's output file names, eg permutect/PermutectFiltering/permutect-filtered.vcf.gz.
+// A resource_bundle is a local file, such as one that scripts/download_resource_bundle.py downloads with its resources.
 //
 // Each process runs the command of the WDL's task of the same name, so keep the two in step.
 
@@ -19,8 +20,41 @@ def inputs() {
         'force_call_filtered_alleles', 'dragstr_model', 'run_orientation_bias_mixture_model_filter', 'slippage_model',
         'replication_timing', 'filter_pcr_errors', 'propose_variants_extra_args', 'segment_pileups_extra_args',
         'permutect_filtering_extra_args', 'num_spectrum_iterations', 'spectrum_learning_rate', 'spectrum_batch_size',
-        'batch_size', 'num_workers', 'segment_pileups_mem', 'permutect_docker', 'output_dir',
+        'batch_size', 'num_workers', 'segment_pileups_mem', 'permutect_docker', 'resource_bundle', 'output_dir',
     ]
+}
+
+// the inputs that a resource bundle gives
+def bundled() {
+    return [
+        'germline_resource', 'common_variants_vcf', 'dragstr_model', 'slippage_model', 'replication_timing', 'is_exome',
+    ]
+}
+
+// a resource bundle's resources, with paths relative to its directory made absolute, and is_exome
+def readBundle(path) {
+    def bundle = file(path, checkIfExists: true)
+    def contents = new groovy.json.JsonSlurper().parseText(bundle.text)
+    def resources = [:]
+    bundled().each { key ->
+        def value = contents[key]
+        if (value == null || value == '') {
+            return
+        }
+        if (key != 'is_exome') {
+            def absolute = value ==~ /(\/|[a-z][a-z0-9+.-]*:\/\/).*/
+            value = absolute ? value : bundle.parent.resolve(value).toUriString()
+        }
+        resources[key] = key in ['germline_resource', 'common_variants_vcf'] ? [value] : value
+    }
+    return resources
+}
+
+// an input of the bundle's left unset, null, "" or [] takes the bundle's, as in permutect.wdl
+def withBundle(name, bundle) {
+    def value = params[name]
+    def unset = value == null || value == '' || value == [] || value == ['']
+    return unset && bundle.containsKey(name) ? bundle[name] : value
 }
 
 // a VCF input, [vcf] or [vcf, index], as the VCF and its index, which the tools find by name beside it: the VCF's path
@@ -330,17 +364,20 @@ workflow {
         error("Not inputs of the Nextflow port of permutect.wdl: ${unknown}.  It calls only: it doesn't make " +
             "training datasets, take cached propose_variants outputs or evaluate the calls against a truth VCF.")
     }
-    def missing = inputs().subList(0, 7).findAll { name -> params[name] == null }
+    def missing = inputs().subList(0, 7).findAll { name ->
+        params[name] == null && !(params.resource_bundle && name in bundled())
+    }
     if (missing) {
         error("Missing inputs: ${missing}.  As in permutect.wdl, each must be given, if only as [].")
     }
+    def bundle = params.resource_bundle ? readBundle(params.resource_bundle) : [:]
 
     def fasta = params.ref_fasta
     def reference = localFiles([fasta, fasta + '.fai'] + (fasta.endsWith('.gz') ? [fasta + '.gzi'] : []))
     // a tumor-only run ignores the normal's reads
     def tumor_only_mode = params.tumor_only || !params.control_bam
     def normal_reads = tumor_only_mode ? [] : localFiles(params.control_bam)
-    def scatter_count = params.scatter_count ?: (params.is_exome ? 4 : 20)
+    def scatter_count = params.scatter_count ?: (withBundle('is_exome', bundle) ? 4 : 20)
 
     ProposeVariants(
         channel.of(0..<scatter_count),
@@ -348,12 +385,12 @@ workflow {
         reference,
         localFiles(params.primary_bam),
         normal_reads,
-        withIndex(params.germline_resource),
-        withIndex(params.common_variants_vcf),
+        withIndex(withBundle('germline_resource', bundle)),
+        withIndex(withBundle('common_variants_vcf', bundle)),
         withIndex(params.force_call_vcf),
         localFiles(params.intervals),
         optionalFile(params.masks),
-        optionalFile(params.dragstr_model),
+        optionalFile(withBundle('dragstr_model', bundle)),
     )
 
     MergeProposals(
@@ -386,7 +423,7 @@ workflow {
         MergeProposals.out.stats,
         germline_model,
         read_orientation_model,
-        optionalFile(params.slippage_model),
-        optionalFile(params.replication_timing),
+        optionalFile(withBundle('slippage_model', bundle)),
+        optionalFile(withBundle('replication_timing', bundle)),
     )
 }
