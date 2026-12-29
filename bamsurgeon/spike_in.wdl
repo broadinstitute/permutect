@@ -26,12 +26,16 @@ workflow SpikeIn {
         Int min_alt_molecules = 2
         Int seed = 1
         String? make_sites_extra_args   # e.g. "--max-indel-length 30 --min-spacing 5000"
-        String? spike_extra_args        # e.g. "--window 1500"
+        String? spike_extra_args        # e.g. "--window 1500", "--realign-snvs"
+        # haplotype mode (README), e.g. for HLA genes: the base sample's phased germline variants (VCF) and the regions
+        # where they are complete
+        File? germline_haplotypes
+        File? haplotype_regions
 
         String? output_name         # default: <base_bam's file name without .bam or .cram>-spike-in
         Boolean output_cram = true
 
-        String spike_in_docker = "us.gcr.io/broad-dsde-methods/davidben/spike_in:2"
+        String spike_in_docker = "us.gcr.io/broad-dsde-methods/davidben/spike_in:3"
         File? spike_in_override     # a spike_in.py to run instead of the image's
         Int preemptible = 2
     }
@@ -71,6 +75,8 @@ workflow SpikeIn {
             sites = select_first([sites, MakeSites.sites]),
             min_alt_molecules = min_alt_molecules,
             seed = seed,
+            germline_haplotypes = germline_haplotypes,
+            haplotype_regions = haplotype_regions,
             extra_args = spike_extra_args,
             docker = spike_in_docker,
             spike_in_override = spike_in_override,
@@ -158,6 +164,8 @@ task Spike {
         File sites
         Int min_alt_molecules
         Int seed
+        File? germline_haplotypes
+        File? haplotype_regions
         String? extra_args
 
         String docker
@@ -179,7 +187,9 @@ task Spike {
             --input ~{base_bam} --reference ~{ref_fasta} --sites ~{sites} --bwa-index ${bwt%.bwt} \
             --min-alt-molecules ~{min_alt_molecules} --seed ~{seed} --threads ~{cpu} \
             --output-bam spiked_reads.bam --output-names replaced_names.txt \
-            --truth-vcf truth.vcf --stats site_stats.tsv ~{extra_args} 2>&1 | tee spike.log
+            --truth-vcf truth.vcf --stats site_stats.tsv \
+            ~{"--germline-haplotypes " + germline_haplotypes} ~{"--haplotype-regions " + haplotype_regions} \
+            ~{extra_args} 2>&1 | tee spike.log
     >>>
 
     runtime {
@@ -233,10 +243,10 @@ task MergeIntoBase {
             | samtools merge -@ ~{cpu - 4} -c -p --reference ~{ref_fasta} -O ~{if output_cram then "CRAM" else "BAM"} \
                 --write-index -o ~{output_name}.~{ext}##idx##~{output_name}.~{ext}.~{index_ext} - ~{replacement_bam}
 
-        # sanity check: records in - dropped + replacements = records out
-        expected=$(( $(samtools idxstats -@ ~{cpu} ~{base_bam} | awk '{n += $3 + $4} END {print n}') \
+        # sanity check: records in - dropped + replacements = records out (printf: mawk prints sums >= 2^31 as 3.5e+09)
+        expected=$(( $(samtools idxstats -@ ~{cpu} ~{base_bam} | awk '{n += $3 + $4} END {printf "%.0f\n", n}') \
                    - $(samtools view -c dropped.bam) + $(samtools view -c ~{replacement_bam}) ))
-        observed=$(samtools idxstats -@ ~{cpu} ~{output_name}.~{ext} | awk '{n += $3 + $4} END {print n}')
+        observed=$(samtools idxstats -@ ~{cpu} ~{output_name}.~{ext} | awk '{n += $3 + $4} END {printf "%.0f\n", n}')
         echo "records expected ${expected}, observed ${observed}"
         if [ "${expected}" != "${observed}" ]; then echo "record count mismatch" >&2; exit 1; fi
     >>>

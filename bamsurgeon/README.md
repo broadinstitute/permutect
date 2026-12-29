@@ -55,6 +55,33 @@ mutant molecule carries it, whatever its base quality, pairing or duplicate stat
   rule: at least 10 reads, more than 10% of them with MAPQ ≤ 20. Mutect2 ignores reads below MAPQ 20, so spiked reads
   there would be mostly invisible to it, and the truth needs no CallableLoci mask for mappability.
 
+`spike_extra_args` can add `--realign-snvs`: SNV molecules are then realigned like indel molecules instead of
+edited in place, so that MAPQ and placement react to the new base.
+
+## Haplotype mode (HLA genes)
+
+In highly polymorphic genes such as the classical HLA genes, germline variants come every 10–30 bp. The 5 bp rule would
+skip most sites there, the polymorphic exons above all, and the reads' own hets are a poor substitute for the sample's
+known haplotypes. Given `germline_haplotypes`, the base sample's phased germline variants (a VCF with phased GTs, e.g.
+from long reads; its first sample), and `haplotype_regions`, where that VCF is complete, sites inside the regions
+are spiked differently:
+- **Mutant haplotype:** one of the two haplotypes is chosen at random, and each molecule is assigned to the haplotype
+  of at least 80% of its bases at the heterozygous SNVs. A molecule of the mutant haplotype is mutant with
+  probability min(1, 2·VAF), the other haplotype's with probability max(0, 2·VAF − 1) (never at VAF ≤ 0.5, the
+  default maximum), and an unassigned molecule (no het seen) with probability VAF. A molecule whose alleles conflict
+  is never mutant: it is most likely a read of a paralog placed here (`site_stats`: `conflicting_molecules`).
+- **Skipped sites:** only those where a germline variant of either haplotype overlaps the event (from its left-aligned
+  anchor through its last reference base, or through the inserted length of an insertion), and indels with a germline
+  indel of the mutant haplotype within 10 bp. Sites next to germline SNVs are kept, and so are poorly mapped sites:
+  MAPQ is reported (`low_mapq`), not used to skip.
+- **Indel reads** are extended with the mutant haplotype's bases instead of the reference's.
+- **Truth:** INFO `HAP` is the mutant haplotype (1 or 2, in GT order) and `GERMLINE_50BP` lists its germline alleles
+  within 50 bp, so a scorer can recognize the somatic allele merged with nearby germline alleles of its haplotype.
+  `site_stats` adds the molecules of each haplotype.
+
+Sites outside the regions are spiked as usual. The haplotypes must be expressible as variants against the reference:
+a haplotype that maps to a different locus (e.g. a DR4 haplotype's DRB1, which maps to GRCh38's DRB5) can't be used.
+
 `bam_surgeon.wdl` makes bamsurgeon do the same as far as it can:
 - **Read extraction:** reads within 1 kb of the sites, plus their mates, are extracted once.
 - **bwa realignment:** bamsurgeon runs bwa with the original alignment's version and options plus `-I` (environment
