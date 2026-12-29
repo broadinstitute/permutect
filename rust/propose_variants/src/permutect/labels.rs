@@ -3,7 +3,8 @@
 //! that are neither clear artifacts nor clear non-artifacts are left unlabeled or out.  Non-artifacts are balanced
 //! against artifacts: each artifact allows a number of non-artifacts of its variant type, which depends on the data
 //! written before, so that part of labeling happens as data are written in order.  A supplement to the training truth,
-//! of real variants that it misses, turns what the truth would make artifacts into non-artifacts.
+//! of real variants that it misses, turns what the truth would make artifacts into non-artifacts, and in the truth's
+//! confident regions, where it misses no variants, an allele that it lacks is an artifact at any allele fraction.
 
 use std::collections::HashSet;
 
@@ -68,6 +69,11 @@ pub enum PendingLabel {
     /// non-artifact where the probable artifact would be an artifact, and otherwise the same.  It counts towards the
     /// balance as that artifact would, so that the other data's labels are the same as without the supplement.
     MissedVariant { low_allele_fraction: bool },
+    /// a probable artifact by the truth whose tumor allele fraction isn't low, in the truth's confident regions, where
+    /// it can't be a germline variant that the truth misses: an artifact, unless too many artifacts already await
+    /// non-artifacts, which leaves it out.  It allows no non-artifacts, as the unlabeled probable artifact it would be
+    /// elsewhere doesn't, so that the other data's labels are the same as without the confident regions.
+    ConfidentArtifact,
     /// a non-artifact if an artifact of its variant type awaits one, and otherwise `otherwise`
     NonArtifact { otherwise: Option<Label> },
 }
@@ -120,6 +126,16 @@ pub fn with_truth_supplement(label: PendingLabel) -> PendingLabel {
     }
 }
 
+/// The pending label of an alt allele of training data in the confident regions of the training truth: a probable
+/// artifact whose allele fraction isn't low is a confident artifact, and any other label, including a missed variant of
+/// a supplement to the truth, is unchanged
+pub fn in_confident_region(label: PendingLabel) -> PendingLabel {
+    match label {
+        PendingLabel::ProbableArtifact { low_allele_fraction: false } => PendingLabel::ConfidentArtifact,
+        label => label,
+    }
+}
+
 /// The pending label of a germline allele reverted in most of its fragments: a non-artifact, unless too little of it is
 /// left to tell it from a sequencing error, the same requirement as for artifacts
 pub fn reverted_label(evidence: &AlleleEvidence) -> PendingLabel {
@@ -157,11 +173,14 @@ impl TrainingBalance {
         let unmatched = &mut self.unmatched_artifacts[variant_type as usize];
         match label {
             PendingLabel::Settled(label) => label,
-            PendingLabel::ProbableArtifact { .. } | PendingLabel::MissedVariant { .. }
+            PendingLabel::ProbableArtifact { .. }
+            | PendingLabel::MissedVariant { .. }
+            | PendingLabel::ConfidentArtifact
                 if *unmatched as f64 > UNMATCHED_FRACTION_LIMIT * UNMATCHED_CAPACITY as f64 =>
             {
                 None
             }
+            PendingLabel::ConfidentArtifact => Some(Label::Artifact),
             PendingLabel::ProbableArtifact { low_allele_fraction: true } => {
                 *unmatched = (*unmatched + self.non_artifacts_per_artifact).min(UNMATCHED_CAPACITY);
                 Some(Label::Artifact)
@@ -393,6 +412,27 @@ mod tests {
         let mut balance = TrainingBalance::new(UNMATCHED_CAPACITY);
         assert_eq!(balance.settle(missed, VariantType::Snv), Some(Label::Variant));
         assert_eq!(balance.settle(missed, VariantType::Snv), None);
+    }
+
+    #[test]
+    fn artifacts_in_the_confident_regions_of_the_truth() {
+        let high_af = PendingLabel::ProbableArtifact { low_allele_fraction: false };
+        let low_af = PendingLabel::ProbableArtifact { low_allele_fraction: true };
+        assert_eq!(in_confident_region(high_af), PendingLabel::ConfidentArtifact);
+        // low allele fraction artifacts, missed variants and other labels are unchanged
+        assert_eq!(in_confident_region(low_af), low_af);
+        let missed = PendingLabel::MissedVariant { low_allele_fraction: false };
+        assert_eq!(in_confident_region(with_truth_supplement(high_af)), missed);
+        let non_artifact = PendingLabel::NonArtifact { otherwise: None };
+        assert_eq!(in_confident_region(non_artifact), non_artifact);
+        // a confident artifact is an artifact that allows no non-artifacts
+        let mut balance = TrainingBalance::new(1);
+        assert_eq!(balance.settle(PendingLabel::ConfidentArtifact, VariantType::Snv), Some(Label::Artifact));
+        assert_eq!(balance.settle(non_artifact, VariantType::Snv), None);
+        // and, like other artifacts, it's left out while too many artifacts await non-artifacts
+        let mut balance = TrainingBalance::new(UNMATCHED_CAPACITY);
+        assert_eq!(balance.settle(low_af, VariantType::Snv), Some(Label::Artifact));
+        assert_eq!(balance.settle(PendingLabel::ConfidentArtifact, VariantType::Snv), None);
     }
 
     #[test]

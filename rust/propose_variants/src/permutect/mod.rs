@@ -37,8 +37,8 @@ use crate::utils::math::log10_to_log;
 use crate::variant::VariantCall;
 use featurize::{CONTEXT_LENGTH, ReadVector, assembly_complexity, downsample, featurize_read, reference_context};
 use labels::{
-    AlleleEvidence, PendingLabel, TrainingBalance, VariantType, alt_alleles_in_truth, reverted_label, test_label,
-    training_label, with_truth_supplement, without_non_artifact,
+    AlleleEvidence, PendingLabel, TrainingBalance, VariantType, alt_alleles_in_truth, in_confident_region,
+    reverted_label, test_label, training_label, with_truth_supplement, without_non_artifact,
 };
 use record::{DatasetRecord, Label};
 use revert::GermlineAllele;
@@ -75,6 +75,15 @@ pub struct PermutectArgs {
     /// and non-artifacts as the artifact would, so that every other label is the same as without the supplement.
     #[arg(long)]
     pub permutect_training_truth_supplement: Option<PathBuf>,
+
+    /// Intervals in which --permutect-training-truth misses no variants, such as a GIAB benchmark's BED: a BED file, a
+    /// Picard interval list or a file of interval strings, local or a URL, plain or gzipped.  An alt allele of a call
+    /// lying wholly inside them that the truth lacks is an artifact of training data even when its allele fraction
+    /// isn't low, which elsewhere leaves it unlabeled as a possible germline variant that the truth misses.  These
+    /// artifacts allow no non-artifacts, as unlabeled data don't, so that every other label is the same as without the
+    /// intervals.  Alleles of --permutect-training-truth-supplement are unaffected.
+    #[arg(long)]
+    pub permutect_training_truth_confident_regions: Option<PathBuf>,
 
     /// VCF of known variants for labeling Permutect test data, so that Permutect can assess its calls
     #[arg(long)]
@@ -215,6 +224,10 @@ impl PermutectFeaturizer {
             if self.training {
                 let in_truth = alleles_in_truth(call, resources.training_truth.as_deref());
                 let in_supplement = alleles_in_truth(call, resources.training_truth_supplement.as_deref());
+                let is_confident = resources
+                    .training_truth_confident_regions
+                    .as_ref()
+                    .is_some_and(|regions| regions.iter().any(|region| region.contains(&call.interval())));
                 let is_reverted = match non_artifacts {
                     NonArtifacts::Reverted(allele) => alleles_in_truth(call, Some(&[allele.as_variant()])),
                     _ => vec![None; in_truth.len()],
@@ -231,7 +244,9 @@ impl PermutectFeaturizer {
                                     records.germline.push(GermlineAllele::of(genotyped, n));
                                 }
                                 let label = without_non_artifact(label);
-                                if in_supplement[n] == Some(true) { with_truth_supplement(label) } else { label }
+                                let label =
+                                    if in_supplement[n] == Some(true) { with_truth_supplement(label) } else { label };
+                                if is_confident { in_confident_region(label) } else { label }
                             }
                             NonArtifacts::Reverted(_) if is_reverted[n] == Some(true) => reverted_label(&evidence),
                             NonArtifacts::Reverted(_) => PendingLabel::Settled(None),
@@ -592,6 +607,13 @@ mod tests {
         let test = args(&["--permutect-test-dataset", "test.txt"]).validate().unwrap();
         assert!(!test.activity.genotype_germline_sites && !test.activity.genotype_pon_sites);
 
+        // confident regions belong to a training truth
+        let confident =
+            ["--permutect-training-dataset", "t.txt", "--permutect-training-truth-confident-regions", "c.bed"];
+        assert!(args(&confident).validate().is_err());
+        let with_truth = args(&[&confident[..], &["--permutect-training-truth", "truth.vcf"]].concat());
+        assert!(with_truth.validate().is_ok());
+
         // the only dataset mode is ILLUMINA
         let required = ["propose_variants", "-I", "tumor.bam", "-R", "reference.fasta", "-O", "calls.vcf"];
         assert!(
@@ -806,10 +828,25 @@ mod tests {
         let truth = RegionResources { training_truth: Some(vec![truth_variant(b"G")]), ..Default::default() };
         let records = featurizer.region_records(&region(false), &reference(), window, &truth, NonArtifacts::LeftOut);
         assert_eq!(records.training[0].label, PendingLabel::ProbableArtifact { low_allele_fraction: false });
-        let supplemented = RegionResources { training_truth_supplement: Some(vec![truth_variant(b"T")]), ..truth };
+        let supplemented =
+            RegionResources { training_truth_supplement: Some(vec![truth_variant(b"T")]), ..truth.clone() };
         let records =
             featurizer.region_records(&region(false), &reference(), window, &supplemented, NonArtifacts::LeftOut);
         assert_eq!(records.training[0].label, PendingLabel::MissedVariant { low_allele_fraction: false });
+
+        // in confident regions of the truth that contain the call, the probable artifact is an artifact even though its
+        // allele fraction isn't low, while the supplement's allele is still a missed variant
+        let label = |resources: &RegionResources, confident: Interval| {
+            let resources =
+                RegionResources { training_truth_confident_regions: Some(vec![confident]), ..resources.clone() };
+            featurizer.region_records(&region(false), &reference(), window, &resources, NonArtifacts::LeftOut).training
+                [0]
+            .label
+        };
+        let high_af = PendingLabel::ProbableArtifact { low_allele_fraction: false };
+        assert_eq!(label(&truth, Interval::new(0, 1, 60)), PendingLabel::ConfidentArtifact);
+        assert_eq!(label(&truth, Interval::new(0, 32, 60)), high_af);
+        assert_eq!(label(&supplemented, Interval::new(0, 1, 60)), with_truth_supplement(high_af));
     }
 
     #[test]

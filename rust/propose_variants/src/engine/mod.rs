@@ -18,6 +18,7 @@ use crate::genome::{Contigs, Interval};
 use crate::genotyping::population_af::annotate_other_allele_frequencies;
 use crate::genotyping::{RegionResources, SomaticGenotyper};
 use crate::given_alleles::GivenAlleles;
+use crate::intervals::{load_interval_file, overlapping};
 use crate::likelihoods::engine::{PairHmmSkips, ReadLikelihoodEngine};
 use crate::permutect::revert::{GermlineAllele, revert_allele};
 use crate::permutect::{NonArtifacts, PermutectFeaturizer, RegionRecords};
@@ -51,6 +52,8 @@ pub struct ResourceSources {
     panel_of_normals: Option<VariantSource>,
     training_truth: Option<VariantSource>,
     training_truth_supplement: Option<VariantSource>,
+    /// the sorted, merged confident regions of the training truth, if they're given
+    training_truth_confident_regions: Option<Vec<Interval>>,
     test_truth: Option<VariantSource>,
     given_alleles: Option<GivenAlleles>,
 }
@@ -65,6 +68,12 @@ impl ResourceSources {
             panel_of_normals: open(&args.panel_of_normals)?,
             training_truth: open(&args.permutect.permutect_training_truth)?,
             training_truth_supplement: open(&args.permutect.permutect_training_truth_supplement)?,
+            training_truth_confident_regions: args
+                .permutect
+                .permutect_training_truth_confident_regions
+                .as_deref()
+                .map(|path| load_interval_file(path, contigs))
+                .transpose()?,
             test_truth: open(&args.permutect.permutect_test_truth)?,
             given_alleles: GivenAlleles::open_if_given(args, contigs)?,
         })
@@ -79,6 +88,10 @@ impl ResourceSources {
             panel_of_normals: query(&mut self.panel_of_normals)?.unwrap_or_default(),
             training_truth: query(&mut self.training_truth)?,
             training_truth_supplement: query(&mut self.training_truth_supplement)?,
+            training_truth_confident_regions: self
+                .training_truth_confident_regions
+                .as_deref()
+                .map(|regions| overlapping(regions, interval)),
             test_truth: query(&mut self.test_truth)?,
             given_alleles: self
                 .given_alleles

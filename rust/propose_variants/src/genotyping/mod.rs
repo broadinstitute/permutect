@@ -109,6 +109,8 @@ pub struct RegionResources {
     pub training_truth: Option<Vec<Variant>>,
     /// the variants of the supplement to the Permutect training truth, real variants that it misses, if there is one
     pub training_truth_supplement: Option<Vec<Variant>>,
+    /// the confident regions of the Permutect training truth that overlap the region, if they're given
+    pub training_truth_confident_regions: Option<Vec<Interval>>,
     /// the variants of the Permutect test truth VCF, if there is one
     pub test_truth: Option<Vec<Variant>>,
     pub given_alleles: Vec<Event>,

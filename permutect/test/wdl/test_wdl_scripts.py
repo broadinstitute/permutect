@@ -426,6 +426,7 @@ def test_propose_variants_makes_a_training_dataset(tmp_path):
         "--permutect-training-dataset": [task_output_files(PERMUTECT_WDL, "ProposeVariants")["dataset"]],
         "--permutect-training-truth": ["truth.vcf"],
         "--permutect-training-truth-supplement": [],
+        "--permutect-training-truth-confident-regions": [],
         "--read-index": [],
         "--normal-input": [],
         "--common-variants-for-pileup-summaries": [],
@@ -451,6 +452,16 @@ def test_propose_variants_supplements_the_training_truth(tmp_path):
     )
     assert argument_values(arguments, "--permutect-training-truth") == ["truth.vcf.gz"]
     assert argument_values(arguments, "--permutect-training-truth-supplement") == ["supplement.vcf.gz"]
+
+
+def test_propose_variants_takes_the_training_truths_confident_regions(tmp_path):
+    arguments = propose_variants_arguments(
+        tmp_path,
+        truth_vcf=["truth.vcf.gz", "truth.vcf.gz.tbi"],
+        truth_confident_regions="confident.bed",
+        make_training_dataset=True,
+    )
+    assert argument_values(arguments, "--permutect-training-truth-confident-regions") == ["confident.bed"]
 
 
 @pytest.mark.parametrize("filtered_too", [True, False])
