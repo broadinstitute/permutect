@@ -1,0 +1,18 @@
+{
+    "description": "GRCh38 with chr contig names (Homo_sapiens_assembly38, the no-alt analysis set, GIAB's GRCh38); Illumina HiSeq X, Twist exomes; models from NA12878_forPCRplus_2 (GIAB HG001)",
+    "germline_resource": "gs://permutect/germline-resources/dbsnp_plus_aou_common-hg38-with-gnomad-mnvs-AF-only.vcf.gz",
+    "common_variants_vcf": "gs://permutect/germline-resources/af-only-gnomad-4.1.0-hg38-biallelic-snps-gt-0_02.vcf.gz",
+    "dragstr_model": "gs://permutect/dragstr-models/twist-hiseqx-wes.NA12878_forPCRplus_2.dragstr",
+    "slippage_model": "gs://permutect/slippage-models/v1.0.0/twist-hiseqx-wes.NA12878_forPCRplus_2.hg38.slippage-model.pt",
+    "replication_timing": "gs://permutect/replication-timing/replication_timing_hg38_10kb.bedgraph.gz",
+    "is_exome": true,
+    "md5": {
+        "dbsnp_plus_aou_common-hg38-with-gnomad-mnvs-AF-only.vcf.gz": "920d03f423a0ffd42c836bb02dea12e4",
+        "dbsnp_plus_aou_common-hg38-with-gnomad-mnvs-AF-only.vcf.gz.tbi": "af4aadeac9fc8d41455a4b6fe8276a0e",
+        "af-only-gnomad-4.1.0-hg38-biallelic-snps-gt-0_02.vcf.gz": "a45df4caa1dfaea19718001f87b23631",
+        "af-only-gnomad-4.1.0-hg38-biallelic-snps-gt-0_02.vcf.gz.tbi": "5058ea3720067f8ce0ca257befd921fd",
+        "twist-hiseqx-wes.NA12878_forPCRplus_2.dragstr": "ae2c135c4593bc20ecde73cf6a13856e",
+        "twist-hiseqx-wes.NA12878_forPCRplus_2.hg38.slippage-model.pt": "a55e329437f5b54b2771cd87b56bd5b4",
+        "replication_timing_hg38_10kb.bedgraph.gz": "aaef339146183bad099364c59b5c5ff2"
+    }
+}
