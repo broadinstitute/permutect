@@ -243,10 +243,10 @@ task MergeIntoBase {
             | samtools merge -@ ~{cpu - 4} -c -p --reference ~{ref_fasta} -O ~{if output_cram then "CRAM" else "BAM"} \
                 --write-index -o ~{output_name}.~{ext}##idx##~{output_name}.~{ext}.~{index_ext} - ~{replacement_bam}
 
-        # sanity check: records in - dropped + replacements = records out
-        expected=$(( $(samtools idxstats -@ ~{cpu} ~{base_bam} | awk '{n += $3 + $4} END {print n}') \
+        # sanity check: records in - dropped + replacements = records out (printf: mawk prints sums >= 2^31 as 3.5e+09)
+        expected=$(( $(samtools idxstats -@ ~{cpu} ~{base_bam} | awk '{n += $3 + $4} END {printf "%.0f\n", n}') \
                    - $(samtools view -c dropped.bam) + $(samtools view -c ~{replacement_bam}) ))
-        observed=$(samtools idxstats -@ ~{cpu} ~{output_name}.~{ext} | awk '{n += $3 + $4} END {print n}')
+        observed=$(samtools idxstats -@ ~{cpu} ~{output_name}.~{ext} | awk '{n += $3 + $4} END {printf "%.0f\n", n}')
         echo "records expected ${expected}, observed ${observed}"
         if [ "${expected}" != "${observed}" ]; then echo "record count mismatch" >&2; exit 1; fi
     >>>
