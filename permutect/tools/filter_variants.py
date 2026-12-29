@@ -2,6 +2,7 @@ import argparse
 import math
 import os
 import tempfile
+from array import array
 
 import cyvcf2
 import numpy as np
@@ -75,6 +76,7 @@ from permutect.tools.pre_permutect_filtering import STRAND_BIAS_FILTER
 from permutect.training.model_training import train_artifact_model
 from permutect.utils.allele_utils import allele_key
 from permutect.utils.allele_utils import find_variant_type
+from permutect.utils.enums import INDEL_VARIATIONS
 from permutect.utils.enums import Call
 from permutect.utils.enums import Epoch
 from permutect.utils.enums import Label
@@ -103,6 +105,11 @@ ORIENTATION_FILTER = "read_orientation"
 # the filter of a variant with tumor alt reads but no posterior, which Permutect can't call.  The dataset should have a
 # datum for every such variant, so this is a bug, such as a datum whose position and alleles aren't the VCF record's.
 NO_POSTERIOR_FILTER = "no_posterior"
+
+# phased records whose tumor alt counts differ by at most this fraction of the larger, or by 1, have the same reads
+PHASED_ALT_COUNT_TOLERANCE = 0.1
+# the decision on a phased record before any rescue: it passes, it is filtered as an artifact alone, or anything else
+PHASED_PASS, PHASED_ARTIFACT, PHASED_OTHER = 1, 2, 0
 
 # the batch size of the passes over all the posterior data in fitting the spectra.  Its 65536 variants' somatic spectrum
 # likelihoods take about 130 MB for each intermediate tensor.
@@ -309,6 +316,15 @@ def parse_arguments(argv=None):
         "and its flanking bases, learned per sample like the somatic SNV priors",
     )
     parser.add_argument(
+        "--" + constants.NO_PHASED_ARTIFACT_RESCUE_NAME,
+        action="store_true",
+        help="flag for filtering each piece of a phased event on its own.  By default a record filtered as an artifact "
+        "alone passes when a passing record of its phase set (tumor PS) has the same reads (tumor alt counts within "
+        # %% is argparse's percent sign
+        f"{PHASED_ALT_COUNT_TOLERANCE:.0%}%) and the pieces include an indel, since propose_variants writes a complex "
+        "event, such as two deletions a few bases apart, as several records.  Not in germline mode",
+    )
+    parser.add_argument(
         "--" + constants.SOMATIC_BACKGROUND_WEIGHT_NAME,
         type=float,
         default=DEFAULT_SOMATIC_BACKGROUND_WEIGHT,
@@ -431,6 +447,7 @@ def main_without_parsing(args):
         recall_weight=getattr(args, constants.RECALL_WEIGHT_NAME),
         no_germline_mode=getattr(args, constants.NO_GERMLINE_MODE_NAME),
         context_dependent_artifact_priors=not getattr(args, constants.NO_CONTEXT_DEPENDENT_ARTIFACT_PRIORS_NAME),
+        phased_artifact_rescue=not getattr(args, constants.NO_PHASED_ARTIFACT_RESCUE_NAME),
         somatic_background_weight=getattr(args, constants.SOMATIC_BACKGROUND_WEIGHT_NAME),
         somatic_background_beta=getattr(args, constants.SOMATIC_BACKGROUND_BETA_NAME),
         germline_model=load_germline_model(getattr(args, constants.GERMLINE_MODEL_NAME)),
@@ -467,6 +484,7 @@ def make_filtered_vcf(
     recall_weight: float = 1.0,
     no_germline_mode: bool = False,
     context_dependent_artifact_priors: bool = DEFAULT_CONTEXT_DEPENDENT_ARTIFACT_PRIORS,
+    phased_artifact_rescue: bool = True,
     somatic_background_weight: float = DEFAULT_SOMATIC_BACKGROUND_WEIGHT,
     somatic_background_beta: float = DEFAULT_SOMATIC_BACKGROUND_BETA,
     germline_model: GermlineModel = None,
@@ -495,6 +513,7 @@ def make_filtered_vcf(
         PosteriorModel.learn_priors_and_spectra
     :param somatic_background_weight: the weight of the somatic spectrum's background component
     :param somatic_background_beta: the b of the somatic background's Beta(1, b) allele fraction density (1 is flat)
+    :param phased_artifact_rescue: whether pieces of a phased event pass together, see phased_artifact_rescues
     """
     # the same random choices in every run, such as the order of the data in fitting the spectra
     seed_random_number_generators()
@@ -632,6 +651,7 @@ def make_filtered_vcf(
         posterior_model,
         summary_writer=summary_writer,
         germline_mode=germline_mode,
+        phased_artifact_rescue=phased_artifact_rescue,
     )
     # a SummaryWriter writes events from a background thread that stops when the program exits, so without closing it
     # the final plots, written just before the program exits, can be lost
@@ -785,6 +805,74 @@ def most_likely_error_calls_b(posterior_probabilities_bc: torch.Tensor, passing_
     return torch.where(top_two_bk[:, 0] == passing_call_type, top_two_bk[:, 1], top_two_bk[:, 0])
 
 
+def error_call_of(row, threshold: float) -> Call | None:
+    """the error call of a variant's row of posterior results at an error probability threshold, or None if it passes"""
+    return Call(int(row["error_call"])) if float(row["error_probability"]) > threshold else None
+
+
+def phased_artifact_rescues(input_vcf, contig_ranks: dict, results_table, error_probability_thresholds) -> set:
+    """
+    The ordinals, from 0 in the order of the VCF, of the records filtered as artifacts alone that pass as pieces of a
+    phased event (MD-85).
+
+    propose_variants writes a complex event, such as two deletions a few bases apart on the same reads, as several
+    records phased together, with one phase set (PS) in the tumor, and each gets its own posterior, so that one piece
+    may pass while another is filtered as an artifact.  This reads the phased records' decisions in one pass over the
+    VCF, before any record is written; then phased_rescue_ordinals rescues the artifact pieces.  The posteriors don't
+    change.
+    """
+    keys, ordinals, alt_counts, is_indel, statuses = array("q"), array("q"), array("q"), array("b"), array("b")
+    with cyvcf2.VCF(str(input_vcf)) as vcf:
+        if "##FORMAT=<ID=PS," not in vcf.raw_header:  # nothing is phased, and cyvcf2 can't read an undeclared field
+            return set()
+        tumor_sample_index = get_tumor_sample_index(vcf)
+        for ordinal, v in enumerate(vcf):
+            contig_rank, phase_sets = contig_ranks.get(v.CHROM), v.format("PS")
+            # skip unphased records, and a missing phase set, which cyvcf2 gives as htslib's most negative integer
+            if contig_rank is None or phase_sets is None or phase_sets[tumor_sample_index][0] < 0:
+                continue
+            variant_type = find_variant_type(v)
+            rows = results_table.rows_of(position_key(contig_rank, v.POS), allele_key(v.REF, v.ALT[0]))
+            status = PHASED_OTHER
+            if len(rows) > 0 and not overlapping_filters(v, TRUSTED_ARTIFACT_FILTERS):
+                # the last appended row, as find_in_order gives
+                error_call = error_call_of(rows[-1], error_probability_thresholds[variant_type])
+                if error_call is None:
+                    status = PHASED_PASS
+                elif error_call == Call.ARTIFACT:
+                    status = PHASED_ARTIFACT
+            keys.append(position_key(contig_rank, int(phase_sets[tumor_sample_index][0])))
+            ordinals.append(ordinal)
+            alt_counts.append(int(tumor_depths(v, tumor_sample_index)[1]))
+            is_indel.append(variant_type in INDEL_VARIATIONS)
+            statuses.append(status)
+    columns = (keys, ordinals, alt_counts, is_indel, statuses)
+    return phased_rescue_ordinals(*(np.frombuffer(column, dtype=column.typecode) for column in columns))
+
+
+def phased_rescue_ordinals(keys, ordinals, alt_counts, is_indel, statuses) -> set:
+    """
+    Of phased records, given by their phase set keys, ordinals, tumor alt counts, whether they are indels and their
+    statuses (PHASED_PASS, PHASED_ARTIFACT or PHASED_OTHER), the ordinals of the PHASED_ARTIFACT records that have the
+    same reads as a PHASED_PASS record of their phase set, where the records with the same reads include an indel.
+    Records of a phase set have the same reads when their alt counts are linked, each to the next in order of alt count,
+    within PHASED_ALT_COUNT_TOLERANCE.
+    """
+    if len(keys) == 0:
+        return set()
+    order = np.lexsort((alt_counts, keys))  # by phase set, then alt count
+    keys, ordinals, alt_counts, is_indel, statuses = (
+        np.asarray(column)[order] for column in (keys, ordinals, alt_counts, is_indel, statuses)
+    )
+    gaps = alt_counts[1:] - alt_counts[:-1] > np.maximum(1, PHASED_ALT_COUNT_TOLERANCE * alt_counts[1:])
+    starts = np.flatnonzero(np.concatenate(([True], (keys[1:] != keys[:-1]) | gaps)))
+    group_b = np.cumsum(np.isin(np.arange(len(keys)), starts)) - 1  # each record's group of linked records
+    has_pass_g = np.logical_or.reduceat(statuses == PHASED_PASS, starts)
+    has_indel_g = np.logical_or.reduceat(is_indel.astype(bool), starts)
+    rescued_b = (statuses == PHASED_ARTIFACT) & has_pass_g[group_b] & has_indel_g[group_b]
+    return set(ordinals[rescued_b].tolist())
+
+
 def is_error_only_because_of_damage(
     error_probability_without_damage: float, error_call_without_damage: Call, threshold: float
 ) -> bool:
@@ -843,6 +931,7 @@ def apply_filtering_to_vcf(
     posterior_model,
     summary_writer: SummaryWriter,
     germline_mode: bool = False,
+    phased_artifact_rescue: bool = True,
 ):
     print("Computing final error probabilities")
     passing_call_type = Call.GERMLINE if germline_mode else Call.SOMATIC
@@ -953,6 +1042,12 @@ def apply_filtering_to_vcf(
         results_table = PosteriorResultTable(embedding_dimension=0)
     results_table.sort()
 
+    # pieces of a phased event pass together, decided before any record is written (not in germline mode, unmeasured)
+    rescued = set()
+    if phased_artifact_rescue and not germline_mode:
+        rescued = phased_artifact_rescues(input_vcf, contig_ranks, results_table, error_probability_thresholds)
+        print(f"{len(rescued)} records filtered as artifacts pass as pieces of a phased event with a passing piece")
+
     print("Applying threshold")
     all_types = [call_type.name for call_type in Call]
     # these have one value per Call type, not per alt allele
@@ -983,7 +1078,7 @@ def apply_filtering_to_vcf(
     projection_data = ProjectionData(embedding_metrics)
 
     num_missing, num_missing_with_alt_reads, missing_examples = 0, 0, []
-    for v in editor:
+    for ordinal, v in enumerate(editor):
         filters = overlapping_filters(v, TRUSTED_ARTIFACT_FILTERS)
 
         # the variant's row of the table, which is read in the order of the VCF
@@ -1003,12 +1098,10 @@ def apply_filtering_to_vcf(
             label = Label(int(row["label"]))  # this is the Label enum, might be UNLABELED
             variant_type = find_variant_type(v)
             threshold = error_probability_thresholds[variant_type]
-            called_as_error = float(row["error_probability"]) > threshold
-
-            error_call, orientation = None, False
+            error_call = error_call_of(row, threshold)
+            called_as_error, orientation = error_call is not None, False
 
             if called_as_error:
-                error_call = Call(int(row["error_call"]))
                 orientation = (
                     error_call == Call.SEQ_ERROR
                     and has_read_orientation_model
@@ -1019,6 +1112,8 @@ def apply_filtering_to_vcf(
                     )
                 )
                 filters.add(ORIENTATION_FILTER if orientation else FILTER_NAMES[error_call])
+                if ordinal in rescued:  # filtered as an artifact alone, a piece of an event with a passing piece
+                    filters.discard(FILTER_NAMES[Call.ARTIFACT])
 
             correctness_label = EmbeddingMetrics.UNKNOWN
             if label != Label.UNLABELED:

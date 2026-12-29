@@ -954,3 +954,79 @@ def test_the_output_vcf_is_normalized_bgzipped_and_indexed(tmp_path, monkeypatch
     assert [(v.POS, v.REF, v.ALT) for v in cyvcf2.VCF(str(output_vcf))] == [expected]
     # the index beside the VCF, and nothing else: filter_variants' own VCF was temporary
     assert sorted(path.name for path in output_vcf.parent.iterdir()) == ["filtered.vcf.gz", "filtered.vcf.gz.tbi"]
+
+
+def test_the_help_shows_the_phased_artifact_rescue_flag(capsys):
+    # argparse formats help with %, so a lone percent sign in the flag's help, such as its tolerance's, fails --help
+    with pytest.raises(SystemExit):
+        filter_variants.parse_arguments(["--help"])
+    assert "--" + constants.NO_PHASED_ARTIFACT_RESCUE_NAME in capsys.readouterr().out
+
+
+def test_phased_artifacts_with_the_reads_of_a_passing_indel_event_are_rescued():
+    # by phase set: the records, as (ordinal, tumor alt count, indel?, status); the rescued ordinals
+    PASS, ARTIFACT, OTHER = filter_variants.PHASED_PASS, filter_variants.PHASED_ARTIFACT, filter_variants.PHASED_OTHER
+    phase_sets = {
+        # an artifact deletion on the reads of a passing deletion; an artifact SNV on other reads
+        100: [(0, 30, True, PASS), (1, 31, True, ARTIFACT), (2, 60, False, ARTIFACT)],
+        # SNVs alone: no indel
+        200: [(3, 20, False, PASS), (4, 20, False, ARTIFACT)],
+        # no passing piece
+        300: [(5, 10, True, ARTIFACT), (6, 10, True, OTHER)],
+        # alt counts linked one to the next within 10%: 100 - 109 - 119, but not 140
+        400: [(7, 100, True, PASS), (8, 109, False, ARTIFACT), (9, 119, False, ARTIFACT), (10, 140, True, ARTIFACT)],
+        # small counts link within 1
+        500: [(11, 3, False, ARTIFACT), (12, 2, True, PASS)],
+        # the same alt count in another phase set
+        600: [(13, 30, True, ARTIFACT)],
+    }
+    records = [(key, *record) for key, members in phase_sets.items() for record in members]
+    random.Random(0).shuffle(records)  # in any order
+    columns = [np.array(column) for column in zip(*records)]
+    assert filter_variants.phased_rescue_ordinals(*columns) == {1, 8, 9, 11}
+    assert filter_variants.phased_rescue_ordinals(*(column[:0] for column in columns)) == set()
+
+
+@pytest.mark.parametrize("output_name", ["filtered.vcf", "filtered.vcf.gz"])  # edited as text and with cyvcf2
+@pytest.mark.parametrize("rescue", [True, False])
+def test_filtering_passes_an_artifact_piece_of_a_phased_event_with_a_passing_piece(tmp_path, output_name, rescue):
+    # propose_variants writes a complex event as several records with one phase set, each with its own posterior (MD-85)
+    records = [  # ref, alt, position, tumor AD, phase set, artifact logit
+        ("CAG", "C", 100, "6,3", 100, -20.0),  # passes: big deletions pass at any error probability below
+        ("GT", "G", 110, "6,3", 100, 20.0),  # an artifact on the same reads as the passing piece: rescued
+        ("C", "T", 120, "2,9", 100, 20.0),  # an artifact on other reads
+        ("GT", "G", 200, "6,3", 200, 20.0),  # a phase set without a passing piece
+        ("C", "A", 210, "6,3", 200, 20.0),
+        ("GT", "G", 300, "6,3", None, 20.0),  # unphased
+    ]
+    data = []
+    lines = []
+    for ref, alt, position, ad, phase_set, artifact_logit in records:
+        datum = make_datum_with_alleles(0, position, ref, alt)
+        datum.set(Data.LOG_ALLELE_FREQUENCY, math.log(0.01))
+        for data_field in (Data.MAF, Data.NORMAL_MAF):
+            datum.set(data_field, 0.5)
+        datum.set(Data.CACHED_ARTIFACT_LOGIT, artifact_logit)
+        data.append(datum)
+        genotypes = f"\tAD\t10,0\t{ad}" if phase_set is None else f"\tAD:PS\t10,0:{phase_set}\t{ad}:{phase_set}"
+        lines.append(vcf_line(ref, alt, pos=position) + genotypes)
+    header = TUMOR_NORMAL_VCF_HEADER.replace(
+        "##tumor_sample", '##FORMAT=<ID=PS,Number=1,Type=Integer,Description="Phasing set">\n##tumor_sample'
+    )
+    input_vcf, output_vcf = tmp_path / "input.vcf", str(tmp_path / output_name)
+    input_vcf.write_text(header + "".join(line + "\n" for line in lines))
+
+    thresholds = {var_type: 1.0 if var_type == Variation.BIG_DELETION else 0.5 for var_type in Variation}
+    filter_variants.apply_filtering_to_vcf(
+        str(input_vcf),
+        output_vcf,
+        {0: "chr1"},
+        thresholds,
+        [Batch(data)],
+        PosteriorModel(-10, -10, device=torch.device("cpu")),
+        SummaryWriter(str(tmp_path / "tensorboard")),
+        phased_artifact_rescue=rescue,
+    )
+    artifact = {FILTER_NAMES_OF_CALLS[Call.ARTIFACT]}
+    expected = [set(), set() if rescue else artifact] + [artifact] * 4
+    assert [record_filters(v) for v in cyvcf2.VCF(output_vcf)] == expected
