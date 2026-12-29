@@ -249,6 +249,11 @@ impl ProposeVariantsArgs {
         self.assembly.validate()?;
         self.likelihoods.validate()?;
         self.outputs.validate()?;
+        ensure!(
+            self.permutect.permutect_training_truth_confident_regions.is_none()
+                || self.permutect.permutect_training_truth.is_some(),
+            "--permutect-training-truth-confident-regions needs --permutect-training-truth"
+        );
         // Permutect training data uses germline variants as examples of non-artifacts and panel of normals sites as
         // examples of artifacts
         if self.permutect.permutect_training_dataset.is_some()

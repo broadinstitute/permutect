@@ -114,6 +114,11 @@ workflow Permutect {
         # Where truth_vcf would make one an artifact of a training dataset, propose_variants makes it a non-artifact at
         # its own allele fraction instead.  Test datasets and concordance don't use it.
         Array[File] truth_supplement_vcf = []
+        # intervals in which truth_vcf misses no variants, such as a GIAB benchmark's BED file.  There propose_variants
+        # makes an allele that truth_vcf lacks an artifact of a training dataset at any allele fraction, rather than
+        # leaving it unlabeled, when its allele fraction isn't low, as a possible germline variant that truth_vcf misses.
+        # Test datasets and concordance don't use it.
+        File? truth_confident_regions
         # alleles that propose_variants force-calls, as GATK's --alleles does: it calls them whatever their evidence.
         # Records with filters other than PASS are force-called only with force_call_filtered_alleles.
         Array[File] force_call_vcf = []
@@ -194,6 +199,8 @@ workflow Permutect {
     }
 
     File? masks_hack = if (select_first([masks,""]) == "") then NONE else masks
+    File? truth_confident_regions_hack =
+        if (select_first([truth_confident_regions, ""]) == "") then NONE else truth_confident_regions
 
     # resource_bundle's resources: [] or an unset File without one
     File? resource_bundle_hack = if select_first([resource_bundle, ""]) == "" then NONE else resource_bundle
@@ -305,6 +312,7 @@ workflow Permutect {
                     common_variants_vcf = common_variants_vcf_with_index,
                     truth_vcf = truth_vcf_with_index,
                     truth_supplement_vcf = if make_training_dataset then truth_supplement_vcf_with_index else [],
+                    truth_confident_regions = if make_training_dataset then truth_confident_regions_hack else NONE,
                     force_call_vcf = force_call_vcf_with_index,
                     force_call_filtered_alleles = force_call_filtered_alleles,
                     make_training_dataset = make_training_dataset,
@@ -956,6 +964,8 @@ task ProposeVariants {
         Array[File] truth_vcf
         # real variants that truth_vcf misses, for labeling a training dataset
         Array[File] truth_supplement_vcf = []
+        # the intervals in which truth_vcf misses no variants, for labeling a training dataset
+        File? truth_confident_regions
         Array[File] force_call_vcf = []
         Boolean force_call_filtered_alleles = false
         # make a training dataset, rather than a test dataset, which truth_vcf labels if there is one
@@ -1092,6 +1102,7 @@ task ProposeVariants {
             ~{if run_ob_filter then "--f1r2-tar-gz f1r2.tar.gz" else ""} \
             ~{if force_call_filtered_alleles then "--force-call-filtered-alleles" else ""} \
             ~{if make_training_dataset then "--permutect-training-dataset" else "--permutect-test-dataset"} dataset.txt.gz \
+            ~{"--permutect-training-truth-confident-regions " + truth_confident_regions} \
             -O output.vcf.gz \
             --threads "$(getconf _NPROCESSORS_ONLN)" \
             ~{propose_variants_extra_args}

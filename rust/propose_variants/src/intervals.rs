@@ -35,6 +35,20 @@ pub fn load_intervals(
     Ok(remaining)
 }
 
+/// The sorted, merged intervals of a file: a Picard interval list, a BED file or a file of interval strings, local or a
+/// URL and plain or gzipped
+pub fn load_interval_file(path: &Path, contigs: &Contigs) -> Result<Vec<Interval>> {
+    ensure!(is_url(path) || path.is_file(), "intervals file {} doesn't exist", path.display());
+    let spec = path.to_str().with_context(|| format!("non-UTF-8 path {}", path.display()))?;
+    Ok(merge(parse_spec(spec, contigs).with_context(|| format!("invalid intervals {spec}"))?))
+}
+
+/// The sorted, merged intervals that overlap an interval
+pub fn overlapping(intervals: &[Interval], interval: &Interval) -> Vec<Interval> {
+    let first = intervals.partition_point(|other| (other.contig, other.end) < (interval.contig, interval.start));
+    intervals[first..].iter().take_while(|other| other.overlaps(interval)).copied().collect()
+}
+
 fn parse_specs(specs: &[String], contigs: &Contigs) -> Result<Vec<Interval>> {
     let mut intervals = Vec::new();
     for spec in specs {
@@ -194,6 +208,27 @@ mod tests {
     #[test]
     fn bed_coordinates_are_half_open() {
         assert_eq!(parse_bed_line("1\t99\t200\tname", &contigs()).unwrap(), Interval::new(0, 100, 200));
+    }
+
+    #[test]
+    fn interval_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("confident.bed");
+        std::fs::write(&path, "1\t29\t40\n1\t9\t20\n1\t19\t25\n").unwrap();
+        assert_eq!(
+            load_interval_file(&path, &contigs()).unwrap(),
+            [Interval::new(0, 10, 25), Interval::new(0, 30, 40)]
+        );
+        // a file that doesn't exist isn't taken for an interval string
+        assert!(load_interval_file(&dir.path().join("1"), &contigs()).is_err());
+    }
+
+    #[test]
+    fn overlapping_intervals() {
+        let intervals = [Interval::new(0, 10, 20), Interval::new(0, 30, 40), Interval::new(1, 5, 8)];
+        assert_eq!(overlapping(&intervals, &Interval::new(0, 15, 35)), intervals[..2]);
+        assert!(overlapping(&intervals, &Interval::new(0, 21, 29)).is_empty());
+        assert_eq!(overlapping(&intervals, &Interval::new(1, 1, 5)), intervals[2..]);
     }
 
     #[test]
