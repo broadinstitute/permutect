@@ -132,6 +132,7 @@ for a run's resource_bundle /refs/hg38-novaseq6000-twist-wes/hg38-novaseq6000-tw
 | `hg38-ug100-pcrfree-wgs` | Ultima Genomics UG 100, PCR-free genomes | GIAB HG008-N-D |
 | `hg38-aviti-pcrfree-wgs` | Element AVITI, PCR-free genomes | SMaHT COLO829BL |
 | `hg38-novaseq6000-twist-wes` | Illumina NovaSeq 6000, Twist exomes | RGP_22_2, sequenced at the Broad Institute in 2018 |
+| `hg38-hiseqx-twist-wes` | Illumina HiSeq X, Twist exomes | GIAB NA12878 (HG001) |
 | `hg38-hiseq4000-wes` | Illumina HiSeq 4000, exomes | SEQC2 WES_IL_N_2, with no DRAGstr model |
 | `hg38-hiseq2500-wes` | Illumina HiSeq 2500, exomes | SEQC2 WES_NV_N_3, with no DRAGstr model |
 
