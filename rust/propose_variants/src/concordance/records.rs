@@ -1,8 +1,9 @@
 //! VCFs as GATK's Concordance reads them through htsjdk: the header's contigs, filters, samples and INFO fields, and
 //! each record's site, alleles and filters, from which its variant type follows, along with its line, from which it's
-//! written again.  The records that Concordance traverses are those overlapping the intervals, if there are any, or
-//! else all of them, in the order of the file.  GATK queries the intervals through the VCF's index in the order of the
-//! truth VCF's contigs, as the port does for a bgzipped VCF with an index; it reads any other VCF from start to end.
+//! written again.  The records that Concordance traverses are those overlapping the intervals, or optionally those
+//! within them, if there are any, or else all of them, in the order of the file.  GATK queries the intervals through
+//! the VCF's index in the order of the truth VCF's contigs, as the port does for a bgzipped VCF with an index; it reads
+//! any other VCF from start to end.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -384,27 +385,31 @@ fn read_line(lines: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Result<bo
     Ok(true)
 }
 
-/// Which records Concordance traverses: those overlapping the intervals, if there are any, in the order of the truth
-/// VCF's contigs, or else all of them, in the order of each file
+/// Which records Concordance traverses: those overlapping the intervals, or those within them, if there are any, in the
+/// order of the truth VCF's contigs, or else all of them, in the order of each file
 pub struct Traversal {
     /// the contigs of the truth VCF's header, in order
     pub contigs: Contigs,
     /// the sorted, disjoint intervals of each contig, if there are intervals
     intervals: Option<Vec<Vec<Interval>>>,
+    /// whether a record must lie within one of the intervals, rather than overlap them
+    contained: bool,
 }
 
 impl Traversal {
     /// The traversal of the union of the intervals that the specs name, or of the whole of every contig if there are
-    /// none, less the union of those that the excluded specs name, or of every record if there are neither
-    pub fn new(contigs: Contigs, specs: &[String], excluded_specs: &[String]) -> Result<Self> {
+    /// none, less the union of those that the excluded specs name, or of every record if there are neither.  With
+    /// `contained`, it takes the records whose whole reference span lies within those intervals, and otherwise those
+    /// that overlap them.
+    pub fn new(contigs: Contigs, specs: &[String], excluded_specs: &[String], contained: bool) -> Result<Self> {
         if specs.is_empty() && excluded_specs.is_empty() {
-            return Ok(Self { contigs, intervals: None });
+            return Ok(Self { contigs, intervals: None, contained });
         }
         let mut intervals = vec![Vec::new(); contigs.len()];
         for interval in load_intervals(specs, excluded_specs, &contigs, |_| true)? {
             intervals[interval.contig].push(interval);
         }
-        Ok(Self { contigs, intervals: Some(intervals) })
+        Ok(Self { contigs, intervals: Some(intervals), contained })
     }
 
     pub fn has_intervals(&self) -> bool {
@@ -417,14 +422,21 @@ impl Traversal {
         intervals.map(|last| (self.contigs.name(last.contig).to_string(), last.end as u64)).collect()
     }
 
-    /// Whether a record overlaps the intervals, if there are any
+    /// Whether a record overlaps the intervals, or with `contained` lies within one of them, if there are any
     fn includes(&self, record: &Record) -> bool {
         let Some(intervals) = &self.intervals else { return true };
         let Some(contig) = record.contig else { return false };
         let contig_intervals = &intervals[contig];
-        // the first interval that doesn't end before the record starts
+        // the first interval that doesn't end before the record starts, the only one that can hold its start, since
+        // the intervals are disjoint and don't abut
         let first = contig_intervals.partition_point(|interval| interval.end < record.start);
-        contig_intervals.get(first).is_some_and(|interval| interval.overlaps(&record.interval(contig)))
+        contig_intervals.get(first).is_some_and(|interval| {
+            if self.contained {
+                interval.start <= record.start && record.end <= interval.end
+            } else {
+                interval.overlaps(&record.interval(contig))
+            }
+        })
     }
 }
 
@@ -567,7 +579,8 @@ pub mod tests {
 
     #[test]
     fn only_records_overlapping_the_intervals_are_traversed() {
-        let traversal = Traversal::new(contigs(), &["1:100-200".to_string()], &["1:150-160".to_string()]).unwrap();
+        let traversal =
+            Traversal::new(contigs(), &["1:100-200".to_string()], &["1:150-160".to_string()], false).unwrap();
         let includes = |start: i64, alleles: &str| traversal.includes(&record(0, start, alleles, "."));
         assert!(includes(100, "A>C") && includes(149, "A>C") && includes(200, "A>C") && includes(161, "A>C"));
         assert!(!includes(99, "A>C") && !includes(150, "A>C") && !includes(201, "A>C"));
@@ -575,7 +588,29 @@ pub mod tests {
         assert!(includes(98, "AAC>A") && includes(155, "AAAAAAAAA>A"));
         assert!(!includes(150, "AAA>A") && !includes(97, "AAC>A"));
         assert!(!traversal.includes(&record(1, 150, "A>C", ".")));
-        let everything = Traversal::new(contigs(), &[], &[]).unwrap();
+        let everything = Traversal::new(contigs(), &[], &[], false).unwrap();
         assert!(everything.includes(&record(1, 150, "A>C", ".")) && !everything.has_intervals());
+    }
+
+    #[test]
+    fn with_contained_only_records_within_the_intervals_are_traversed() {
+        let intervals = ["1:100-200".to_string(), "1:201-300".to_string()];
+        let traversal = Traversal::new(contigs(), &intervals, &["1:150-160".to_string()], true).unwrap();
+        let includes = |start: i64, alleles: &str| traversal.includes(&record(0, start, alleles, "."));
+        // SNVs count as without contained
+        assert!(includes(100, "A>C") && includes(149, "A>C") && includes(161, "A>C") && includes(300, "A>C"));
+        assert!(!includes(99, "A>C") && !includes(150, "A>C") && !includes(301, "A>C"));
+        // deletions within an interval, including one across the abutting intervals' boundary, which merge
+        assert!(includes(100, "AAC>A") && includes(147, "AAC>A") && includes(161, "AAC>A") && includes(198, "AAAAA>A"));
+        // deletions that start before an interval, run into an excluded one or run out of the intervals
+        assert!(!includes(98, "AAC>A") && !includes(148, "AAC>A") && !includes(155, "AAAAAAAAA>A"));
+        assert!(!includes(299, "AAC>A"));
+        // an insertion's reference span is its anchor base
+        assert!(includes(149, "A>AT") && !includes(150, "A>AT"));
+        let excluded_only = Traversal::new(contigs(), &[], &["1:150-160".to_string()], true).unwrap();
+        let includes = |start: i64, alleles: &str| excluded_only.includes(&record(0, start, alleles, "."));
+        assert!(includes(147, "AAC>A") && !includes(148, "AAC>A") && includes(1, "A>C") && includes(998, "AAC>A"));
+        let everything = Traversal::new(contigs(), &[], &[], true).unwrap();
+        assert!(everything.includes(&record(1, 990, "AAAAA>A", ".")) && !everything.has_intervals());
     }
 }

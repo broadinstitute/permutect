@@ -207,3 +207,8 @@ concordance -truth truth.vcf -eval calls.vcf.gz -L intervals.bed -XL masks.list 
 records, written as GATK writes them, of each concordance state.  `-tpfn`, `-tpfp` and `-ftnfn` write GATK's own VCFs
 of records with their states, bgzipped and indexed if their names end in `.gz`.  The inputs may be plain or bgzipped,
 local or URLs.  The module documentation of `src/concordance` describes its few differences from GATK.
+
+As GATK does, `-L` and `-XL` keep every record that overlaps the intervals less the excluded ones.  With
+`--contained-only`, which GATK lacks and Permutect's workflows pass, they keep only the records whose whole reference
+span lies within them, of the truth VCF and of the calls alike: an indel that runs out of the intervals, or into an
+excluded one, then counts as nothing rather than as a false positive or a false negative.

@@ -38,14 +38,11 @@ workflow Permutect {
         File? resource_bundle
 
         # Files of the genomic intervals to call, such as .interval_list or .bed files, or [] to call the whole genome.
-        # propose_variants and concordance take each file with its own -L, and call or evaluate the union of their
-        # intervals.  In a Terra configuration, an attribute expression such as workspace.intervals gives a one-element
-        # array.  Elements that are "" are ignored, since Terra may turn unset data table values into "" (see below).
-        # (Earlier versions took a single, optional file.)
+        # propose_variants takes each file with its own -L and calls the union of their intervals, which concordance
+        # also evaluates unless evaluation_intervals are given.  In a Terra configuration, an attribute expression such
+        # as workspace.intervals gives a one-element array.  Elements that are "" are ignored, since Terra may turn
+        # unset data table values into "" (see below).  (Earlier versions took a single, optional file.)
         Array[File] intervals
-        # a file of genomic intervals not to call, such as an .interval_list or .bed file, which propose_variants and
-        # concordance exclude with -XL
-        File? masks
         # whether the intervals are an exome's targets rather than a whole genome's, by default resource_bundle's or
         # false
         Boolean? is_exome
@@ -111,6 +108,17 @@ workflow Permutect {
         # a truth VCF, which labels propose_variants' dataset, whether the training dataset or the test dataset, and
         # with which concordance evaluates Permutect's calls.  It's genuinely optional and may be left unset.
         Array[File]? truth_vcf
+        # Files of the genomic intervals in which concordance evaluates the calls against truth_vcf, such as the truth's
+        # confident regions, each with its own -L, or [] to evaluate the intervals called.  Calling isn't limited to
+        # them, so that filtering learns its per-sample priors from the whole territory called, as it does for a
+        # sample without a truth.  Elements that are "" are ignored, as for intervals.
+        Array[File] evaluation_intervals = []
+        # a file of genomic intervals that concordance leaves out of the evaluation with -XL, such as sites whose truth
+        # status is unknown.  Calling doesn't leave them out.  concordance counts only the records whose whole
+        # reference span lies within the evaluation intervals less these (--contained-only), so that an indel that
+        # runs out of the evaluation intervals, or into these, is neither a false positive nor a false negative.
+        # (Earlier versions took masks, which propose_variants also excluded from calling.)
+        File? evaluation_masks
         # real variants that truth_vcf misses, such as alleles that long reads confirm outside its confident regions.
         # Where truth_vcf would make one an artifact of a training dataset, propose_variants makes it a non-artifact at
         # its own allele fraction instead.  Test datasets and concordance don't use it.
@@ -204,7 +212,7 @@ workflow Permutect {
         File NONE = ""
     }
 
-    File? masks_hack = if (select_first([masks,""]) == "") then NONE else masks
+    File? evaluation_masks_hack = if (select_first([evaluation_masks, ""]) == "") then NONE else evaluation_masks
     File? truth_confident_regions_hack =
         if (select_first([truth_confident_regions, ""]) == "") then NONE else truth_confident_regions
 
@@ -240,7 +248,7 @@ workflow Permutect {
     Array[Array[File]] given_arrays = [primary_bam, control_bam, intervals,
         select_first([germline_resource, bundle_germline_resource]),
         select_first([common_variants_vcf, bundle_common_variants_vcf]),
-        select_first([truth_vcf, []]), blacklist_vcf, force_call_vcf, truth_supplement_vcf]
+        select_first([truth_vcf, []]), blacklist_vcf, force_call_vcf, truth_supplement_vcf, evaluation_intervals]
     scatter (given_array in given_arrays) {
         scatter (element in given_array) {
             if (element != "") {
@@ -252,6 +260,7 @@ workflow Permutect {
     Array[File] primary_reads = nonblank[0]
     Array[File] control_reads = nonblank[1]
     Array[File] given_intervals = nonblank[2]
+    Array[File] given_evaluation_intervals = if length(nonblank[9]) > 0 then nonblank[9] else given_intervals
     # an input of resource_bundle's that leaves no files takes the bundle's
     Array[File] germline_resource_files =
         if length(nonblank[3]) > 0 then nonblank[3] else select_first([bundle_germline_resource, []])
@@ -310,7 +319,6 @@ workflow Permutect {
             call ProposeVariants {
                 input:
                     intervals = given_intervals,
-                    masks = masks_hack,
                     scatter_count = scatters,
                     scatter_index = scatter_index,
                     reference = reference,
@@ -459,8 +467,8 @@ workflow Permutect {
                 spectrum_batch_size = spectrum_batch_size,
                 permutect_filtering_extra_args = permutect_filtering_extra_args,
                 truth_vcf = truth_vcf_with_index,
-                intervals = given_intervals,
-                masks = masks_hack,
+                evaluation_intervals = given_evaluation_intervals,
+                evaluation_masks = evaluation_masks_hack,
                 split_mnvs = split_mnvs,
                 concordance_header = concordance_header,
                 permutect_docker = permutect_docker,
@@ -548,12 +556,12 @@ task PermutectFiltering {
         Int batch_size
         Int? num_workers
         String? permutect_filtering_extra_args
-        # With a truth VCF, [vcf, idx], concordance evaluates the filtered calls on the union of the intervals, or the
-        # whole genome, less the masks, after splitting MNVs into SNVs with split_mnvs, and the summary gets a header
-        # line.
+        # With a truth VCF, [vcf, idx], concordance evaluates the filtered calls within the union of the evaluation
+        # intervals, or the whole genome, less the evaluation masks, after splitting MNVs into SNVs with split_mnvs, and
+        # the summary gets a header line.
         Array[File] truth_vcf = []
-        Array[File] intervals = []
-        File? masks
+        Array[File] evaluation_intervals = []
+        File? evaluation_masks
         Boolean split_mnvs = false
         String? concordance_header
 
@@ -640,8 +648,8 @@ task PermutectFiltering {
 
             mkdir concordance
             concordance -truth "${truth[0]}" -eval "$eval_vcf" \
-                ~{if length(intervals) > 0 then "-L " else ""}~{sep=" -L " intervals} \
-                ~{"-XL " + masks} \
+                ~{if length(evaluation_intervals) > 0 then "-L " else ""}~{sep=" -L " evaluation_intervals} \
+                ~{"-XL " + evaluation_masks} --contained-only \
                 -summary summary_no_header.txt -filter-analysis filter-analysis.txt --status-vcfs concordance
             echo ~{concordance_header} | cat - summary_no_header.txt > summary.txt
         fi
@@ -957,10 +965,9 @@ task ExtractProposals {
 # variants, and Permutect dataset, either a training dataset or a test dataset of its calls
 task ProposeVariants {
     input {
-        # the files of the intervals and of the masks, localized, since propose_variants reads interval files only from
-        # the disk, and which of how many scatters of the intervals to call
+        # the files of the intervals, localized, since propose_variants reads interval files only from the disk, and
+        # which of how many scatters of the intervals to call
         Array[File] intervals
-        File? masks
         Int scatter_count
         Int scatter_index
         # the reference FASTA, then its .fai index and, if it's bgzipped, its .gzi block index
@@ -1108,7 +1115,6 @@ task ProposeVariants {
             -R ~{reference[0]} \
             "${args[@]}" \
             ~{if length(intervals) > 0 then "-L " else ""}~{sep=" -L " intervals} \
-            ~{"-XL " + masks} \
             --scatter-count ~{scatter_count} --scatter-index ~{scatter_index} \
             ~{"--dragstr-params-path " + dragstr_model} \
             ~{if run_ob_filter then "--f1r2-tar-gz f1r2.tar.gz" else ""} \

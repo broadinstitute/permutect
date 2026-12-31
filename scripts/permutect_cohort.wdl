@@ -50,7 +50,10 @@ workflow PermutectCohort {
         # none, without the elements that are "" that permutect.wdl ignores.
         File artifact_model
         Array[File] intervals
-        File? masks
+        # for samples with a truth VCF: the intervals that concordance evaluates, by default those called, and those it
+        # leaves out, which are still called
+        Array[File] evaluation_intervals = []
+        File? evaluation_masks
         # the reference FASTA, with its .fai index (and, if it is bgzipped, its .gzi block index) beside it
         File ref_fasta
         Array[File] germline_resource
@@ -108,7 +111,7 @@ workflow PermutectCohort {
         File NONE = ""
     }
 
-    File? masks_hack = if select_first([masks, ""]) == "" then NONE else masks
+    File? evaluation_masks_hack = if select_first([evaluation_masks, ""]) == "" then NONE else evaluation_masks
     File? dragstr_model_hack = if select_first([dragstr_model, ""]) == "" then NONE else dragstr_model
     File? slippage_model_hack = if select_first([slippage_model, ""]) == "" then NONE else slippage_model
     File? replication_timing_hack = if select_first([replication_timing, ""]) == "" then NONE else replication_timing
@@ -119,7 +122,8 @@ workflow PermutectCohort {
 
     # The input arrays without their "" elements.  Keep given_arrays and the indices into nonblank below in the same
     # order.
-    Array[Array[File]] given_arrays = [intervals, germline_resource, common_variants_vcf, blacklist_vcf, force_call_vcf]
+    Array[Array[File]] given_arrays = [intervals, germline_resource, common_variants_vcf, blacklist_vcf, force_call_vcf,
+        evaluation_intervals]
     scatter (given_array in given_arrays) {
         scatter (element in given_array) {
             if (element != "") {
@@ -129,6 +133,7 @@ workflow PermutectCohort {
         Array[File] nonblank = select_all(nonblank_element)
     }
     Array[File] given_intervals = nonblank[0]
+    Array[File] given_evaluation_intervals = nonblank[5]
 
     # each VCF with its index, derived as permutect.wdl derives it: the VCF's path plus .tbi if it's bgzipped or .idx if
     # not
@@ -166,7 +171,8 @@ workflow PermutectCohort {
                 attempts = attempts,
                 reference = reference,
                 intervals = given_intervals,
-                masks = masks_hack,
+                evaluation_intervals = given_evaluation_intervals,
+                evaluation_masks = evaluation_masks_hack,
                 germline_resource = vcf_with_index[0],
                 common_variants_vcf = vcf_with_index[1],
                 blacklist_vcf = vcf_with_index[2],
@@ -299,7 +305,8 @@ task CallSamples {
         # the reference FASTA, then its .fai index and, if it's bgzipped, its .gzi block index
         Array[File] reference
         Array[File] intervals
-        File? masks
+        Array[File] evaluation_intervals
+        File? evaluation_masks
         # each VCF with its index, or [] for none.  The tools find the index beside the VCF, so they get only the VCF.
         Array[File] germline_resource
         Array[File] common_variants_vcf
@@ -343,7 +350,8 @@ task CallSamples {
     Int machine_mem = if defined(mem) then select_first([mem, 0]) * 1000 else ceil((1 + mem_per_sample * samples_at_once) * 1000)
     # the localized inputs, then the reads of samples_at_once + 1 samples in download or slices mode, then each
     # sample's work: its truth VCF, propose_variants' outputs and filter_variants' (tens of MB for targeted calling)
-    Float inputs_gb = size(reference, "GB") + size(intervals, "GB") + size(masks, "GB") + size(germline_resource, "GB")
+    Float inputs_gb = size(reference, "GB") + size(intervals, "GB") + size(evaluation_intervals, "GB")
+        + size(evaluation_masks, "GB") + size(germline_resource, "GB")
         + size(common_variants_vcf, "GB") + size(blacklist_vcf, "GB") + size(force_call_vcf, "GB")
         + size(dragstr_model, "GB") + size(artifact_model, "GB") + size(slippage_model, "GB")
         + size(replication_timing, "GB") + size(regional_default_allele_frequencies, "GB")
@@ -360,10 +368,14 @@ task CallSamples {
         blacklist=(~{sep=" " blacklist_vcf})
         force_call=(~{sep=" " force_call_vcf})
         intervals=(~{sep=" " intervals})
+        evaluation_intervals=(~{sep=" " evaluation_intervals})
 
         args=()
         for interval_file in ${intervals[@]+"${intervals[@]}"}; do
             args+=(--intervals "$interval_file")
+        done
+        for interval_file in ${evaluation_intervals[@]+"${evaluation_intervals[@]}"}; do
+            args+=(--evaluation_intervals "$interval_file")
         done
         if [[ ${#germline_resource[@]} -gt 0 ]]; then
             args+=(--germline_resource "${germline_resource[0]}")
@@ -398,7 +410,7 @@ task CallSamples {
 
         call_samples --sample_list ~{sample_list} --first_sample ~{first_sample} --num_samples ~{num_samples} \
             --reads_mode ~{reads_mode} ~{"--gcs_project_for_requester_pays " + gcs_project_for_requester_pays} \
-            --reference ~{reference[0]} ~{"--masks " + masks} \
+            --reference ~{reference[0]} ~{"--evaluation_masks " + evaluation_masks} \
             ~{if force_call_filtered_alleles then "--force_call_filtered_alleles" else ""} \
             ~{"--dragstr_model " + dragstr_model} \
             --artifact_model ~{artifact_model} \

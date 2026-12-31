@@ -221,7 +221,8 @@ def read_sample_list(path: str, first_sample: int = 0, num_samples: int | None =
 PATH_ARGUMENTS = (
     "reference",
     "intervals",
-    "masks",
+    "evaluation_intervals",
+    "evaluation_masks",
     "germline_resource",
     "common_variants",
     "force_call_vcf",
@@ -496,8 +497,6 @@ class Caller:
             command += ["--alleles", args.force_call_vcf]
         for intervals in args.intervals:
             command += ["-L", intervals]
-        if args.masks:
-            command += ["-XL", args.masks]
         command += ["--scatter-count", "1", "--scatter-index", "0"]
         if args.dragstr_model:
             command += ["--dragstr-params-path", args.dragstr_model]
@@ -551,11 +550,11 @@ class Caller:
 
     def concordance_command(self, truth: str, eval_vcf: str) -> list[str]:
         command = ["concordance", "-truth", truth, "-eval", eval_vcf]
-        for intervals in self.args.intervals:
+        for intervals in self.args.evaluation_intervals or self.args.intervals:
             command += ["-L", intervals]
-        if self.args.masks:
-            command += ["-XL", self.args.masks]
-        command += ["-summary", "summary_no_header.txt", "-filter-analysis", "filter-analysis.txt"]
+        if self.args.evaluation_masks:
+            command += ["-XL", self.args.evaluation_masks]
+        command += ["--contained-only", "-summary", "summary_no_header.txt", "-filter-analysis", "filter-analysis.txt"]
         return command + ["--status-vcfs", "concordance"]
 
     # ---- one sample ----
@@ -933,7 +932,6 @@ def parse_arguments(argv=None):
     inputs = parser.add_argument_group("inputs, as permutect.wdl's")
     inputs.add_argument("--reference", required=True, help="the reference FASTA, its .fai index beside it")
     inputs.add_argument("--intervals", action="append", default=[], help="intervals to call; may be repeated")
-    inputs.add_argument("--masks", help="intervals not to call")
     inputs.add_argument("--germline_resource", help="propose_variants' germline resource, its index beside it")
     inputs.add_argument("--common_variants", help="common SNPs for segment_pileups, their index beside them")
     inputs.add_argument("--force_call_vcf", help="alleles to force-call, their index beside them")
@@ -963,6 +961,15 @@ def parse_arguments(argv=None):
     inputs.add_argument("--num_spectrum_iterations", type=int)
     inputs.add_argument("--spectrum_learning_rate", type=float)
     inputs.add_argument("--spectrum_batch_size", type=int)
+    inputs.add_argument(
+        "--evaluation_intervals",
+        action="append",
+        default=[],
+        help="intervals in which concordance evaluates the calls, by default those called; may be repeated",
+    )
+    inputs.add_argument(
+        "--evaluation_masks", help="intervals that concordance leaves out of the evaluation, which are still called"
+    )
     inputs.add_argument("--split_mnvs", action="store_true", help="split MNVs into SNVs for concordance")
     inputs.add_argument("--concordance_header", help="the first line of each concordance summary")
 

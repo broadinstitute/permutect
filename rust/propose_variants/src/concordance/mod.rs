@@ -6,7 +6,8 @@
 //! record that the `matching` module pairs with a truth record is a true positive, or a filtered false negative if
 //! it's filtered; other eval records are false positives, or filtered true negatives if filtered; and unpaired truth
 //! records are false negatives.  A pairing counts as an SNV if its truth record, or else its eval record, is one, and
-//! as an indel otherwise, even if it's an MNV.  With -L or -XL, only the records that overlap the intervals count.
+//! as an indel otherwise, even if it's an MNV.  With -L or -XL, only the records that overlap the intervals count, or
+//! with `--contained-only`, those whose whole reference span lies within them.
 //!
 //! GATK writes VCFs of the true positives and false negatives (-tpfn), the true positives and false positives (-tpfp),
 //! and the filtered true and false negatives (-ftnfn); `--status-vcfs` writes a bgzipped, indexed VCF of each state's
@@ -85,6 +86,12 @@ pub struct ConcordanceArgs {
     #[arg(long = "exclude-intervals", visible_alias = "XL")]
     pub exclude_intervals: Vec<String>,
 
+    /// Count only the records whose whole reference span lies within the intervals, less the excluded intervals,
+    /// rather than, as GATK does, every record that overlaps them: an indel that runs out of the intervals, or into an
+    /// excluded one, is then neither a positive nor a negative
+    #[arg(long)]
+    pub contained_only: bool,
+
     /// Threads for compressing the bgzipped VCFs
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..))]
     pub threads: u32,
@@ -111,7 +118,7 @@ pub fn run(args: ConcordanceArgs) -> Result<()> {
             VcfReader::open(&args.truth)?.contigs_of_records()?
         }
     };
-    let traversal = Traversal::new(contigs, &args.intervals, &args.exclude_intervals)?;
+    let traversal = Traversal::new(contigs, &args.intervals, &args.exclude_intervals, args.contained_only)?;
 
     let paths = StatusVcfPaths {
         true_positives_and_false_negatives: args.true_positives_and_false_negatives.clone(),
