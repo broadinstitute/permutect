@@ -29,6 +29,7 @@ from permutect.data.datum import Data
 from permutect.data.datum import Datum
 from permutect.data.datum import get_data_field
 from permutect.data.position_table import PositionTable
+from permutect.data.regional_default_allele_frequencies import RegionalDefaultAlleleFrequencies
 from permutect.misc_utils import Timer
 from permutect.misc_utils import get_first_numeric_element
 from permutect.misc_utils import get_tumor_sample_index
@@ -357,7 +358,8 @@ class MemoryMappedData:
     Add log allele frequency (AF), minor allele frequency (MAF), normal minor allele frequency (normal MAF), the
     lengths of the repeat unit and of the reference STR, the change in the STR's repeat count, and the tumor's counts of
     alt and of ref reads in F1R2 and F2R1 orientation to the float array of the output MemoryMappedData using
-    information in a VCF and a segmentation.
+    information in a VCF and a segmentation.  With regional default allele frequencies, an SNV with the default AF, or a
+    lower one, gets its region's (see permutect.data.regional_default_allele_frequencies).
 
     Additionally, mark data that have a given set of artifact filters in the VCF as known artifacts with an infinite
     cached artifact logit.
@@ -372,6 +374,7 @@ class MemoryMappedData:
         normal_segmentation=None,
         ibd_intervals=None,
         normal_ibd_intervals=None,
+        regional_default_allele_frequencies: RegionalDefaultAlleleFrequencies = None,
     ) -> Generator[Datum, None, None]:
         # A new empty segmentation for each call: lookups add an empty tree for each contig to a defaultdict.  The
         # segmentations have the MAFs of segments, and the IBD intervals the segments in runs of homozygosity.
@@ -394,6 +397,10 @@ class MemoryMappedData:
             contig_rank, alleles = contig_ranks.get(v.CHROM), allele_key(v.REF, v.ALT[0])
             if contig_rank is None or alleles is None:
                 continue  # no datum has this record's contig or alleles
+            if regional_default_allele_frequencies is not None:
+                log_allele_frequency = regional_default_allele_frequencies.log_allele_frequency(
+                    v.CHROM, v.POS, v.REF, v.ALT[0], log_allele_frequency
+                )
             repeat_unit_length, repeat_length = str_repeat_lengths(v)
             pending_rows.append(
                 (
@@ -498,6 +505,7 @@ class MemoryMappedData:
         normal_segmentation=None,
         ibd_intervals=None,
         normal_ibd_intervals=None,
+        regional_default_allele_frequencies: RegionalDefaultAlleleFrequencies = None,
     ) -> MemoryMappedData:
         generator = self.generate_vcf_annotated_data(
             input_vcf=input_vcf,
@@ -507,6 +515,7 @@ class MemoryMappedData:
             normal_segmentation=normal_segmentation,
             ibd_intervals=ibd_intervals,
             normal_ibd_intervals=normal_ibd_intervals,
+            regional_default_allele_frequencies=regional_default_allele_frequencies,
         )
         return MemoryMappedData.from_generator(
             reads_datum_source=generator,

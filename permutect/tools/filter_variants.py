@@ -42,6 +42,8 @@ from permutect.data.memory_mapped_data import MemoryMappedData
 from permutect.data.memory_mapped_data import StackedData
 from permutect.data.memory_mapped_data import stacked_read_offsets
 from permutect.data.reads_dataset import ReadsDataset
+from permutect.data.regional_default_allele_frequencies import RegionalDefaultAlleleFrequencies
+from permutect.data.regional_default_allele_frequencies import default_allele_frequency
 from permutect.metrics.evaluation_metrics import EmbeddingMetrics
 from permutect.metrics.evaluation_metrics import EvaluationMetrics
 from permutect.metrics.evaluation_metrics import Mistake
@@ -282,6 +284,21 @@ def parse_arguments(argv=None):
         "prior of SNVs gets a factor exp(beta z) at a position of lateness z, with beta learned for the sample and the "
         "factors averaging 1 over its germline variants.  Without it, the somatic prior doesn't depend on position.",
     )
+    parser.add_argument(
+        "--" + constants.REGIONAL_DEFAULT_ALLELE_FREQUENCIES_NAME,
+        help="regional default population allele frequencies of the VCF's reference: a BED file, which may be gzipped, "
+        "of intervals with an allele frequency in the fourth column, after #contig header lines with the name and "
+        "length of each contig (see permutect.data.regional_default_allele_frequencies).  With it, an SNV whose "
+        "population allele frequency is at most propose_variants' default for alleles that the germline resource "
+        "lacks gets its interval's, if larger.  Without it, such SNVs keep the default.",
+    )
+    parser.add_argument(
+        "--" + constants.AF_OF_ALLELES_NOT_IN_RESOURCE_NAME,
+        type=float,
+        help="propose_variants' --af-of-alleles-not-in-resource, if it was given one, for --"
+        + constants.REGIONAL_DEFAULT_ALLELE_FREQUENCIES_NAME
+        + ".  By default propose_variants' own: 5e-8 for tumor-only calls and 1e-6 with a normal.",
+    )
 
     parser.add_argument(
         "--" + constants.GERMLINE_MODE_NAME,
@@ -379,6 +396,31 @@ def load_replication_timing_track(path) -> ReplicationTimingTrack | None:
     return ReplicationTimingTrack.read(path)
 
 
+def is_tumor_only(input_vcf) -> bool:
+    """whether a VCF is of tumor-only calls: with one sample, the tumor"""
+    vcf = cyvcf2.VCF(input_vcf)
+    num_samples = len(vcf.samples)
+    vcf.close()
+    return num_samples == 1
+
+
+def load_regional_default_allele_frequencies(
+    path, input_vcf, af_of_alleles_not_in_resource: float = None
+) -> RegionalDefaultAlleleFrequencies | None:
+    """
+    the regional default allele frequencies of a BED file, if any, for the VCF's SNVs with propose_variants' default
+    allele frequency, af_of_alleles_not_in_resource if propose_variants was given one, or its own default for the VCF
+    """
+    if path is None:
+        return None
+    if af_of_alleles_not_in_resource is None:
+        af_of_alleles_not_in_resource = default_allele_frequency(tumor_only=is_tumor_only(input_vcf))
+    print(
+        f"reading regional default allele frequencies, for SNVs with allele frequency {af_of_alleles_not_in_resource}"
+    )
+    return RegionalDefaultAlleleFrequencies.read(path, af_of_alleles_not_in_resource)
+
+
 def finish_output_vcf(filtered_vcf, output_vcf, reference=None):
     """
     filter_variants' VCF as the output VCF: its alleles left-aligned and trimmed against the reference, if given, and
@@ -443,6 +485,11 @@ def main_without_parsing(args):
         ),
         seq_error_dispersion=load_seq_error_dispersion(getattr(args, constants.PROPOSAL_STATS_NAME)),
         replication_timing_track=load_replication_timing_track(getattr(args, constants.REPLICATION_TIMING_NAME)),
+        regional_default_allele_frequencies=load_regional_default_allele_frequencies(
+            getattr(args, constants.REGIONAL_DEFAULT_ALLELE_FREQUENCIES_NAME),
+            getattr(args, constants.INPUT_NAME),
+            getattr(args, constants.AF_OF_ALLELES_NOT_IN_RESOURCE_NAME),
+        ),
         num_processes=getattr(args, constants.NUM_PROCESSES_NAME),
     )
     if rewritten:
@@ -474,6 +521,7 @@ def make_filtered_vcf(
     slippage_model: SlippageModel = None,
     seq_error_dispersion: SeqErrorDispersion = None,
     replication_timing_track: ReplicationTimingTrack = None,
+    regional_default_allele_frequencies: RegionalDefaultAlleleFrequencies = None,
     num_processes: int = 1,
     spectrum_batch_size: int = None,
     num_spectrum_warmup_steps: int = DEFAULT_NUM_SPECTRUM_WARMUP_STEPS,
@@ -484,6 +532,9 @@ def make_filtered_vcf(
     min_germline_het_logit_shift: float = DEFAULT_MIN_GERMLINE_HET_LOGIT_SHIFT,
 ):
     """
+    :param regional_default_allele_frequencies: the allele frequencies, by region, of SNVs with the default allele
+        frequency or a lower one, which must be of the VCF's reference
+        (see permutect.data.regional_default_allele_frequencies)
     :param num_processes: the number of processes that read and normalize chunks of the plain text test dataset at once
     :param spectrum_batch_size: the batch size for the warm start of fitting the spectra, by default
         default_spectrum_batch_size's
@@ -511,6 +562,10 @@ def make_filtered_vcf(
     if replication_timing_track is not None:
         replication_timing_track.check_reference(*vcf_contig_lengths(input_vcf), source=f"the input VCF {input_vcf}")
         replication_timing_track.bind_contigs(contig_index_to_name_map)
+    if regional_default_allele_frequencies is not None:
+        regional_default_allele_frequencies.check_reference(
+            *vcf_contig_lengths(input_vcf), source=f"the input VCF {input_vcf}"
+        )
 
     device = gpu_if_available()
     report_device(device)
@@ -522,6 +577,7 @@ def make_filtered_vcf(
         contig_index_to_name_map=contig_index_to_name_map,
         germline_model=germline_model,
         num_processes=num_processes,
+        regional_default_allele_frequencies=regional_default_allele_frequencies,
     )
 
     def make_posterior_model() -> PosteriorModel:
@@ -713,6 +769,7 @@ def make_annotated_dataset(
     contig_index_to_name_map,
     germline_model: GermlineModel = None,
     num_processes: int = 1,
+    regional_default_allele_frequencies: RegionalDefaultAlleleFrequencies = None,
 ):
     normalizing_timer = Timer("Normalizing data. . .")
     normalized_mmap_data = plain_text_data.make_normalized_mmap_data([dataset_file], num_processes=num_processes)
@@ -729,6 +786,7 @@ def make_annotated_dataset(
         normal_segmentation=germline_model.normal.maf_intervals(),
         ibd_intervals=germline_model.tumor.ibd_intervals(),
         normal_ibd_intervals=germline_model.normal.ibd_intervals(),
+        regional_default_allele_frequencies=regional_default_allele_frequencies,
     )
     annotated_dataset = ReadsDataset(memory_mapped_data=annotated_mmap_data)
     annotation_timer.report("Time to annotate data with AF and MAF:")

@@ -5,6 +5,7 @@
     "dragstr_model": "gs://permutect/dragstr-models/hiseqx-2018.dragstr",
     "slippage_model": "gs://permutect/slippage-models/v1.0.0/hiseqx-2018-wgs.NA24143_O1D1.hg38.slippage-model.pt",
     "replication_timing": "gs://permutect/replication-timing/replication_timing_hg38_10kb.bedgraph.gz",
+    "regional_default_allele_frequencies": "gs://permutect/germline-resources/regional-default-allele-frequencies-hg38.bed.gz",
     "is_exome": false,
     "md5": {
         "dbsnp_plus_aou_common-hg38-with-gnomad-mnvs-AF-only.vcf.gz": "920d03f423a0ffd42c836bb02dea12e4",
@@ -13,6 +14,7 @@
         "af-only-gnomad-4.1.0-hg38-biallelic-snps-gt-0_02.vcf.gz.tbi": "5058ea3720067f8ce0ca257befd921fd",
         "hiseqx-2018.dragstr": "f005edd2472d8e0d461a6f41b1520af6",
         "hiseqx-2018-wgs.NA24143_O1D1.hg38.slippage-model.pt": "4bdfb815bdfbc423b774203517e3cb23",
-        "replication_timing_hg38_10kb.bedgraph.gz": "aaef339146183bad099364c59b5c5ff2"
+        "replication_timing_hg38_10kb.bedgraph.gz": "aaef339146183bad099364c59b5c5ff2",
+        "regional-default-allele-frequencies-hg38.bed.gz": "3251220a78984b65c517b1d247d634b0"
     }
 }

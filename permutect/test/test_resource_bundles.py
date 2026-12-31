@@ -18,7 +18,13 @@ from permutect.test.test_project_metadata import readme
 
 BUNDLES = sorted(glob.glob(os.path.join(REPO_DIR, "scripts", "resource-bundles", "*.json")))
 # every bundle gives these, and is_exome
-REQUIRED = ("germline_resource", "common_variants_vcf", "slippage_model", "replication_timing")
+REQUIRED = (
+    "germline_resource",
+    "common_variants_vcf",
+    "slippage_model",
+    "replication_timing",
+    "regional_default_allele_frequencies",
+)
 
 
 def load_download_script():

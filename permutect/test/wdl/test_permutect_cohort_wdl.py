@@ -73,6 +73,7 @@ def test_call_samples_task_without_optional_inputs(tmp_path):
         "dragstr_model",
         "slippage_model",
         "replication_timing",
+        "regional_default_allele_frequencies",
         "checkpoint_dir",
         "gcs_project_for_requester_pays",
         "num_workers",
@@ -106,6 +107,7 @@ def test_call_samples_task_with_every_input(tmp_path):
         "run_orientation_filter": True,
         "slippage_model": "slippage.pt",
         "replication_timing": "timing.bedgraph.gz",
+        "regional_default_allele_frequencies": "regional.bed.gz",
         "hairpin_filter": True,
         # quotes that keep words together, and an argument that starts with a dash and has no space
         "propose_variants_extra_args": "--max-reads-per-alignment-start 50 --tag 'two words' --flag=x",
@@ -131,6 +133,7 @@ def test_call_samples_task_with_every_input(tmp_path):
     assert (args.panel_of_normals, args.force_call_vcf) == ("pon.vcf", "force.vcf.gz")
     assert (args.masks, args.dragstr_model, args.slippage_model) == ("masks.bed", "dragstr.txt", "slippage.pt")
     assert args.replication_timing == "timing.bedgraph.gz"
+    assert args.regional_default_allele_frequencies == "regional.bed.gz"
     for name in ("force_call_filtered_alleles", "run_orientation_filter", "hairpin_filter", "split_mnvs"):
         assert getattr(args, name) is True, name
     assert (args.batch_size, args.num_workers, args.filtering_processes) == (64, 1, 3)

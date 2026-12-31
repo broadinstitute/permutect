@@ -16,6 +16,7 @@ struct ResourceBundle {
     String? dragstr_model
     String? slippage_model
     String? replication_timing
+    String? regional_default_allele_frequencies
     Boolean? is_exome
 }
 
@@ -30,10 +31,10 @@ workflow Permutect {
         File? artifact_model
         # A resource bundle: a JSON file of the resources for one reference, sequencing platform and assay, such as
         # gs://permutect/bundles/v1.0.0/hg38-novaseq6000-pcrfree-wgs.json (README.md lists them).  It gives the inputs
-        # germline_resource, common_variants_vcf, dragstr_model, slippage_model, replication_timing and is_exome.  Each
-        # of those inputs overrides the bundle if given, while one left unset, "" or [] takes the bundle's, as do
-        # Terra's "" and [""] for unset data table values (see below).  So to go without one of a bundle's resources,
-        # give the inputs instead of the bundle.
+        # germline_resource, common_variants_vcf, dragstr_model, slippage_model, replication_timing,
+        # regional_default_allele_frequencies and is_exome.  Each of those inputs overrides the bundle if given, while
+        # one left unset, "" or [] takes the bundle's, as do Terra's "" and [""] for unset data table values (see
+        # below).  So to go without one of a bundle's resources, give the inputs instead of the bundle.
         File? resource_bundle
 
         # Files of the genomic intervals to call, such as .interval_list or .bed files, or [] to call the whole genome.
@@ -137,6 +138,11 @@ workflow Permutect {
         # with which the somatic prior of SNVs rises with lateness as much as the sample's SNVs say.  Without it, the
         # somatic prior doesn't depend on position.
         File? replication_timing
+        # filter_variants' regional default population allele frequencies of ref_fasta's reference, a BED of the allele
+        # frequencies of SNVs that the germline resource lacks in tandem repeats and low-mappability regions, where it
+        # misses more of a person's germline variants than elsewhere.  Without it, such SNVs keep propose_variants'
+        # single default.
+        File? regional_default_allele_frequencies
         # apply pre_permutect_filtering's hairpin filter.  pre_permutect_filtering runs regardless, for its multiallelic
         # indel filter.
         Boolean filter_pcr_errors = false
@@ -210,7 +216,8 @@ workflow Permutect {
         # each resource's path, or "" without it
         scatter (path_in_bundle in [select_first([bundle.germline_resource, ""]),
                 select_first([bundle.common_variants_vcf, ""]), select_first([bundle.dragstr_model, ""]),
-                select_first([bundle.slippage_model, ""]), select_first([bundle.replication_timing, ""])]) {
+                select_first([bundle.slippage_model, ""]), select_first([bundle.replication_timing, ""]),
+                select_first([bundle.regional_default_allele_frequencies, ""])]) {
             Boolean absolute = sub(path_in_bundle, "^(/|[a-z][a-z0-9+.-]*://)", "") != path_in_bundle
             String bundle_path =
                 if path_in_bundle == "" || absolute then path_in_bundle else bundle_directory + path_in_bundle
@@ -220,6 +227,7 @@ workflow Permutect {
         File? bundle_dragstr_model = if bundle_path[2] == "" then NONE else bundle_path[2]
         File? bundle_slippage_model = if bundle_path[3] == "" then NONE else bundle_path[3]
         File? bundle_replication_timing = if bundle_path[4] == "" then NONE else bundle_path[4]
+        File? bundle_regional_default_allele_frequencies = if bundle_path[5] == "" then NONE else bundle_path[5]
         Boolean? bundle_is_exome = bundle.is_exome
     }
     Boolean exome = select_first([is_exome, bundle_is_exome, false])
@@ -254,6 +262,7 @@ workflow Permutect {
     File? dragstr_model_hack = if select_first([dragstr_model, ""]) == "" then bundle_dragstr_model else dragstr_model
     File? slippage_model_hack = if select_first([slippage_model, ""]) == "" then bundle_slippage_model else slippage_model
     File? replication_timing_hack = if select_first([replication_timing, ""]) == "" then bundle_replication_timing else replication_timing
+    File? regional_default_allele_frequencies_hack = if select_first([regional_default_allele_frequencies, ""]) == "" then bundle_regional_default_allele_frequencies else regional_default_allele_frequencies
 
     # Each VCF with its index: [] without the VCF, the array as given if it has the index, and otherwise the VCF and its
     # index's path, the VCF's path plus .tbi if it's bgzipped or .idx if not.  Keep the VCFs' indices into nonblank above
@@ -441,6 +450,7 @@ workflow Permutect {
                 read_orientation_model = LearnReadOrientationModel.read_orientation_model,
                 slippage_model = slippage_model_hack,
                 replication_timing = replication_timing_hack,
+                regional_default_allele_frequencies = regional_default_allele_frequencies_hack,
                 proposal_stats = select_first([MergeProposals.merged_stats, ExtractProposals.proposal_stats]),
                 batch_size = batch_size,
                 num_workers = num_workers,
@@ -530,6 +540,7 @@ task PermutectFiltering {
         File? read_orientation_model
         File? slippage_model
         File? replication_timing
+        File? regional_default_allele_frequencies
         File proposal_stats
         Int? num_spectrum_iterations
         Float? spectrum_learning_rate
@@ -610,6 +621,7 @@ task PermutectFiltering {
             ~{" --slippage_model " + slippage_model} \
             --proposal_stats ~{proposal_stats} \
             ~{" --replication_timing " + replication_timing} \
+            ~{" --regional_default_allele_frequencies " + regional_default_allele_frequencies} \
             ~{permutect_filtering_extra_args}
 
         tar cvf tensorboard.tar tensorboard/

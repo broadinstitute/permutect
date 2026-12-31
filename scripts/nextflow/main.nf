@@ -18,16 +18,18 @@ def inputs() {
         'artifact_model', 'ref_fasta', 'primary_bam', 'control_bam', 'intervals', 'germline_resource',
         'common_variants_vcf', 'masks', 'is_exome', 'scatter_count', 'tumor_only', 'force_call_vcf',
         'force_call_filtered_alleles', 'dragstr_model', 'run_orientation_bias_mixture_model_filter', 'slippage_model',
-        'replication_timing', 'filter_pcr_errors', 'propose_variants_extra_args', 'segment_pileups_extra_args',
-        'permutect_filtering_extra_args', 'num_spectrum_iterations', 'spectrum_learning_rate', 'spectrum_batch_size',
-        'batch_size', 'num_workers', 'segment_pileups_mem', 'permutect_docker', 'resource_bundle', 'output_dir',
+        'replication_timing', 'regional_default_allele_frequencies', 'filter_pcr_errors',
+        'propose_variants_extra_args', 'segment_pileups_extra_args', 'permutect_filtering_extra_args',
+        'num_spectrum_iterations', 'spectrum_learning_rate', 'spectrum_batch_size', 'batch_size', 'num_workers',
+        'segment_pileups_mem', 'permutect_docker', 'resource_bundle', 'output_dir',
     ]
 }
 
 // the inputs that a resource bundle gives
 def bundled() {
     return [
-        'germline_resource', 'common_variants_vcf', 'dragstr_model', 'slippage_model', 'replication_timing', 'is_exome',
+        'germline_resource', 'common_variants_vcf', 'dragstr_model', 'slippage_model', 'replication_timing',
+        'regional_default_allele_frequencies', 'is_exome',
     ]
 }
 
@@ -321,6 +323,7 @@ process PermutectFiltering {
     path read_orientation_model, arity: '0..*'
     path slippage_model, arity: '0..*'
     path replication_timing, arity: '0..*'
+    path regional_default_allele_frequencies, arity: '0..*'
 
     output:
     path 'permutect-filtered.vcf.gz', emit: output_vcf
@@ -351,6 +354,7 @@ process PermutectFiltering {
         ${option('--slippage_model', slippage_model)} \\
         --proposal_stats ${proposal_stats} \\
         ${option('--replication_timing', replication_timing)} \\
+        ${option('--regional_default_allele_frequencies', regional_default_allele_frequencies)} \\
         ${params.permutect_filtering_extra_args ?: ''}
 
     tar cvf tensorboard.tar tensorboard/
@@ -425,5 +429,6 @@ workflow {
         read_orientation_model,
         optionalFile(withBundle('slippage_model', bundle)),
         optionalFile(withBundle('replication_timing', bundle)),
+        optionalFile(withBundle('regional_default_allele_frequencies', bundle)),
     )
 }

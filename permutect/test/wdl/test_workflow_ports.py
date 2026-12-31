@@ -64,6 +64,7 @@ BUNDLED = (
     "dragstr_model",
     "slippage_model",
     "replication_timing",
+    "regional_default_allele_frequencies",
     "is_exome",
 )
 
@@ -90,6 +91,7 @@ def port_inputs(directory, options: str) -> dict:
             ("dragstr_model", "dragstr.txt"),
             ("slippage_model", "slippage.pt"),
             ("replication_timing", "replication_timing.bedgraph.gz"),
+            ("regional_default_allele_frequencies", "regional.bed.gz"),
         ):
             inputs[name] = make_files(directory, file_name)[0]
         inputs["run_orientation_bias_mixture_model_filter"] = True
@@ -126,6 +128,7 @@ def bundle_inputs(directory, options: str) -> tuple[dict, dict]:
         "dragstr_model": wdl_inputs["dragstr_model"],
         "slippage_model": os.path.basename(wdl_inputs["slippage_model"]),
         "replication_timing": os.path.basename(wdl_inputs["replication_timing"]),
+        "regional_default_allele_frequencies": os.path.basename(wdl_inputs["regional_default_allele_frequencies"]),
         "is_exome": True,
     }
     inputs = {key: value for key, value in wdl_inputs.items() if key not in BUNDLED}
@@ -261,6 +264,7 @@ def run_permutect_wdl_tasks(directory, inputs: dict) -> dict:
             "read_orientation_model": read_orientation_model,
             "slippage_model": inputs["slippage_model"],
             "replication_timing": inputs["replication_timing"],
+            "regional_default_allele_frequencies": inputs["regional_default_allele_frequencies"],
             "proposal_stats": merged + "/merged.stats",
             "num_spectrum_iterations": inputs["num_spectrum_iterations"],
             "spectrum_learning_rate": inputs["spectrum_learning_rate"],

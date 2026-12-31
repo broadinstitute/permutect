@@ -108,19 +108,19 @@ and each VCF with its .tbi index.  Each release's notes list the files that its 
 - permutect-models: each release's artifact model
 - slippage-models: slippage models of the sequencing technologies of our evaluations, for each release
 - dragstr-models: DRAGstr models of sequencing technologies, propose_variants' --dragstr-params-path (the dragstr_model input)
-- germline-resources: germline resources with population allele frequencies, including gnomAD's multi-nucleotide variants, and common SNPs for segment_pileups, for hg38 and hg19, with a README
+- germline-resources: germline resources with population allele frequencies, including gnomAD's multi-nucleotide variants, and common SNPs for segment_pileups, for hg38 and hg19, with a README; and the regional default allele frequencies of hg38 for filter_variants --regional_default_allele_frequencies, which scripts/build_regional_default_allele_frequencies.py builds
 - replication-timing: replication timing tracks for hg38 and b37
 - resources: the easy STR regions of hg38 and b37, for learn-slippage-model
 - mitochondria: PhyloTree 17 (Forensic Update 1), the phylogeny of human mtDNA haplogroups, as distributed with [haplogrep](https://github.com/genepi/haplogrep-cmd) (phylotree17_FU1a.xml and weights17_FU1a.txt), for the contamination filter of pre_permutect_filtering --mitochondria-mode.  Please cite van Oven and Kayser, "Updated comprehensive phylogenetic tree of global human mitochondrial DNA variation", Hum Mutat 30:E386–E394 (2009), and Dür, Huber and Parson, "Fine-Tuning Phylogenetic Alignment and Haplogrouping of mtDNA Sequences", Int J Mol Sci 22:5747 (2021).
 
 ### Resource bundles (scripts/resource-bundles)
-Instead of each resource, scripts/permutect.wdl and its Snakemake and Nextflow ports can take one input, resource_bundle: a JSON file of the resources for one reference, sequencing platform and assay.  It gives the inputs germline_resource, common_variants_vcf, dragstr_model, slippage_model, replication_timing and is_exome.  The artifact model, which doesn't depend on the platform, stays a separate input.  Each of those inputs overrides the bundle if given, while one left unset, "" or [] takes the bundle's, so to go without one of a bundle's resources, give the inputs instead of the bundle.
+Instead of each resource, scripts/permutect.wdl and its Snakemake and Nextflow ports can take one input, resource_bundle: a JSON file of the resources for one reference, sequencing platform and assay.  It gives the inputs germline_resource, common_variants_vcf, dragstr_model, slippage_model, replication_timing, regional_default_allele_frequencies and is_exome.  The artifact model, which doesn't depend on the platform, stays a separate input.  Each of those inputs overrides the bundle if given, while one left unset, "" or [] takes the bundle's, so to go without one of a bundle's resources, give the inputs instead of the bundle.
 
 The bundles for each release are in gs://permutect/bundles/<release>/, eg gs://permutect/bundles/v1.0.0/hg38-novaseq6000-pcrfree-wgs.json, and in scripts/resource-bundles.  Their resources are files of gs://permutect, which runs on Terra read from the bucket.  For runs on local files, scripts/download_resource_bundle.py, which needs only Python, downloads a bundle's files, about 6 GB, most of it the germline resource, checks their MD5s and writes a copy of the bundle with the downloaded files' paths:
 ```bash
 python3 scripts/download_resource_bundle.py gs://permutect/bundles/v1.0.0/hg38-novaseq6000-twist-wes.json /refs/hg38-novaseq6000-twist-wes
 ```
-for a run's resource_bundle /refs/hg38-novaseq6000-twist-wes/hg38-novaseq6000-twist-wes.json.  The bundles are for GRCh38 with chr contig names, such as Homo_sapiens_assembly38, the no-alt analysis set or GIAB's GRCh38, and share its germline resource, common SNPs and replication timing track.  Their models of the sequencing technology each come from one sample:
+for a run's resource_bundle /refs/hg38-novaseq6000-twist-wes/hg38-novaseq6000-twist-wes.json.  The bundles are for GRCh38 with chr contig names, such as Homo_sapiens_assembly38, the no-alt analysis set or GIAB's GRCh38, and share its germline resource, common SNPs, replication timing track and regional default allele frequencies.  Their models of the sequencing technology each come from one sample:
 
 | Bundle | Platform and assay | Models from |
 |---|---|---|

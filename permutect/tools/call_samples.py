@@ -230,6 +230,7 @@ PATH_ARGUMENTS = (
     "artifact_model",
     "slippage_model",
     "replication_timing",
+    "regional_default_allele_frequencies",
     "checkpoint_dir",
     "output_dir",
     "work_dir",
@@ -544,6 +545,8 @@ class Caller:
         command += ["--proposal_stats", PROPOSAL_STATS]
         if args.replication_timing:
             command += ["--replication_timing", args.replication_timing]
+        if args.regional_default_allele_frequencies:
+            command += ["--regional_default_allele_frequencies", args.regional_default_allele_frequencies]
         return command + shlex.split(args.filter_variants_extra_args or "")
 
     def concordance_command(self, truth: str, eval_vcf: str) -> list[str]:
@@ -940,6 +943,7 @@ def parse_arguments(argv=None):
     inputs.add_argument("--artifact_model", required=True)
     inputs.add_argument("--slippage_model")
     inputs.add_argument("--replication_timing")
+    inputs.add_argument("--regional_default_allele_frequencies")
     inputs.add_argument(
         "--run_orientation_filter",
         action="store_true",

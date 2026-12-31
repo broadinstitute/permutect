@@ -311,6 +311,7 @@ def run_permutect_wdl_tasks(directory, inputs: dict, cpus: int) -> dict:
             "read_orientation_model": orientation_model,
             "slippage_model": inputs["slippage_model"],
             "replication_timing": inputs["replication_timing"],
+            "regional_default_allele_frequencies": inputs["regional_default_allele_frequencies"],
             "proposal_stats": merged + "/merged.stats",
             "num_spectrum_iterations": inputs["num_spectrum_iterations"],
             "spectrum_learning_rate": inputs["spectrum_learning_rate"],
@@ -359,6 +360,7 @@ def equivalence_inputs(directory, options: str) -> dict:
         for name, extension in (("masks", ".bed"), ("dragstr_model", ".txt"), ("slippage_model", ".pt")):
             inputs[name] = make_files(directory, name + extension)[0]
         inputs["replication_timing"] = make_files(directory, "replication_timing.bedgraph.gz")[0]
+        inputs["regional_default_allele_frequencies"] = make_files(directory, "regional.bed.gz")[0]
         # words that the shell splits, and quotes that keep words together
         inputs["propose_variants_extra_args"] = "--max-reads-per-alignment-start 50 --tag 'two words'"
         inputs["segment_pileups_extra_args"] = "--num_iterations 3"
@@ -385,6 +387,7 @@ def call_samples_arguments(inputs: dict, sample_list: str, cpus: int) -> list[st
         "dragstr_model",
         "slippage_model",
         "replication_timing",
+        "regional_default_allele_frequencies",
         "num_spectrum_iterations",
         "spectrum_learning_rate",
         "spectrum_batch_size",

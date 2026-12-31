@@ -62,6 +62,7 @@ workflow PermutectCohort {
         Boolean run_orientation_bias_mixture_model_filter = false
         File? slippage_model
         File? replication_timing
+        File? regional_default_allele_frequencies
         Boolean filter_pcr_errors = false
         String? propose_variants_extra_args
         String? segment_pileups_extra_args
@@ -111,6 +112,7 @@ workflow PermutectCohort {
     File? dragstr_model_hack = if select_first([dragstr_model, ""]) == "" then NONE else dragstr_model
     File? slippage_model_hack = if select_first([slippage_model, ""]) == "" then NONE else slippage_model
     File? replication_timing_hack = if select_first([replication_timing, ""]) == "" then NONE else replication_timing
+    File? regional_default_allele_frequencies_hack = if select_first([regional_default_allele_frequencies, ""]) == "" then NONE else regional_default_allele_frequencies
     String? checkpoint_dir_hack = if select_first([checkpoint_dir, ""]) == "" then NONE else checkpoint_dir
     Int vm_samples = select_first([samples_per_vm, if defined(checkpoint_dir_hack) then 24 else 8])
     String? gcs_project_for_requester_pays_hack = if select_first([gcs_project_for_requester_pays, ""]) == "" then NONE else gcs_project_for_requester_pays
@@ -175,6 +177,7 @@ workflow PermutectCohort {
                 run_orientation_filter = run_orientation_bias_mixture_model_filter,
                 slippage_model = slippage_model_hack,
                 replication_timing = replication_timing_hack,
+                regional_default_allele_frequencies = regional_default_allele_frequencies_hack,
                 hairpin_filter = filter_pcr_errors,
                 propose_variants_extra_args = propose_variants_extra_args,
                 segment_pileups_extra_args = segment_pileups_extra_args,
@@ -308,6 +311,7 @@ task CallSamples {
         Boolean run_orientation_filter
         File? slippage_model
         File? replication_timing
+        File? regional_default_allele_frequencies
         Boolean hairpin_filter
         String? propose_variants_extra_args
         String? segment_pileups_extra_args
@@ -342,7 +346,7 @@ task CallSamples {
     Float inputs_gb = size(reference, "GB") + size(intervals, "GB") + size(masks, "GB") + size(germline_resource, "GB")
         + size(common_variants_vcf, "GB") + size(blacklist_vcf, "GB") + size(force_call_vcf, "GB")
         + size(dragstr_model, "GB") + size(artifact_model, "GB") + size(slippage_model, "GB")
-        + size(replication_timing, "GB")
+        + size(replication_timing, "GB") + size(regional_default_allele_frequencies, "GB")
     Int reads_disk = if reads_mode == "download" then (samples_at_once + 1) * reads_gb
         else if reads_mode == "slices" then (samples_at_once + 1) * ceil(reads_gb * slice_fraction) else 0
     Int default_disk_space = ceil(inputs_gb) + reads_disk + 5 * samples_at_once + 10
@@ -400,6 +404,7 @@ task CallSamples {
             --artifact_model ~{artifact_model} \
             ~{"--slippage_model " + slippage_model} \
             ~{"--replication_timing " + replication_timing} \
+            ~{"--regional_default_allele_frequencies " + regional_default_allele_frequencies} \
             ~{if run_orientation_filter then "--run_orientation_filter" else ""} \
             ~{if hairpin_filter then "--hairpin_filter" else ""} \
             --batch_size ~{batch_size} \
