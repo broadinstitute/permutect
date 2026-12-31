@@ -89,6 +89,7 @@ BUNDLED = (
     "dragstr_model",
     "slippage_model",
     "replication_timing",
+    "regional_default_allele_frequencies",
     "is_exome",
 )
 

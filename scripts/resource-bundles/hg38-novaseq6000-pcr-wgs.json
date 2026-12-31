@@ -5,6 +5,7 @@
     "dragstr_model": "gs://permutect/dragstr-models/castle-hcc1954bl-illumina.dragstr",
     "slippage_model": "gs://permutect/slippage-models/v1.0.0/castle-novaseq6000-wgs.HCC1954BL_CASTLE_N50x.hg38.slippage-model.pt",
     "replication_timing": "gs://permutect/replication-timing/replication_timing_hg38_10kb.bedgraph.gz",
+    "regional_default_allele_frequencies": "gs://permutect/germline-resources/regional-default-allele-frequencies-hg38.bed.gz",
     "is_exome": false,
     "md5": {
         "dbsnp_plus_aou_common-hg38-with-gnomad-mnvs-AF-only.vcf.gz": "920d03f423a0ffd42c836bb02dea12e4",
@@ -13,6 +14,7 @@
         "af-only-gnomad-4.1.0-hg38-biallelic-snps-gt-0_02.vcf.gz.tbi": "5058ea3720067f8ce0ca257befd921fd",
         "castle-hcc1954bl-illumina.dragstr": "b25da648a0c05b14f9c5c270f76d0db4",
         "castle-novaseq6000-wgs.HCC1954BL_CASTLE_N50x.hg38.slippage-model.pt": "81250df032fcdd4952993a6d8e8a892f",
-        "replication_timing_hg38_10kb.bedgraph.gz": "aaef339146183bad099364c59b5c5ff2"
+        "replication_timing_hg38_10kb.bedgraph.gz": "aaef339146183bad099364c59b5c5ff2",
+        "regional-default-allele-frequencies-hg38.bed.gz": "3251220a78984b65c517b1d247d634b0"
     }
 }

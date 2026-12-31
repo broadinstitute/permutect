@@ -39,6 +39,7 @@ INPUTS = {
     "run_orientation_bias_mixture_model_filter": False,
     "slippage_model": None,
     "replication_timing": None,
+    "regional_default_allele_frequencies": None,
     "filter_pcr_errors": False,
     "propose_variants_extra_args": None,
     "segment_pileups_extra_args": None,
@@ -67,6 +68,7 @@ BUNDLED = (
     "dragstr_model",
     "slippage_model",
     "replication_timing",
+    "regional_default_allele_frequencies",
     "is_exome",
 )
 missing = [
@@ -131,9 +133,16 @@ INTERVALS = absolute(IN["intervals"])
 GERMLINE_RESOURCE = with_index(IN["germline_resource"]) if IN["germline_resource"] else []
 COMMON_VARIANTS = with_index(IN["common_variants_vcf"]) if IN["common_variants_vcf"] else []
 FORCE_CALL = with_index(IN["force_call_vcf"]) if IN["force_call_vcf"] else []
-MASKS, DRAGSTR_MODEL, ARTIFACT_MODEL, SLIPPAGE_MODEL, REPLICATION_TIMING = map(
+MASKS, DRAGSTR_MODEL, ARTIFACT_MODEL, SLIPPAGE_MODEL, REPLICATION_TIMING, REGIONAL_DEFAULT_AFS = map(
     optional_file,
-    (IN["masks"], IN["dragstr_model"], IN["artifact_model"], IN["slippage_model"], IN["replication_timing"]),
+    (
+        IN["masks"],
+        IN["dragstr_model"],
+        IN["artifact_model"],
+        IN["slippage_model"],
+        IN["replication_timing"],
+        IN["regional_default_allele_frequencies"],
+    ),
 )
 SCATTERS = range(IN["scatter_count"] or (4 if IN["is_exome"] else 20))
 ORIENTATION = IN["run_orientation_bias_mixture_model_filter"]
@@ -428,7 +437,17 @@ rule PermutectFiltering:
         test_dataset=rules.ConcatenateDatasets.output[0],
         contigs_table=scatter_file(PROPOSALS["contigs_table"], 0),
         proposal_stats=MERGED["stats"],
-        models=[path for path in (GERMLINE_MODEL, READ_ORIENTATION_MODEL, SLIPPAGE_MODEL, REPLICATION_TIMING) if path],
+        models=[
+            path
+            for path in (
+                GERMLINE_MODEL,
+                READ_ORIENTATION_MODEL,
+                SLIPPAGE_MODEL,
+                REPLICATION_TIMING,
+                REGIONAL_DEFAULT_AFS,
+            )
+            if path
+        ],
     output:
         **FILTERED,
     container: IMAGE
@@ -459,6 +478,7 @@ rule PermutectFiltering:
             )
         ),
         replication_timing=option("--replication_timing", REPLICATION_TIMING),
+        regional_default_afs=option("--regional_default_allele_frequencies", REGIONAL_DEFAULT_AFS),
         extra=IN["permutect_filtering_extra_args"] or "",
     shell:
         """
@@ -480,6 +500,7 @@ rule PermutectFiltering:
             {params.models} \
             --proposal_stats {input.proposal_stats:q} \
             {params.replication_timing} \
+            {params.regional_default_afs} \
             {params.extra}
 
         tar cvf tensorboard.tar tensorboard/

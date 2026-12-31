@@ -32,7 +32,12 @@ import urllib.request
 
 # a bundle's resources: the workflows' inputs that it gives
 VCF_RESOURCES = ("germline_resource", "common_variants_vcf")
-RESOURCES = VCF_RESOURCES + ("dragstr_model", "slippage_model", "replication_timing")
+RESOURCES = VCF_RESOURCES + (
+    "dragstr_model",
+    "slippage_model",
+    "replication_timing",
+    "regional_default_allele_frequencies",
+)
 OTHER_KEYS = ("description", "is_exome", "md5")
 CHUNK = 8 * 1024 * 1024
 

@@ -5,6 +5,7 @@
     "dragstr_model": "gs://permutect/dragstr-models/giab-hg008-ultima.dragstr",
     "slippage_model": "gs://permutect/slippage-models/v1.0.0/giab-hg008-ultima-ug100-wgs.HG008_ULTIMA_N.GRCh38_GIABv3.slippage-model.pt",
     "replication_timing": "gs://permutect/replication-timing/replication_timing_hg38_10kb.bedgraph.gz",
+    "regional_default_allele_frequencies": "gs://permutect/germline-resources/regional-default-allele-frequencies-hg38.bed.gz",
     "is_exome": false,
     "md5": {
         "dbsnp_plus_aou_common-hg38-with-gnomad-mnvs-AF-only.vcf.gz": "920d03f423a0ffd42c836bb02dea12e4",
@@ -13,6 +14,7 @@
         "af-only-gnomad-4.1.0-hg38-biallelic-snps-gt-0_02.vcf.gz.tbi": "5058ea3720067f8ce0ca257befd921fd",
         "giab-hg008-ultima.dragstr": "18502b020c24d99935506c2006daaa5a",
         "giab-hg008-ultima-ug100-wgs.HG008_ULTIMA_N.GRCh38_GIABv3.slippage-model.pt": "d074ffbc1995e46b860d10a97a337150",
-        "replication_timing_hg38_10kb.bedgraph.gz": "aaef339146183bad099364c59b5c5ff2"
+        "replication_timing_hg38_10kb.bedgraph.gz": "aaef339146183bad099364c59b5c5ff2",
+        "regional-default-allele-frequencies-hg38.bed.gz": "3251220a78984b65c517b1d247d634b0"
     }
 }

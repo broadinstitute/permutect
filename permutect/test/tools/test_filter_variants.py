@@ -640,6 +640,88 @@ def test_filtering_with_a_replication_timing_track(tmp_path, capsys):
     )
 
 
+def write_chr20_regional_default_allele_frequencies(path, chr20_length: int = 64444167, frequency: float = 1e-4):
+    """regional default allele frequencies with one interval, chr20 of the given length, hg38's by default"""
+    path.write_text(f"#contig\tchr20\t{chr20_length}\nchr20\t0\t{chr20_length}\t{frequency}\n")
+    return path
+
+
+def test_a_vcf_with_one_sample_is_of_tumor_only_calls(tmp_path):
+    assert not filter_variants.is_tumor_only(MUTECT2_SEQC2_WES_VCF)
+    tumor_only_vcf = tmp_path / "tumor-only.vcf"
+    tumor_only_vcf.write_text(TUMOR_NORMAL_VCF_HEADER.replace("\tnormal\ttumor\n", "\ttumor\n"))
+    assert filter_variants.is_tumor_only(str(tumor_only_vcf))
+
+
+def test_regional_default_allele_frequencies_come_from_their_argument(tmp_path):
+    # none by default
+    parsed = parse_filtering_arguments(REQUIRED_FILTERING_ARGS)
+    path = getattr(parsed, constants.REGIONAL_DEFAULT_ALLELE_FREQUENCIES_NAME)
+    assert path is None and getattr(parsed, constants.AF_OF_ALLELES_NOT_IN_RESOURCE_NAME) is None
+    assert filter_variants.load_regional_default_allele_frequencies(path, MUTECT2_SEQC2_WES_VCF) is None
+
+    # for the SNVs with propose_variants' default of the VCF, here of tumor-normal calls, or with the one it was given
+    regional_args = {
+        constants.REGIONAL_DEFAULT_ALLELE_FREQUENCIES_NAME: str(
+            write_chr20_regional_default_allele_frequencies(tmp_path / "regional.bed")
+        )
+    }
+    for given, default in (({}, 1e-6), ({constants.AF_OF_ALLELES_NOT_IN_RESOURCE_NAME: "1e-7"}, 1e-7)):
+        parsed = parse_filtering_arguments(REQUIRED_FILTERING_ARGS | regional_args | given)
+        regional = filter_variants.load_regional_default_allele_frequencies(
+            getattr(parsed, constants.REGIONAL_DEFAULT_ALLELE_FREQUENCIES_NAME),
+            MUTECT2_SEQC2_WES_VCF,
+            getattr(parsed, constants.AF_OF_ALLELES_NOT_IN_RESOURCE_NAME),
+        )
+        assert regional.contig_names == ["chr20"]
+        assert regional.default_log_allele_frequency == pytest.approx(math.log(default))
+
+
+def test_regional_default_allele_frequencies_of_another_reference_are_an_error(tmp_path):
+    # chr20 has 63025520 bases in hg19, but 64444167 in the VCF's hg38.  filter_variants stops before it loads anything.
+    bed = write_chr20_regional_default_allele_frequencies(tmp_path / "regional.bed", chr20_length=63025520)
+    args = replication_timing_filtering_args(tmp_path, tmp_path / "unused.bedgraph")
+    del args[constants.REPLICATION_TIMING_NAME]
+    args[constants.REGIONAL_DEFAULT_ALLELE_FREQUENCIES_NAME] = str(bed)
+    message = "Contig chr20 has length 64444167 in the input VCF .* but 63025520 in the reference of the regional"
+    with pytest.raises(ValueError, match=message):
+        filter_variants.main_without_parsing(parse_filtering_arguments(args))
+
+
+def test_annotated_allele_frequencies_with_regional_defaults(tmp_path):
+    # The tumor-normal VCF's SNVs with the default POPAF 6 get chr20's regional 1e-4, and its other variants keep
+    # theirs.
+    contig_names = contig_index_to_name_map(HG38_CONTIGS_TABLE)
+    bed = write_chr20_regional_default_allele_frequencies(tmp_path / "regional.bed")
+    regional = filter_variants.load_regional_default_allele_frequencies(str(bed), MUTECT2_SEQC2_WES_VCF)
+    vcf_popafs = {
+        (v.CHROM, v.POS, allele_key(v.REF, v.ALT[0])): (v.INFO["POPAF"], len(v.REF) == len(v.ALT[0]) == 1)
+        for v in cyvcf2.VCF(MUTECT2_SEQC2_WES_VCF)
+    }
+
+    def annotated_log_allele_frequencies(**regional_defaults) -> dict:
+        dataset = filter_variants.make_annotated_dataset(
+            SEQC2_WES_PLAIN_TEXT_DATA, MUTECT2_SEQC2_WES_VCF, contig_names, **regional_defaults
+        )
+        return {
+            (contig_names[datum.get(Data.CONTIG)], datum.get(Data.POSITION), datum.get_allele_key()): float(
+                datum.get(Data.LOG_ALLELE_FREQUENCY)
+            )
+            for datum in dataset.memory_mapped_data.generate()
+        }
+
+    without, with_regional = (
+        annotated_log_allele_frequencies(),
+        annotated_log_allele_frequencies(regional_default_allele_frequencies=regional),
+    )
+    assert without.keys() == with_regional.keys()
+    raised = {key for key, (popaf, is_snv) in vcf_popafs.items() if is_snv and popaf == pytest.approx(6.0)}
+    assert raised & without.keys(), "the test data have SNVs with the default"
+    for key, log_allele_frequency in with_regional.items():
+        expected = math.log(1e-4) if key in raised else without[key]
+        assert log_allele_frequency == pytest.approx(expected, rel=1e-2)
+
+
 def contig_index_to_name_map(contigs_table) -> dict[int, str]:
     result = {}
     with open(contigs_table) as file:

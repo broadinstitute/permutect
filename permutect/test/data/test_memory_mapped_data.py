@@ -38,6 +38,8 @@ from permutect.data.reads_dataset import ReadsDataset
 from permutect.data.reads_dataset import bin_count_totals
 from permutect.data.reads_dataset import count_totals_shape
 from permutect.data.reads_dataset import record_count_totals
+from permutect.data.regional_default_allele_frequencies import DEFAULT_AF_FOR_TUMOR_ONLY_CALLING
+from permutect.data.regional_default_allele_frequencies import RegionalDefaultAlleleFrequencies
 from permutect.test.test_file_names import PREPROCESSED_DATA
 from permutect.test.test_misc_utils import VCF_HEADER
 from permutect.test.test_misc_utils import make_datum as make_datum_with_alleles
@@ -434,6 +436,31 @@ def test_vcf_annotation_of_other_allele_frequencies(tmp_path):
     annotated = memory_mapped_data.make_vcf_annotate_memory_mapped_data(str(vcf), {0: "chr1"}, artifact_filters=set())
     other_allele_frequencies = [float(datum.get(Data.OTHER_ALLELE_FREQUENCY)) for datum in annotated.generate()]
     assert other_allele_frequencies == [0.25, 0.0]
+
+
+def test_vcf_annotation_with_regional_default_allele_frequencies(tmp_path):
+    # Tumor-only's default allele frequency 5e-8 is POPAF 7.30103.  Within the interval chr1:91-150, the SNV with the
+    # default gets the interval's 1e-5, while the SNV of the germline resource and the deletion keep theirs, as does the
+    # SNV with the default outside the interval.
+    regional_path = tmp_path / "regional.bed"
+    regional_path.write_text("#contig\tchr1\t248956422\nchr1\t90\t150\t1e-05\n")
+    regional = RegionalDefaultAlleleFrequencies.read(regional_path, DEFAULT_AF_FOR_TUMOR_ONLY_CALLING)
+    variants = [(100, "C", "T", 7.30103), (110, "C", "T", 3), (120, "CAG", "C", 7.30103), (200, "C", "T", 7.30103)]
+    vcf = tmp_path / "variants.vcf"
+    vcf.write_text(VCF_HEADER + "".join(vcf_line(r, a, pos=p, info=f"POPAF={f}") + "\n" for p, r, a, f in variants))
+    data = [make_datum_with_alleles(0, position, ref, alt) for position, ref, alt, _ in variants]
+    memory_mapped_data = MemoryMappedData.from_generator(data, estimated_num_data=4, estimated_num_reads=12)
+
+    def log_allele_frequencies(**regional_defaults) -> list:
+        annotated = memory_mapped_data.make_vcf_annotate_memory_mapped_data(
+            str(vcf), {0: "chr1"}, artifact_filters=set(), **regional_defaults
+        )
+        return [float(datum.get(Data.LOG_ALLELE_FREQUENCY)) for datum in annotated.generate()]
+
+    own = [-math.log(10) * popaf for _, _, _, popaf in variants]
+    assert log_allele_frequencies() == pytest.approx(own, rel=1e-2)
+    with_regional = log_allele_frequencies(regional_default_allele_frequencies=regional)
+    assert with_regional == pytest.approx([math.log(1e-5)] + own[1:], rel=1e-2)
 
 
 @pytest.mark.parametrize("num_folds, folds_to_use", [(3, [0, 2]), (3, [1]), (1000, [7]), (3, None)])
