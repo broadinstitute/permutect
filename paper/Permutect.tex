@@ -156,7 +156,7 @@ We found, however, that V0.4 includes germline indels, mostly in repeats where t
 \begin{figure*}[tbp]
   \centering
   \includegraphics[scale=0.98]{Figures/report/giab-hg008.pdf}
-  \caption{\textbf{\reporttitle{giab-hg008}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on GIAB's HG008 pair: the pancreatic ductal adenocarcinoma cell line HG008-T with normal duodenal tissue of the same individual, sequenced by two centers (BCM and NYGC; PCR-free whole genomes on NovaSeq 6000).  The truth set is NIST's draft somatic benchmark V0.4, which covers clonal variants only, so real subclonal calls count as false positives.  43\% of its evaluated indels add to or remove from a germline indel in a poly-A/T run.  \reportmissing{giab-hg008}}
+  \caption{\textbf{\reporttitle{giab-hg008}.} Recall, precision, and $F_1$ score of SNV and indel calls, tumor-normal and tumor-only, on GIAB's HG008 pair: the pancreatic ductal adenocarcinoma cell line HG008-T with normal duodenal tissue of the same individual, sequenced by two centers (BCM and NYGC; PCR-free whole genomes on NovaSeq 6000).  The truth set is NIST's draft somatic benchmark V0.4, with its indels of at least 2 bases corrected by our audit (Supplementary Note~\ref{note:hg008-audit}; Figure~\ref{fig:hg008-truth} compares the two truths).  V0.4 covers clonal variants only, so real subclonal calls count as false positives, except the subclonal indels that the audit masked.  43\% of V0.4's evaluated indels add to or remove from a germline indel in a poly-A/T run.  \reportmissing{giab-hg008}}
   \label{fig:giab-hg008}
 \end{figure*}
 
