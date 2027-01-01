@@ -373,7 +373,6 @@ def test_propose_variants_calls_a_matched_normal_pair(tmp_path):
         truth_vcf=["truth.vcf", "truth.vcf.idx"],
         run_ob_filter=True,
         intervals=["targets.interval_list", "extra.bed"],
-        masks="masks.bed",
         scatter_count=20,
         scatter_index=3,
         propose_variants_extra_args="--initial-tumor-lod 4.0",
@@ -393,7 +392,8 @@ def test_propose_variants_calls_a_matched_normal_pair(tmp_path):
         "--permutect-test-dataset": [outputs["dataset"]],
         "--permutect-test-truth": ["truth.vcf"],
         "-L": ["targets.interval_list", "extra.bed"],
-        "-XL": ["masks.bed"],
+        # evaluation masks are left out of the evaluation only, not out of calling
+        "-XL": [],
         "--scatter-count": ["20"],
         "--scatter-index": ["3"],
         "-O": [outputs["unfiltered_vcf"]],
@@ -717,8 +717,8 @@ def test_permutect_filtering_stops_when_a_tool_fails(tmp_path, failing_tool, exp
         "regional_default_allele_frequencies": None,
         "permutect_filtering_extra_args": None,
         "truth_vcf": [],
-        "intervals": [],
-        "masks": None,
+        "evaluation_intervals": [],
+        "evaluation_masks": None,
         "split_mnvs": False,
         "concordance_header": None,
     }
@@ -734,7 +734,8 @@ def test_permutect_filtering_stops_when_a_tool_fails(tmp_path, failing_tool, exp
 @pytest.mark.parametrize("intervals", [[], ["targets.interval_list", "extra.bed"]])
 def test_permutect_filtering_evaluates_the_calls_with_a_truth_vcf(tmp_path, split_mnvs, intervals):
     # With a truth VCF, concordance evaluates the filtered VCF, with each MNV split into SNVs if split_mnvs, on the union
-    # of the intervals less the masks, and the summary gets the header line
+    # of the evaluation intervals less the evaluation masks, counting only the records within them, and the summary gets
+    # the header line
     inputs = defaultdict(
         lambda: None,
         {
@@ -746,8 +747,8 @@ def test_permutect_filtering_evaluates_the_calls_with_a_truth_vcf(tmp_path, spli
             "num_dataloader_workers": 0,
             "num_cpus": 2,
             "truth_vcf": ["truth.vcf.gz", "truth.vcf.gz.tbi"],
-            "intervals": intervals,
-            "masks": "masks.bed",
+            "evaluation_intervals": intervals,
+            "evaluation_masks": "masks.bed",
             "split_mnvs": str(split_mnvs).lower(),
             "concordance_header": "WES_IL_TN_1",
         },
@@ -776,6 +777,7 @@ def test_permutect_filtering_evaluates_the_calls_with_a_truth_vcf(tmp_path, spli
     assert words[words.index("-eval") + 1] == evaluated
     assert [words[n + 1] for n, word in enumerate(words) if word == "-L"] == intervals
     assert words[words.index("-XL") + 1] == "masks.bed"
+    assert "--contained-only" in words
     output_files = task_output_files(PERMUTECT_WDL, "PermutectFiltering")
     assert words[words.index("--status-vcfs") + 1] == os.path.dirname(output_files["tp"])
     assert (tmp_path / output_files["concordance_summary"]).read_text() == "WES_IL_TN_1\ntype TP\n"

@@ -139,7 +139,7 @@ task Concordance {
         mkdir concordance
         concordance \
             ~{if length(intervals) > 0 then "-L " else ""}~{sep=" -L " intervals} \
-            ~{"-XL " + masks} \
+            ~{"-XL " + masks} --contained-only \
             -truth ~{truth_vcf} -eval ~{eval_vcf} \
             -filter-analysis filter-analysis.txt -summary summary.txt --status-vcfs concordance
     >>>

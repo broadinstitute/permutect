@@ -44,7 +44,6 @@ SEQC2_WES_SLICE_DIR = os.path.join(integration_test_dir, "seqc2-wes-chr20-slice"
 SEQC2_WES_SLICE_TUMOR_BAM = os.path.join(SEQC2_WES_SLICE_DIR, "WES_IL_T_1.bam")
 SEQC2_WES_SLICE_NORMAL_BAM = os.path.join(SEQC2_WES_SLICE_DIR, "WES_IL_N_1.bam")
 SEQC2_WES_SLICE_INTERVALS = os.path.join(SEQC2_WES_SLICE_DIR, "intervals.bed")
-SEQC2_WES_SLICE_MASKS = os.path.join(SEQC2_WES_SLICE_DIR, "masks.bed")
 SEQC2_WES_SLICE_GERMLINE_RESOURCE = os.path.join(
     SEQC2_WES_SLICE_DIR, "dbsnp_plus_aou_common-hg38-with-gnomad-mnvs-AF-only.vcf.gz"
 )

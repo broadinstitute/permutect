@@ -264,7 +264,6 @@ def run_permutect_wdl_tasks(directory, inputs: dict, cpus: int) -> dict:
             "pileups_min_population_af": 0.01,
             "pileups_max_population_af": 0.99,
             "intervals": inputs["intervals"],
-            "masks": inputs["masks"],
             "scatter_count": 1,
             "scatter_index": 0,
         },
@@ -322,8 +321,8 @@ def run_permutect_wdl_tasks(directory, inputs: dict, cpus: int) -> dict:
             "num_dataloader_workers": 2 if cpus >= 4 else 0,
             "permutect_filtering_extra_args": inputs["filter_variants_extra_args"],
             "truth_vcf": with_index(inputs["truth_vcf"]),
-            "intervals": inputs["intervals"],
-            "masks": inputs["masks"],
+            "evaluation_intervals": inputs["evaluation_intervals"] or inputs["intervals"],
+            "evaluation_masks": inputs["evaluation_masks"],
             # as Cromwell writes a Boolean in a command
             "split_mnvs": str(inputs["split_mnvs"]).lower(),
             "concordance_header": inputs["concordance_header"],
@@ -357,8 +356,9 @@ def equivalence_inputs(directory, options: str) -> dict:
         for name in vcfs:
             inputs[name] = make_files(directory, name + ".vcf.gz", name + ".vcf.gz.tbi")[0]
         inputs["intervals"] += make_files(directory, "drivers.bed")
-        for name, extension in (("masks", ".bed"), ("dragstr_model", ".txt"), ("slippage_model", ".pt")):
+        for name, extension in (("evaluation_masks", ".bed"), ("dragstr_model", ".txt"), ("slippage_model", ".pt")):
             inputs[name] = make_files(directory, name + extension)[0]
+        inputs["evaluation_intervals"] = make_files(directory, "confident.bed", "confident_drivers.bed")
         inputs["replication_timing"] = make_files(directory, "replication_timing.bedgraph.gz")[0]
         inputs["regional_default_allele_frequencies"] = make_files(directory, "regional.bed.gz")[0]
         # words that the shell splits, and quotes that keep words together
@@ -376,6 +376,8 @@ def call_samples_arguments(inputs: dict, sample_list: str, cpus: int) -> list[st
     arguments += ["--artifact_model", inputs["artifact_model"], "--cpus", str(cpus)]
     for interval_file in inputs["intervals"]:
         arguments += ["--intervals", interval_file]
+    for interval_file in inputs["evaluation_intervals"] or []:
+        arguments += ["--evaluation_intervals", interval_file]
     for name in ("force_call_filtered_alleles", "run_orientation_filter", "hairpin_filter", "split_mnvs"):
         arguments += ["--" + name] if inputs[name] else []
     for name in (
@@ -383,7 +385,7 @@ def call_samples_arguments(inputs: dict, sample_list: str, cpus: int) -> list[st
         "common_variants",
         "panel_of_normals",
         "force_call_vcf",
-        "masks",
+        "evaluation_masks",
         "dragstr_model",
         "slippage_model",
         "replication_timing",

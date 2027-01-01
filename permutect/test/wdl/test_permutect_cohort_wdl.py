@@ -63,9 +63,9 @@ def test_call_samples_task_without_optional_inputs(tmp_path):
     assert (args.reference, args.artifact_model, args.batch_size) == ("ref.fasta", "artifact.pt", 2048)
     assert (args.cpus, args.samples_at_once, args.attempts) == (2, 1, 2)
     assert (args.output_dir, args.work_dir, args.status_table) == ("outputs", "work", "status.tsv")
-    assert args.intervals == []
+    assert args.intervals == args.evaluation_intervals == []
     for name in (
-        "masks",
+        "evaluation_masks",
         "germline_resource",
         "common_variants",
         "panel_of_normals",
@@ -97,7 +97,8 @@ def test_call_samples_task_with_every_input(tmp_path):
         "checkpoint_dir": "gs://bucket/checkpoints",
         "attempts": 3,
         "intervals": ["targets.interval_list", "drivers.bed"],
-        "masks": "masks.bed",
+        "evaluation_intervals": ["confident.bed", "confident_drivers.bed"],
+        "evaluation_masks": "masks.bed",
         "germline_resource": ["gnomad.vcf.gz", "gnomad.vcf.gz.tbi"],
         "common_variants_vcf": ["common.vcf.gz", "common.vcf.gz.tbi"],
         "blacklist_vcf": ["pon.vcf", "pon.vcf.idx"],
@@ -128,10 +129,12 @@ def test_call_samples_task_with_every_input(tmp_path):
     args = call_samples_task_arguments(tmp_path, **inputs)
     assert (args.reads_mode, args.checkpoint_dir, args.attempts) == ("stream", "gs://bucket/checkpoints", 3)
     assert args.intervals == ["targets.interval_list", "drivers.bed"]
+    assert args.evaluation_intervals == ["confident.bed", "confident_drivers.bed"]
     # each VCF without its index, which the tools find beside it
     assert (args.germline_resource, args.common_variants) == ("gnomad.vcf.gz", "common.vcf.gz")
     assert (args.panel_of_normals, args.force_call_vcf) == ("pon.vcf", "force.vcf.gz")
-    assert (args.masks, args.dragstr_model, args.slippage_model) == ("masks.bed", "dragstr.txt", "slippage.pt")
+    assert args.evaluation_masks == "masks.bed"
+    assert (args.dragstr_model, args.slippage_model) == ("dragstr.txt", "slippage.pt")
     assert args.replication_timing == "timing.bedgraph.gz"
     assert args.regional_default_allele_frequencies == "regional.bed.gz"
     for name in ("force_call_filtered_alleles", "run_orientation_filter", "hairpin_filter", "split_mnvs"):

@@ -67,16 +67,18 @@ const EVAL: &[&str] = &[
 
 /// Run on the VCFs, with all the outputs, in a new directory
 fn run_on(truth: &[&str], eval: &[&str], intervals: &[&str], excluded: &[&str]) -> Result<TempDir> {
-    run_with_eval_named("eval.vcf", truth, eval, intervals, excluded)
+    run_with_eval_named("eval.vcf", truth, eval, intervals, excluded, false)
 }
 
-/// Run on the VCFs, writing the eval VCF under the given name, bgzipped and indexed if it ends in .gz
+/// Run on the VCFs, writing the eval VCF under the given name, bgzipped and indexed if it ends in .gz, and with
+/// --contained-only if `contained_only`
 fn run_with_eval_named(
     eval_name: &str,
     truth: &[&str],
     eval: &[&str],
     intervals: &[&str],
     excluded: &[&str],
+    contained_only: bool,
 ) -> Result<TempDir> {
     let dir = tempfile::tempdir().unwrap();
     let path = |name: &str| dir.path().join(name);
@@ -100,6 +102,7 @@ fn run_with_eval_named(
         status_vcfs: Some(path("status")),
         intervals: intervals.iter().map(|spec| spec.to_string()).collect(),
         exclude_intervals: excluded.iter().map(|spec| spec.to_string()).collect(),
+        contained_only,
         threads: 2,
     })?;
     Ok(dir)
@@ -202,6 +205,19 @@ fn records_are_those_gatk_writes() {
 }
 
 #[test]
+fn with_contained_only_records_that_reach_out_of_the_intervals_dont_count() {
+    // The deletion at 1:788 reaches into the excluded 1:790-810, so it's neither the true positive it is without
+    // --contained-only nor anything else; the other records lie within the intervals or outside them.
+    let dir = run_with_eval_named("eval.vcf", TRUTH, EVAL, &["1", "2:1-100"], &["1:790-810"], true).unwrap();
+    assert_eq!(
+        text(&dir.path().join("summary.txt")),
+        "type\tTP\tFP\tFN\tRECALL\tPRECISION\nSNP\t2\t5\t3\t0.4\t0.286\nINDEL\t1\t1\t1\t0.5\t0.5\n"
+    );
+    let at_788 = |path: &Path| sites(path).iter().any(|site| site.starts_with("1 788 "));
+    assert!(!at_788(&dir.path().join("tpfn.vcf")) && !at_788(&dir.path().join("tpfp.vcf")));
+}
+
+#[test]
 fn without_intervals_every_record_counts() {
     let dir = run_on(TRUTH, EVAL, &[], &[]).unwrap();
     assert_eq!(
@@ -275,12 +291,12 @@ fn an_indexed_vcf_is_read_in_the_order_of_the_truth_vcfs_contigs() {
     let reordered: Vec<&str> = header.into_iter().chain(on_contig("2\t")).chain(on_contig("1\t")).collect();
     let intervals = ["1", "2:1-100"];
     let expected = run_on(TRUTH, EVAL, &intervals, &["1:790-810"]).unwrap();
-    let indexed = run_with_eval_named("eval.vcf.gz", TRUTH, &reordered, &intervals, &["1:790-810"]).unwrap();
+    let indexed = run_with_eval_named("eval.vcf.gz", TRUTH, &reordered, &intervals, &["1:790-810"], false).unwrap();
     for name in ["summary.txt", "filter-analysis.txt", "tpfn.vcf", "tpfp.vcf", "ftnfn.vcf.gz"] {
         assert_eq!(text(&indexed.path().join(name)), text(&expected.path().join(name)), "{name}");
     }
     // without the index, those records are out of order
-    assert!(run_with_eval_named("eval.vcf", TRUTH, &reordered, &intervals, &[]).is_err());
+    assert!(run_with_eval_named("eval.vcf", TRUTH, &reordered, &intervals, &[], false).is_err());
 }
 
 #[test]
@@ -308,11 +324,14 @@ fn arguments_have_gatks_names() {
         "summary.txt",
         "--status-vcfs",
         "status",
+        "--contained-only",
     ]);
     assert_eq!(args.eval, PathBuf::from("eval.vcf.gz"));
+    assert!(args.contained_only);
     assert_eq!((args.intervals, args.exclude_intervals), (vec!["intervals.bed".into()], vec!["masks.list".into()]));
     assert_eq!(args.filtered_true_negatives_and_false_negatives, Some(PathBuf::from("ftnfn.vcf")));
     assert_eq!(args.status_vcfs, Some(PathBuf::from("status")));
     let args = parse(&["concordance", "--truth", "t", "--evaluation", "e", "-S", "s"]);
     assert_eq!(args.summary, PathBuf::from("s"));
+    assert!(!args.contained_only);
 }

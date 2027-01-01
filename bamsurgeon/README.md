@@ -134,8 +134,8 @@ Outputs:
 - `site_stats` (spike_in) or `phantom_mask` (bamsurgeon);
 - `sites_used`.
 
-For evaluation, use `truth_vcf` as the truth and add `phantom_mask` to the masks if there is one. The truth's INFO
-gives each site's realized ALT_READS and DP, so recall can be stratified by realized VAF.
+For evaluation, use `truth_vcf` as the truth and add `phantom_mask` to the evaluation masks if there is one. The
+truth's INFO gives each site's realized ALT_READS and DP, so recall can be stratified by realized VAF.
 
 Practical notes:
 - **Female samples:** leave chrY out of `intervals`, or its sites are skipped for lack of coverage.

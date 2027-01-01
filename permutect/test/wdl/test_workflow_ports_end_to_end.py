@@ -58,8 +58,8 @@ WDL_OUTPUTS = {
 def calling_inputs() -> dict:
     """
     permutect.wdl's inputs, which are the ports' too, for the SEQC2 WES slices with every calling option but those
-    that need resources of the whole genome: the normal, scatters of the intervals, masks, the germline resource and
-    common variants, the read orientation model, the hairpin filter and the slippage model
+    that need resources of the whole genome: the normal, scatters of the intervals, the germline resource and common
+    variants, the read orientation model, the hairpin filter and the slippage model
     """
     return {
         "artifact_model": RELEASE_ARTIFACT_MODEL,
@@ -68,7 +68,6 @@ def calling_inputs() -> dict:
         "primary_bam": [SEQC2_WES_SLICE_TUMOR_BAM, SEQC2_WES_SLICE_TUMOR_BAM.removesuffix(".bam") + ".bai"],
         "control_bam": [SEQC2_WES_SLICE_NORMAL_BAM, SEQC2_WES_SLICE_NORMAL_BAM.removesuffix(".bam") + ".bai"],
         "intervals": [SEQC2_WES_SLICE_INTERVALS],
-        "masks": SEQC2_WES_SLICE_MASKS,
         "germline_resource": [SEQC2_WES_SLICE_GERMLINE_RESOURCE],
         "common_variants_vcf": [SEQC2_WES_SLICE_COMMON_VARIANTS],
         "is_exome": True,

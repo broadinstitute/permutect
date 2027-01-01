@@ -29,7 +29,6 @@ INPUTS = {
     "intervals": REQUIRED,
     "germline_resource": REQUIRED,
     "common_variants_vcf": REQUIRED,
-    "masks": None,
     "is_exome": None,
     "scatter_count": None,
     "tumor_only": False,
@@ -133,10 +132,9 @@ INTERVALS = absolute(IN["intervals"])
 GERMLINE_RESOURCE = with_index(IN["germline_resource"]) if IN["germline_resource"] else []
 COMMON_VARIANTS = with_index(IN["common_variants_vcf"]) if IN["common_variants_vcf"] else []
 FORCE_CALL = with_index(IN["force_call_vcf"]) if IN["force_call_vcf"] else []
-MASKS, DRAGSTR_MODEL, ARTIFACT_MODEL, SLIPPAGE_MODEL, REPLICATION_TIMING, REGIONAL_DEFAULT_AFS = map(
+DRAGSTR_MODEL, ARTIFACT_MODEL, SLIPPAGE_MODEL, REPLICATION_TIMING, REGIONAL_DEFAULT_AFS = map(
     optional_file,
     (
-        IN["masks"],
         IN["dragstr_model"],
         IN["artifact_model"],
         IN["slippage_model"],
@@ -258,7 +256,6 @@ def propose_variants_arguments(wildcards) -> str:
     args = ["-R", REFERENCE[0]] + args
     for interval_file in INTERVALS:
         args += ["-L", interval_file]
-    args += ["-XL", MASKS] if MASKS else []
     args += ["--scatter-count", str(len(SCATTERS)), "--scatter-index", wildcards.index]
     args += ["--dragstr-params-path", DRAGSTR_MODEL] if DRAGSTR_MODEL else []
     args += ["--f1r2-tar-gz", PROPOSALS["f1r2_counts"]] if ORIENTATION else []
@@ -274,7 +271,7 @@ rule ProposeVariants:
         reference=REFERENCE,
         reads=TUMOR_READS + NORMAL_READS,
         vcfs=GERMLINE_RESOURCE + COMMON_VARIANTS + FORCE_CALL,
-        other=INTERVALS + [path for path in (MASKS, DRAGSTR_MODEL) if path],
+        other=INTERVALS + ([DRAGSTR_MODEL] if DRAGSTR_MODEL else []),
     output:
         **{name: scatter_file(file) for name, file in PROPOSALS.items()},
     container: IMAGE

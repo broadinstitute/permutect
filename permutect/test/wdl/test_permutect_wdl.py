@@ -150,8 +150,9 @@ def run_permutect_wdl(
         "Permutect.tumor_only": tumor_only,
         "Permutect.permutect_docker": PERMUTECT_TEST_DOCKER,
         # Terra turns unset optional inputs into empty strings, which the workflow must treat as unset
-        "Permutect.masks": "",
+        "Permutect.evaluation_masks": "",
         "Permutect.intervals": [""],
+        "Permutect.evaluation_intervals": [""],
         "Permutect.germline_resource": [""],
         "Permutect.common_variants_vcf": ["", ""],
         "Permutect.truth_vcf": [truth_vcf] if truth_vcf else [""],

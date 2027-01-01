@@ -87,7 +87,6 @@ def port_inputs(directory, options: str) -> dict:
         inputs["force_call_vcf"] = make_files(directory, "alleles.vcf", "alleles.vcf.idx")[:1]
         inputs["force_call_filtered_alleles"] = True
         for name, file_name in (
-            ("masks", "masks.bed"),
             ("dragstr_model", "dragstr.txt"),
             ("slippage_model", "slippage.pt"),
             ("replication_timing", "replication_timing.bedgraph.gz"),
@@ -180,7 +179,6 @@ def run_permutect_wdl_tasks(directory, inputs: dict) -> dict:
             "ProposeVariants",
             {
                 "intervals": inputs["intervals"],
-                "masks": inputs["masks"],
                 "scatter_count": num_scatters,
                 "scatter_index": index,
                 "reference": reference,
@@ -275,8 +273,7 @@ def run_permutect_wdl_tasks(directory, inputs: dict) -> dict:
             "num_dataloader_workers": 2,
             "permutect_filtering_extra_args": inputs["permutect_filtering_extra_args"],
             "truth_vcf": [],
-            "intervals": inputs["intervals"],
-            "masks": inputs["masks"],
+            "evaluation_intervals": inputs["intervals"],
             "split_mnvs": "false",
         },
     )

@@ -16,7 +16,7 @@
 def inputs() {
     return [
         'artifact_model', 'ref_fasta', 'primary_bam', 'control_bam', 'intervals', 'germline_resource',
-        'common_variants_vcf', 'masks', 'is_exome', 'scatter_count', 'tumor_only', 'force_call_vcf',
+        'common_variants_vcf', 'is_exome', 'scatter_count', 'tumor_only', 'force_call_vcf',
         'force_call_filtered_alleles', 'dragstr_model', 'run_orientation_bias_mixture_model_filter', 'slippage_model',
         'replication_timing', 'regional_default_allele_frequencies', 'filter_pcr_errors',
         'propose_variants_extra_args', 'segment_pileups_extra_args', 'permutect_filtering_extra_args',
@@ -119,7 +119,6 @@ process ProposeVariants {
     path common_variants_vcf, arity: '0..*'
     path force_call_vcf, arity: '0..*'
     path intervals, arity: '0..*'
-    path masks, arity: '0..*'
     path dragstr_model, arity: '0..*'
 
     output:
@@ -166,7 +165,6 @@ process ProposeVariants {
         -R ${reference[0]} \\
         ${args.join(' ')} \\
         ${interval_args} \\
-        ${option('-XL', masks)} \\
         --scatter-count ${scatter_count} --scatter-index ${scatter_index} \\
         ${option('--dragstr-params-path', dragstr_model)} \\
         ${params.run_orientation_bias_mixture_model_filter ? '--f1r2-tar-gz f1r2.tar.gz' : ''} \\
@@ -393,7 +391,6 @@ workflow {
         withIndex(withBundle('common_variants_vcf', bundle)),
         withIndex(params.force_call_vcf),
         localFiles(params.intervals),
-        optionalFile(params.masks),
         optionalFile(withBundle('dragstr_model', bundle)),
     )
 
