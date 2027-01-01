@@ -818,18 +818,19 @@ def test_nonzero_by_part_gives_each_masks_nonzero_indices():
     assert nonzero_by_part([]) == []
 
 
-def test_sparse_passes_give_the_gradient_of_passes_over_all_the_data():
+def test_sparse_passes_give_each_block_the_gradient_of_passes_over_all_the_data():
     model = make_posterior_model("cpu")
     loader = mixed_batches()
     num_data = sum(batch.size() for batch in loader)
-    parameters = [parameter for parameter in model.spectra.parameters() if parameter.requires_grad]
+    somatic = [p for p in model.spectra.somatic_spectrum.parameters() if p.requires_grad]
+    others = [p for p in model.spectra.parameters() if p.requires_grad and all(p is not q for q in somatic)]
 
-    def gradients(loss_fn):
-        for parameter in parameters:
+    def gradients(loss_fn, parameters, scale: float = 1.0):
+        for parameter in somatic + others:
             parameter.grad = None
         loss_fn()
         return [
-            parameter.grad.clone() if parameter.grad is not None else torch.zeros_like(parameter)
+            parameter.grad.clone() * scale if parameter.grad is not None else torch.zeros_like(parameter)
             for parameter in parameters
         ]
 
@@ -839,11 +840,80 @@ def test_sparse_passes_give_the_gradient_of_passes_over_all_the_data():
 
     cache = FullPassCache(model, loader)
     cache.e_step(sparsity_threshold=1e-4)
+    cache.gather_somatic_data()
     # some variants are left out, and the somatic spectrum is evaluated for fewer still
     assert cache.num_data == num_data
     assert 0 < cache.num_somatic < cache.num_active < num_data
-    for sparse, dense in zip(gradients(lambda: cache.negative_mean_log_evidence(num_data)), gradients(dense_loss)):
+    # the other spectra's passes, with the E step's somatic log likelihoods, give their parameters' gradient, and none
+    # to the somatic spectrum's
+    other_pass = lambda: cache.negative_mean_log_evidence(num_data)
+    for sparse, dense in zip(gradients(other_pass, others), gradients(dense_loss, others)):
         torch.testing.assert_close(sparse, dense, atol=1e-4, rtol=1e-3)
+    assert all(torch.all(gradient == 0) for gradient in gradients(other_pass, somatic))
+    # the somatic spectrum's pass, whose loss is per variant of its own data, gives its parameters' gradient
+    somatic_pass, scale = cache.negative_mean_somatic_log_evidence, cache.num_somatic / num_data
+    for sparse, dense in zip(gradients(somatic_pass, somatic, scale), gradients(dense_loss, somatic)):
+        torch.testing.assert_close(sparse, dense, atol=1e-4, rtol=1e-3)
+
+
+def test_the_warm_start_leaves_the_somatic_spectrum_to_the_em():
+    model = make_posterior_model("cpu")
+    somatic, artifact = model.spectra.somatic_spectrum, model.spectra.artifact_spectra
+    somatic_before = [p.detach().clone() for p in somatic.parameters()]
+    artifact_before = [p.detach().clone() for p in artifact.parameters()]
+    trainable = [p.requires_grad for p in somatic.parameters()]
+    # no EM iterations: only the warm start
+    model.fit_priors_and_spectra(varied_batches(), 0, 10, num_warmup_steps=30)
+    assert all(torch.equal(p, before) for p, before in zip(somatic.parameters(), somatic_before))
+    assert not all(torch.equal(p, before) for p, before in zip(artifact.parameters(), artifact_before))
+    assert [p.requires_grad for p in somatic.parameters()] == trainable
+
+
+def low_burden_batches(num_somatic: int = 8, num_others: int = 2000, num_batches: int = 4) -> list:
+    """
+    a tumor-normal sample with few somatic variants: num_somatic at tumor allele fraction 0.1 (6 of 60 reads), a cell
+    fraction of 0.2 at a MAF of 1/2, among germline hets and confident artifacts at a range of alt counts, which keep
+    half the data in the EM's L-BFGS passes, like a genome's
+    """
+    values = PLAUSIBLE_VALUES | {Data.ORIGINAL_DEPTH: 60, Data.ORIGINAL_NORMAL_DEPTH: 60}
+    somatic_values = {Data.ORIGINAL_ALT_COUNT: 6, Data.ORIGINAL_NORMAL_ALT_COUNT: 0, Data.SEQ_ERROR_LOG_LK: -30}
+    germline_values = {
+        Data.ORIGINAL_ALT_COUNT: 30,
+        Data.ORIGINAL_NORMAL_ALT_COUNT: 30,
+        Data.SEQ_ERROR_LOG_LK: -150,
+        Data.NORMAL_SEQ_ERROR_LOG_LK: -150,
+    }
+    # (count, population allele frequency, values, artifact logit)
+    groups = [(num_somatic, 1e-6, somatic_values, -3.0), (num_others // 2, 0.3, germline_values, -3.0)] + [
+        (
+            num_others // 10,
+            1e-6,
+            {Data.ORIGINAL_ALT_COUNT: alt, Data.ORIGINAL_NORMAL_ALT_COUNT: 0, Data.SEQ_ERROR_LOG_LK: -5 * alt},
+            10.0,
+        )
+        for alt in (2, 3, 4, 6, 10)
+    ]
+    batches = []
+    for count, allele_frequency, group_values, logit in groups:
+        batch = make_batch([allele_frequency] * count, values | group_values)
+        batch.float_tensor[:, Data.CACHED_ARTIFACT_LOGIT.idx] = logit
+        batches.append(batch)
+    int_tensor = torch.cat([batch.int_tensor for batch in batches])
+    float_tensor = torch.cat([batch.float_tensor for batch in batches])
+    order = torch.randperm(len(int_tensor), generator=torch.Generator().manual_seed(0))
+    return [Batch.without_reads(int_tensor[part], float_tensor[part]) for part in order.chunk(num_batches)]
+
+
+def test_the_em_fits_the_somatic_spectrum_of_a_sample_with_few_somatic_variants():
+    # In one L-BFGS with the other spectra, the somatic spectrum's gradient, over a few variants, is negligible, and the
+    # EM converged before it moved: with this threshold, which like a genome's exceeds the few variants' evidence gain,
+    # its weighted mean cell fraction went from 0.73 to 0.62.  One warm-start step leaves the fitting to the EM.
+    model = make_posterior_model("cpu")
+    model.learn_priors_and_spectra(low_burden_batches(), 50, 10, num_warmup_steps=1, convergence_threshold=0.01)
+    spectrum = model.spectra.somatic_spectrum
+    with torch.no_grad():
+        mean_cell_fraction = torch.sum(torch.exp(spectrum.log_weights_k) * spectrum.cf_k).item()
+    assert mean_cell_fraction == pytest.approx(0.2, abs=0.02)
 
 
 def test_sparse_em_fits_the_spectra_and_priors_of_passes_over_all_the_data():
@@ -892,6 +962,24 @@ def test_a_sparsity_threshold_of_0_passes_over_all_the_data(monkeypatch):
     monkeypatch.setattr(posterior_model, "FullPassCache", no_cache)
     model = make_posterior_model("cpu")
     model.learn_priors_and_spectra(mixed_batches(), 2, 10, num_warmup_steps=1, sparsity_threshold=0)
+
+
+@pytest.mark.parametrize("sparsity_threshold", [1e-4, 0])
+def test_the_refit_after_the_germline_het_calibration_continues_the_em_without_a_warm_start(
+    monkeypatch, sparsity_threshold
+):
+    # another warm start's Adam steps would re-roll what the first fit found
+    model = make_posterior_model("cpu")
+    warm_starts = []
+    fit = model.fit_priors_and_spectra
+    monkeypatch.setattr(
+        model, "fit_priors_and_spectra", lambda *a, **k: warm_starts.append(k.get("warm_start", True)) or fit(*a, **k)
+    )
+    loader = [germline_het_batch([0.0, 0.0, 1.0])]
+    model.learn_priors_and_spectra(
+        loader, 2, 10, num_warmup_steps=1, min_germline_hets=1, sparsity_threshold=sparsity_threshold
+    )
+    assert warm_starts == [True, False]
 
 
 def test_the_refit_after_the_germline_het_calibration_reuses_the_fixed_log_likelihoods(monkeypatch):
